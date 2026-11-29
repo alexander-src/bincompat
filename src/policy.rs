@@ -10,11 +10,17 @@ use crate::version::{Version, VersionTag};
 pub struct Policy {
     pub max_versions: BTreeMap<String, Version>,
     pub forbid_abi_tags: BTreeSet<String>,
+    /// Forbidden `DT_NEEDED` rules (exact SONAME or unversioned `.so` prefix).
+    pub forbid_needed: BTreeSet<String>,
+    /// Allowed `DT_NEEDED` rules (exact SONAME or unversioned `.so` prefix).
+    /// When non-empty, any `DT_NEEDED` entry not matching at least one rule fails.
+    pub allow_needed: BTreeSet<String>,
     pub forbid_rpath: bool,
     pub require_pie: bool,
     pub require_nx: bool,
     pub min_relro: Option<RelroStatus>,
     pub require_canary: bool,
+    pub require_fortify: bool,
     pub require_glibc_abi: bool,
 }
 
@@ -22,11 +28,14 @@ impl Policy {
     pub fn is_empty(&self) -> bool {
         self.max_versions.is_empty()
             && self.forbid_abi_tags.is_empty()
+            && self.forbid_needed.is_empty()
+            && self.allow_needed.is_empty()
             && !self.forbid_rpath
             && !self.require_pie
             && !self.require_nx
             && self.min_relro.is_none()
             && !self.require_canary
+            && !self.require_fortify
             && !self.require_glibc_abi
     }
 
@@ -160,6 +169,35 @@ impl Policy {
             });
         }
 
+        if !self.forbid_needed.is_empty() || !self.allow_needed.is_empty() {
+            let mut seen_needed = BTreeSet::new();
+            for lib in &analysis.needed {
+                if !seen_needed.insert(lib.as_str()) {
+                    continue;
+                }
+                if self
+                    .forbid_needed
+                    .iter()
+                    .any(|rule| soname_matches(lib, rule))
+                {
+                    violations.push(Violation::ForbiddenNeeded {
+                        library: lib.clone(),
+                    });
+                    continue;
+                }
+                if !self.allow_needed.is_empty()
+                    && !self
+                        .allow_needed
+                        .iter()
+                        .any(|rule| soname_matches(lib, rule))
+                {
+                    violations.push(Violation::DisallowedNeeded {
+                        library: lib.clone(),
+                    });
+                }
+            }
+        }
+
         if self.forbid_rpath {
             if let Some(rpath) = &analysis.rpath {
                 violations.push(Violation::ForbiddenRpath {
@@ -200,11 +238,36 @@ impl Policy {
             violations.push(Violation::MissingStackCanary);
         }
 
+        if self.require_fortify && is_dynamic_glibc(analysis) && !analysis.has_fortify_symbols() {
+            violations.push(Violation::MissingFortify);
+        }
+
         PolicyEvaluation {
             passed: violations.is_empty(),
             violations,
         }
     }
+}
+
+/// Matches a `DT_NEEDED` entry against an exact SONAME (for example `libssl.so.3`)
+/// or an unversioned `.so` prefix (for example `libssl.so` matches `libssl.so`
+/// and `libssl.so.3`, but not `libssl_extra.so`).
+fn soname_matches(soname: &str, rule: &str) -> bool {
+    soname == rule
+        || (rule.ends_with(".so")
+            && soname.starts_with(rule)
+            && soname.as_bytes().get(rule.len()) == Some(&b'.'))
+}
+
+fn is_dynamic_glibc(analysis: &BinaryAnalysis) -> bool {
+    if !analysis.is_dynamic || detect_dynamic_musl(analysis).is_some() {
+        return false;
+    }
+    analysis.max_versions.contains_key("GLIBC")
+        || analysis.needed.iter().any(|lib| {
+            let base = lib.rsplit('/').next().unwrap_or(lib.as_str());
+            base == "libc.so.6" || base.starts_with("libc.so.6.")
+        })
 }
 
 /// Individual portability or hardening policy failure with exact attribution.
@@ -243,6 +306,13 @@ pub enum Violation {
         expected: String,
         detail: String,
     },
+    ForbiddenNeeded {
+        library: String,
+    },
+    DisallowedNeeded {
+        library: String,
+    },
+    MissingFortify,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -278,5 +348,18 @@ mod tests {
         );
         assert!(Policy::parse_relro_level("none").is_err());
         assert!(Policy::parse_relro_level("strict").is_err());
+    }
+
+    #[test]
+    fn soname_matching_handles_exact_and_unversioned_so_prefixes() {
+        assert!(soname_matches("libc.so.6", "libc.so.6"));
+        assert!(!soname_matches("libc.so.60", "libc.so.6"));
+
+        assert!(soname_matches("libssl.so", "libssl.so"));
+        assert!(soname_matches("libssl.so.3", "libssl.so"));
+        assert!(soname_matches("libssl.so.1.1", "libssl.so"));
+        assert!(!soname_matches("libssl3.so", "libssl.so"));
+        assert!(!soname_matches("libmvec.so.1", "libm.so"));
+        assert!(!soname_matches("libfoo.so.1", "libfoo"));
     }
 }

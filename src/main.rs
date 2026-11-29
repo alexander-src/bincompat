@@ -33,11 +33,14 @@ CHECK OPTIONS:
   --max-glibcxx <VER>          Fail if any symbol requires GLIBCXX > VER (e.g. 3.4.28)
   --max-version <PREFIX=VER>   Fail if PREFIX version exceeds VER (repeatable)
   --forbid-abi-tag <TAG>       Fail if ABI tag appears in .gnu.version_r (repeatable)
+  --forbid-needed <SONAME>     Fail if DT_NEEDED matches SONAME or .so prefix (repeatable)
+  --allow-needed <SONAME>      Fail if any DT_NEEDED is outside allowed SONAMEs (repeatable)
   --forbid-rpath               Fail if DT_RPATH or DT_RUNPATH is present
   --require-pie                Fail if binary is not position-independent (PIE/DSO)
   --require-relro <LEVEL>      Fail if RELRO is below LEVEL (partial or full)
   --require-nx                 Fail if PT_GNU_STACK is missing or executable
   --require-canary             Fail if no stack canary symbol reference is found
+  --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
 
 EXIT CODES:
@@ -354,6 +357,24 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 }
                 policy.forbid_abi_tags.insert(raw.to_string());
             }
+            "--forbid-needed" => {
+                let raw = next_value(args, &mut idx, "--forbid-needed")?;
+                if raw.is_empty() {
+                    return Err(BincompatError::InvalidArgument(
+                        "--forbid-needed requires a non-empty SONAME".to_string(),
+                    ));
+                }
+                policy.forbid_needed.insert(raw.to_string());
+            }
+            "--allow-needed" => {
+                let raw = next_value(args, &mut idx, "--allow-needed")?;
+                if raw.is_empty() {
+                    return Err(BincompatError::InvalidArgument(
+                        "--allow-needed requires a non-empty SONAME".to_string(),
+                    ));
+                }
+                policy.allow_needed.insert(raw.to_string());
+            }
             "--forbid-rpath" => {
                 policy.forbid_rpath = true;
             }
@@ -373,6 +394,9 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             }
             "--require-canary" => {
                 policy.require_canary = true;
+            }
+            "--require-fortify" => {
+                policy.require_fortify = true;
             }
             "--require-hardening" => {
                 policy.enable_standard_hardening();
@@ -399,7 +423,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     })?;
     if policy.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "check requires at least one constraint (--target, --max-glibc, --max-glibcxx, --max-version, --forbid-abi-tag, --forbid-rpath, --require-pie, --require-relro, --require-nx, --require-canary, or --require-hardening)"
+            "check requires at least one constraint (--target, --max-glibc, --max-glibcxx, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, or --require-hardening)"
                 .to_string(),
         ));
     }

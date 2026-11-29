@@ -1069,3 +1069,108 @@ fn detects_dt_relr_and_dt_relrsz_in_dynamic_section() {
         assert!(debian12.evaluate(&with_relrsz).passed);
     }
 }
+
+#[test]
+fn detects_fortified_dynsym_symbols_and_ignores_defined_exports_and_stack_canary() {
+    let build_fortify_elf = |le: bool, symbols: &[(&str, u16)]| -> Vec<u8> {
+        let mut dynstr = StrTab::new();
+        let s_libc = dynstr.push("libc.so.6");
+        let sym_entries: Vec<(u32, u16)> = symbols
+            .iter()
+            .map(|&(name, shndx)| (dynstr.push(name), shndx))
+            .collect();
+
+        let mut dynamic = Vec::new();
+        put_i64(&mut dynamic, 1, le); // DT_NEEDED
+        put_u64(&mut dynamic, u64::from(s_libc), le);
+        put_i64(&mut dynamic, 0, le);
+        put_u64(&mut dynamic, 0, le);
+
+        let mut dynsym = Vec::new();
+        let push_sym = |buf: &mut Vec<u8>, name: u32, info: u8, shndx: u16| {
+            put_u32(buf, name, le);
+            buf.push(info);
+            buf.push(0);
+            put_u16(buf, shndx, le);
+            put_u64(buf, 0, le);
+            put_u64(buf, 0, le);
+        };
+        push_sym(&mut dynsym, 0, 0, 0);
+        for &(name_off, shndx) in &sym_entries {
+            push_sym(&mut dynsym, name_off, (1 << 4) | 2, shndx);
+        }
+
+        let mut elf = vec![0u8; 64];
+        let dynstr_off = elf.len() as u64;
+        elf.extend_from_slice(&dynstr.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynamic_off = elf.len() as u64;
+        elf.extend_from_slice(&dynamic);
+        let dynsym_off = elf.len() as u64;
+        elf.extend_from_slice(&dynsym);
+
+        let shoff = elf.len() as u64;
+        push_shdr(&mut elf, le, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, le, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+        push_shdr(&mut elf, le, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+        push_shdr(&mut elf, le, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, if le { 1 } else { 2 }, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3, le); // ET_DYN
+        put_u16(&mut ehdr, if le { 62 } else { 22 }, le);
+        put_u32(&mut ehdr, 1, le);
+        put_u64(&mut ehdr, 0x1040, le);
+        put_u64(&mut ehdr, 0, le);
+        put_u64(&mut ehdr, shoff, le);
+        put_u32(&mut ehdr, 0, le);
+        put_u16(&mut ehdr, 64, le);
+        put_u16(&mut ehdr, 56, le);
+        put_u16(&mut ehdr, 0, le);
+        put_u16(&mut ehdr, 64, le);
+        put_u16(&mut ehdr, 4, le);
+        put_u16(&mut ehdr, 0, le);
+        elf[0..64].copy_from_slice(&ehdr);
+        elf
+    };
+
+    for le in [true, false] {
+        let fortified_elf = build_fortify_elf(
+            le,
+            &[
+                ("__snprintf_chk", 0),
+                ("__memcpy_chk", 0),
+                ("__read_chk", 0),
+                ("__memcpy_chk", 0), // duplicate undefined entry
+                ("__strcpy_chk", 1), // defined export: must be ignored
+                ("__stack_chk_fail", 0),
+                ("__stack_chk", 0),
+                ("__chk", 0),
+                ("___chk", 0),
+                ("puts", 0),
+            ],
+        );
+        let analysis = analyze_bytes(&fortified_elf).unwrap();
+        assert!(analysis.has_fortify_symbols());
+        assert_eq!(
+            analysis.fortified_symbols,
+            vec!["__memcpy_chk", "__read_chk", "__snprintf_chk"]
+        );
+        assert!(analysis.hardening.stack_canary);
+
+        let unfortified_elf = build_fortify_elf(
+            le,
+            &[
+                ("puts", 0),
+                ("__stack_chk_fail", 0),
+                ("__strcpy_chk", 1), // defined only, not imported
+            ],
+        );
+        let unfortified = analyze_bytes(&unfortified_elf).unwrap();
+        assert!(!unfortified.has_fortify_symbols());
+        assert!(unfortified.fortified_symbols.is_empty());
+    }
+}
