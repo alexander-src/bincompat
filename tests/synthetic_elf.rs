@@ -985,3 +985,87 @@ fn classifies_static_pie_as_pie_and_preserves_dso_classification() {
     assert!(dso_report.is_dynamic);
     assert_eq!(dso_report.hardening.pie, PieStatus::Dso);
 }
+
+#[test]
+fn detects_dt_relr_and_dt_relrsz_in_dynamic_section() {
+    let build_with_dyn_entries = |le: bool, extra_tags: &[(i64, u64)]| -> Vec<u8> {
+        let mut dynstr = StrTab::new();
+        let s_libc = dynstr.push("libc.so.6");
+
+        let mut dynamic = Vec::new();
+        put_i64(&mut dynamic, 1, le); // DT_NEEDED
+        put_u64(&mut dynamic, u64::from(s_libc), le);
+        for &(tag, val) in extra_tags {
+            put_i64(&mut dynamic, tag, le);
+            put_u64(&mut dynamic, val, le);
+        }
+        put_i64(&mut dynamic, 0, le); // DT_NULL
+        put_u64(&mut dynamic, 0, le);
+
+        let mut elf = vec![0u8; 64];
+        let dynstr_off = elf.len() as u64;
+        elf.extend_from_slice(&dynstr.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynamic_off = elf.len() as u64;
+        elf.extend_from_slice(&dynamic);
+
+        let shoff = elf.len() as u64;
+        push_shdr(&mut elf, le, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, le, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+        push_shdr(&mut elf, le, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, if le { 1 } else { 2 }, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3, le); // ET_DYN
+        put_u16(&mut ehdr, if le { 62 } else { 22 }, le);
+        put_u32(&mut ehdr, 1, le);
+        put_u64(&mut ehdr, 0, le);
+        put_u64(&mut ehdr, 0, le);
+        put_u64(&mut ehdr, shoff, le);
+        put_u32(&mut ehdr, 0, le);
+        put_u16(&mut ehdr, 64, le);
+        put_u16(&mut ehdr, 56, le);
+        put_u16(&mut ehdr, 0, le);
+        put_u16(&mut ehdr, 64, le);
+        put_u16(&mut ehdr, 3, le);
+        put_u16(&mut ehdr, 0, le);
+        elf[0..64].copy_from_slice(&ehdr);
+        elf
+    };
+
+    for le in [true, false] {
+        let with_dt_relr = analyze_bytes(&build_with_dyn_entries(le, &[(36, 0x400)])).unwrap();
+        assert!(with_dt_relr.has_dt_relr);
+        assert!(with_dt_relr.abi_tags.is_empty());
+
+        let with_relrsz = analyze_bytes(&build_with_dyn_entries(le, &[(35, 16)])).unwrap();
+        assert!(with_relrsz.has_dt_relr);
+
+        let with_zero_relrsz = analyze_bytes(&build_with_dyn_entries(le, &[(35, 0)])).unwrap();
+        assert!(!with_zero_relrsz.has_dt_relr);
+
+        let without_relr = analyze_bytes(&build_with_dyn_entries(le, &[])).unwrap();
+        assert!(!without_relr.has_dt_relr);
+
+        let mut rhel8 = Policy::default();
+        rhel8.apply_distro_target("rhel-8").unwrap();
+        let eval_relr = rhel8.evaluate(&with_dt_relr);
+        assert!(!eval_relr.passed);
+        assert!(eval_relr.violations.iter().any(|v| matches!(
+            v,
+            Violation::ForbiddenAbiTag { library, tag, .. }
+                if library == "SHT_DYNAMIC" && tag == "DT_RELR"
+        )));
+        assert!(!rhel8.evaluate(&with_relrsz).passed);
+        assert!(rhel8.evaluate(&with_zero_relrsz).passed);
+        assert!(rhel8.evaluate(&without_relr).passed);
+
+        let mut debian12 = Policy::default();
+        debian12.apply_distro_target("debian-12").unwrap();
+        assert!(debian12.evaluate(&with_dt_relr).passed);
+        assert!(debian12.evaluate(&with_relrsz).passed);
+    }
+}

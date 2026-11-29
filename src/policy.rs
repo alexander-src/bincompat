@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::distro::{lookup_distro, supported_target_ids};
+use crate::distro::{detect_dynamic_musl, lookup_distro, supported_target_ids};
 use crate::elf::{AttributedSymbol, BinaryAnalysis, NxStatus, PieStatus, RelroStatus};
 use crate::error::{BincompatError, Result};
 use crate::version::{Version, VersionTag};
@@ -15,6 +15,7 @@ pub struct Policy {
     pub require_nx: bool,
     pub min_relro: Option<RelroStatus>,
     pub require_canary: bool,
+    pub require_glibc_abi: bool,
 }
 
 impl Policy {
@@ -26,6 +27,7 @@ impl Policy {
             && !self.require_nx
             && self.min_relro.is_none()
             && !self.require_canary
+            && !self.require_glibc_abi
     }
 
     pub fn set_max_version(&mut self, family: impl Into<String>, version: Version) {
@@ -47,6 +49,7 @@ impl Policy {
         if !baseline.supports_dt_relr {
             self.forbid_abi_tags.insert("GLIBC_ABI_DT_RELR".to_string());
         }
+        self.require_glibc_abi = true;
         Ok(baseline.id)
     }
 
@@ -102,6 +105,17 @@ impl Policy {
     /// Evaluates this policy against a parsed ELF64 binary analysis.
     pub fn evaluate(&self, analysis: &BinaryAnalysis) -> PolicyEvaluation {
         let mut violations = Vec::new();
+        let mut reported_dt_relr = false;
+
+        if self.require_glibc_abi {
+            if let Some(detail) = detect_dynamic_musl(analysis) {
+                violations.push(Violation::IncompatibleLibc {
+                    detected: "musl".to_string(),
+                    expected: "glibc".to_string(),
+                    detail,
+                });
+            }
+        }
 
         for req in &analysis.requirements {
             match &req.parsed {
@@ -121,6 +135,9 @@ impl Policy {
                 }
                 VersionTag::AbiTag { raw } => {
                     if self.forbid_abi_tags.contains(raw) {
+                        if raw == "GLIBC_ABI_DT_RELR" {
+                            reported_dt_relr = true;
+                        }
                         violations.push(Violation::ForbiddenAbiTag {
                             library: req.library.clone(),
                             tag: raw.clone(),
@@ -129,6 +146,18 @@ impl Policy {
                     }
                 }
             }
+        }
+
+        if analysis.has_dt_relr
+            && !reported_dt_relr
+            && (self.forbid_abi_tags.contains("GLIBC_ABI_DT_RELR")
+                || self.forbid_abi_tags.contains("DT_RELR"))
+        {
+            violations.push(Violation::ForbiddenAbiTag {
+                library: "SHT_DYNAMIC".to_string(),
+                tag: "DT_RELR".to_string(),
+                symbols: Vec::new(),
+            });
         }
 
         if self.forbid_rpath {
@@ -209,6 +238,11 @@ pub enum Violation {
         actual: NxStatus,
     },
     MissingStackCanary,
+    IncompatibleLibc {
+        detected: String,
+        expected: String,
+        detail: String,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

@@ -51,6 +51,8 @@ const DT_RPATH: i64 = 15;
 const DT_BIND_NOW: i64 = 24;
 const DT_RUNPATH: i64 = 29;
 const DT_FLAGS: i64 = 30;
+const DT_RELRSZ: i64 = 35;
+const DT_RELR: i64 = 36;
 const DT_FLAGS_1: i64 = 0x6fff_fffb;
 
 const DF_BIND_NOW: u64 = 0x8;
@@ -220,6 +222,7 @@ pub struct BinaryAnalysis {
     pub runpath: Option<String>,
     pub dt_flags: u64,
     pub dt_flags_1: u64,
+    pub has_dt_relr: bool,
     pub hardening: HardeningReport,
     pub dynsym_count: usize,
     pub requirements: Vec<VersionRequirement>,
@@ -243,6 +246,7 @@ struct DynamicInfo {
     dt_flags: u64,
     dt_flags_1: u64,
     has_dt_bind_now: bool,
+    has_dt_relr: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -469,6 +473,7 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
         runpath: dynamic_info.runpath,
         dt_flags: dynamic_info.dt_flags,
         dt_flags_1: dynamic_info.dt_flags_1,
+        has_dt_relr: dynamic_info.has_dt_relr,
         hardening,
         dynsym_count,
         requirements,
@@ -880,6 +885,12 @@ fn parse_dynamic_section(
             DT_BIND_NOW => info.has_dt_bind_now = true,
             DT_RUNPATH => info.runpath = Some(read_cstr(strtab, d_val, "DT_RUNPATH")?),
             DT_FLAGS => info.dt_flags |= d_val,
+            DT_RELRSZ => {
+                if d_val > 0 {
+                    info.has_dt_relr = true;
+                }
+            }
+            DT_RELR => info.has_dt_relr = true,
             DT_FLAGS_1 => info.dt_flags_1 |= d_val,
             _ => {}
         }

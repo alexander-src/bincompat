@@ -216,6 +216,9 @@ pub fn render_scan_text(path_label: &str, analysis: &BinaryAnalysis) -> String {
             .join(", ");
         let _ = writeln!(out, "  abi-tags      : {tags}");
     }
+    if analysis.has_dt_relr {
+        let _ = writeln!(out, "  dt-relr       : present (SHT_DYNAMIC)");
+    }
 
     if !analysis.requirements.is_empty() {
         let _ = writeln!(out);
@@ -370,6 +373,16 @@ fn write_violation_text(out: &mut String, violation: &Violation) {
             let _ = writeln!(
                 out,
                 "  [HARDENING] stack canary required, no __stack_chk_fail/__stack_chk_guard reference found (compile with -fstack-protector-strong)"
+            );
+        }
+        Violation::IncompatibleLibc {
+            detected,
+            expected,
+            detail,
+        } => {
+            let _ = writeln!(
+                out,
+                "  [LIBC] dynamic {detected} binary ({detail}) is incompatible with {expected} target"
             );
         }
     }
@@ -565,6 +578,9 @@ fn render_scan_markdown(path_label: &str, analysis: &BinaryAnalysis) -> String {
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(out, "| ABI Tags | {tags} |");
+    }
+    if analysis.has_dt_relr {
+        let _ = writeln!(out, "| DT_RELR | present (`SHT_DYNAMIC`) |");
     }
 
     let matrix = evaluate_distro_matrix(analysis);
@@ -928,6 +944,7 @@ fn push_json_analysis_fields(
         true,
     );
     let _ = writeln!(out, "{pad}\"is_dynamic\": {},", analysis.is_dynamic);
+    let _ = writeln!(out, "{pad}\"has_dt_relr\": {},", analysis.has_dt_relr);
     push_json_kv_opt_str(
         out,
         indent,
@@ -1119,6 +1136,21 @@ fn push_json_violation(out: &mut String, indent: usize, violation: &Violation, c
                 json_str(&message)
             );
         }
+        Violation::IncompatibleLibc {
+            detected,
+            expected,
+            detail,
+        } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"incompatible_libc\", \"detected\": {}, \"expected\": {}, \"detail\": {}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(detected),
+                json_str(expected),
+                json_str(detail),
+                json_str(&message)
+            );
+        }
     }
 }
 
@@ -1278,6 +1310,11 @@ const CHECK_SARIF_RULES: &[SarifRule] = &[
         name: "MissingStackCanary",
         short_description: "Binary has no stack canary symbol reference.",
     },
+    SarifRule {
+        id: "BC008",
+        name: "IncompatibleLibc",
+        short_description: "Binary dynamically links against a C library incompatible with the target distribution.",
+    },
 ];
 
 const DIFF_SARIF_RULES: &[SarifRule] = &[
@@ -1323,14 +1360,15 @@ fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
     push_sarif_tool(&mut out, 6, &[]);
     let _ = writeln!(
         out,
-        "      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}}}",
+        "      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}, \"has_dt_relr\": {}}}",
         json_str(path_label),
         json_str(&analysis.elf_type),
         json_str(&analysis.machine),
         json_str(analysis.hardening.pie.as_str()),
         json_str(analysis.hardening.relro.as_str()),
         json_str(analysis.hardening.nx.as_str()),
-        analysis.hardening.stack_canary
+        analysis.hardening.stack_canary,
+        analysis.has_dt_relr
     );
     out.push_str("    }\n");
     out.push_str("  ]\n");
@@ -1473,6 +1511,14 @@ fn violation_summary(violation: &Violation) -> (&'static str, String) {
             "BC007",
             "stack canary required, no __stack_chk_fail/__stack_chk_guard reference found (compile with -fstack-protector-strong)".to_string(),
         ),
+        Violation::IncompatibleLibc {
+            detected,
+            expected,
+            detail,
+        } => (
+            "BC008",
+            format!("dynamic {detected} binary ({detail}) is incompatible with {expected} target"),
+        ),
     }
 }
 
@@ -1553,6 +1599,9 @@ fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     }
     if policy.require_canary {
         rules.push("require-canary".to_string());
+    }
+    if policy.require_glibc_abi {
+        rules.push("target-libc=glibc".to_string());
     }
     rules
 }

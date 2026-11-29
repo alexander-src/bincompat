@@ -39,7 +39,7 @@ bincompat check ./build/app --target rhel-8 --format sarif -o bincompat.sarif
 bincompat targets
 ```
 
-All report commands accept `--format text|json|markdown|sarif` and `-o` / `--out <FILE>` (SARIF 2.1.0 emits rules `BC001`..`BC007` for `check` and `BC101`..`BC106` for `diff`).
+All report commands accept `--format text|json|markdown|sarif` and `-o` / `--out <FILE>` (SARIF 2.1.0 emits rules `BC001`..`BC008` for `check` and `BC101`..`BC106` for `diff`).
 
 Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `ubuntu-22.04`, `debian-12`, `ubuntu-24.04`, `rhel-10` (`rocky-10`), and `debian-13`.
 
