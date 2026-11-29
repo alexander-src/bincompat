@@ -63,7 +63,9 @@ fn push_shdr(
 struct SyntheticSpec {
     e_type: u16,
     needed: Vec<&'static str>,
+    rpath: Option<&'static str>,
     runpath: Option<&'static str>,
+    interpreter: Option<&'static str>,
     glibc_tag: &'static str,
     glibc_sym: &'static str,
     dt_relr: bool,
@@ -76,6 +78,7 @@ fn build_elf(spec: &SyntheticSpec) -> Vec<u8> {
     let mut dynstr = StrTab::new();
     let needed_offs: Vec<u32> = spec.needed.iter().map(|s| dynstr.push(s)).collect();
     let s_libc = dynstr.push("libc.so.6");
+    let s_rpath = spec.rpath.map(|r| dynstr.push(r));
     let s_runpath = spec.runpath.map(|r| dynstr.push(r));
     let s_glibc_tag = dynstr.push(spec.glibc_tag);
     let s_glibc_sym = dynstr.push(spec.glibc_sym);
@@ -86,6 +89,10 @@ fn build_elf(spec: &SyntheticSpec) -> Vec<u8> {
     for off in &needed_offs {
         put_i64(&mut dynamic, 1); // DT_NEEDED
         put_u64(&mut dynamic, u64::from(*off));
+    }
+    if let Some(rp) = s_rpath {
+        put_i64(&mut dynamic, 15); // DT_RPATH
+        put_u64(&mut dynamic, u64::from(rp));
     }
     if let Some(rp) = s_runpath {
         put_i64(&mut dynamic, 29); // DT_RUNPATH
@@ -148,15 +155,22 @@ fn build_elf(spec: &SyntheticSpec) -> Vec<u8> {
         put_u32(&mut verneed, 0);
     }
 
-    let interp_bytes = b"/lib64/ld-linux-x86-64.so.2\0";
-    let phdr_count = 3u16; // PT_INTERP, PT_GNU_RELRO (or PT_NULL), PT_GNU_STACK
+    let interp_bytes = spec.interpreter.map(|s| {
+        let mut bytes = s.as_bytes().to_vec();
+        bytes.push(0);
+        bytes
+    });
+    let phdr_count = 3u16; // PT_INTERP (or PT_NULL), PT_GNU_RELRO (or PT_NULL), PT_GNU_STACK
     let mut elf = vec![0u8; 64 + usize::from(phdr_count) * 56];
 
-    let interp_off = elf.len() as u64;
-    elf.extend_from_slice(interp_bytes);
-    while elf.len() % 8 != 0 {
-        elf.push(0);
-    }
+    let interp_range = interp_bytes.as_ref().map(|bytes| {
+        let off = elf.len() as u64;
+        elf.extend_from_slice(bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        (off, bytes.len() as u64)
+    });
     let dynstr_off = elf.len() as u64;
     elf.extend_from_slice(&dynstr.bytes);
     while elf.len() % 8 != 0 {
@@ -221,7 +235,11 @@ fn build_elf(spec: &SyntheticSpec) -> Vec<u8> {
         elf[start..start + 56].copy_from_slice(&ph);
     };
 
-    write_phdr(0, 3, 4, interp_off, interp_bytes.len() as u64); // PT_INTERP
+    if let Some((interp_off, interp_len)) = interp_range {
+        write_phdr(0, 3, 4, interp_off, interp_len); // PT_INTERP
+    } else {
+        write_phdr(0, 0, 0, 0, 0); // PT_NULL
+    }
     if spec.full_relro {
         write_phdr(1, 0x6474_e552, 4, 0, 0); // PT_GNU_RELRO
     } else {
@@ -390,7 +408,9 @@ fn distro_matrix_and_target_presets_enforce_glibc_and_dt_relr() {
     let elf = build_elf(&SyntheticSpec {
         e_type: 3,
         needed: vec!["libc.so.6"],
+        rpath: None,
         runpath: None,
+        interpreter: Some("/lib64/ld-linux-x86-64.so.2"),
         glibc_tag: "GLIBC_2.34",
         glibc_sym: "pthread_create",
         dt_relr: true,
@@ -430,7 +450,9 @@ fn diff_detects_all_regressions_and_reverse_improvements() {
     let baseline_bytes = build_elf(&SyntheticSpec {
         e_type: 3, // PIE
         needed: vec!["libc.so.6"],
+        rpath: None,
         runpath: None,
+        interpreter: Some("/lib64/ld-linux-x86-64.so.2"),
         glibc_tag: "GLIBC_2.28",
         glibc_sym: "fcntl64",
         dt_relr: false,
@@ -441,7 +463,9 @@ fn diff_detects_all_regressions_and_reverse_improvements() {
     let candidate_bytes = build_elf(&SyntheticSpec {
         e_type: 2, // no-PIE
         needed: vec!["libc.so.6", "libm.so.6"],
+        rpath: None,
         runpath: Some("/opt/private/lib"),
+        interpreter: Some("/lib64/ld-linux-x86-64.so.2"),
         glibc_tag: "GLIBC_2.38",
         glibc_sym: "__isoc23_strtol",
         dt_relr: true,
@@ -556,7 +580,9 @@ fn cli_supports_target_diff_and_all_formats() {
         build_elf(&SyntheticSpec {
             e_type: 3,
             needed: vec!["libc.so.6"],
+            rpath: None,
             runpath: None,
+            interpreter: Some("/lib64/ld-linux-x86-64.so.2"),
             glibc_tag: "GLIBC_2.28",
             glibc_sym: "fcntl64",
             dt_relr: false,
@@ -571,7 +597,9 @@ fn cli_supports_target_diff_and_all_formats() {
         build_elf(&SyntheticSpec {
             e_type: 3,
             needed: vec!["libc.so.6", "libz.so.1"],
+            rpath: None,
             runpath: Some("$ORIGIN/lib"),
+            interpreter: Some("/lib64/ld-linux-x86-64.so.2"),
             glibc_tag: "GLIBC_2.36",
             glibc_sym: "arc4random",
             dt_relr: true,
@@ -681,7 +709,9 @@ fn cli_supports_out_flag_and_targets_subcommand() {
         build_elf(&SyntheticSpec {
             e_type: 3,
             needed: vec!["libc.so.6"],
+            rpath: None,
             runpath: None,
+            interpreter: Some("/lib64/ld-linux-x86-64.so.2"),
             glibc_tag: "GLIBC_2.17",
             glibc_sym: "clock_gettime",
             dt_relr: false,
@@ -696,7 +726,9 @@ fn cli_supports_out_flag_and_targets_subcommand() {
         build_elf(&SyntheticSpec {
             e_type: 3,
             needed: vec!["libc.so.6"],
+            rpath: None,
             runpath: None,
+            interpreter: Some("/lib64/ld-linux-x86-64.so.2"),
             glibc_tag: "GLIBC_2.39",
             glibc_sym: "pidfd_getpid",
             dt_relr: true,
@@ -875,4 +907,231 @@ fn live_gcc_hardening_regression_detected_by_diff_and_sarif() {
     assert!(sarif.contains("stack-canary"));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn default_spec() -> SyntheticSpec {
+    SyntheticSpec {
+        e_type: 3,
+        needed: vec!["libc.so.6"],
+        rpath: None,
+        runpath: None,
+        interpreter: Some("/lib64/ld-linux-x86-64.so.2"),
+        glibc_tag: "GLIBC_2.28",
+        glibc_sym: "fcntl64",
+        dt_relr: false,
+        full_relro: true,
+        nx_enabled: true,
+        canary: true,
+    }
+}
+
+#[test]
+fn diff_detects_colon_separated_runpath_and_rpath_additions_and_removals() {
+    // DT_RUNPATH: appended and removed colon-separated entries
+    let mut base_runpath = default_spec();
+    base_runpath.runpath = Some("$ORIGIN/lib:/usr/local/lib");
+    let mut cand_runpath = default_spec();
+    cand_runpath.runpath = Some("$ORIGIN/lib:/tmp/leak:/opt/vendor/lib");
+
+    let base = analyze_bytes(&build_elf(&base_runpath)).unwrap();
+    let cand = analyze_bytes(&build_elf(&cand_runpath)).unwrap();
+    let diff = diff_analyses(&base, &cand);
+
+    assert!(!diff.passed);
+    assert_eq!(
+        diff.regressions,
+        vec![
+            DiffRegression::AddedRpath {
+                kind: "DT_RUNPATH".to_string(),
+                value: "/opt/vendor/lib".to_string(),
+            },
+            DiffRegression::AddedRpath {
+                kind: "DT_RUNPATH".to_string(),
+                value: "/tmp/leak".to_string(),
+            },
+        ]
+    );
+    assert_eq!(
+        diff.improvements.removed_rpath,
+        vec![("DT_RUNPATH".to_string(), "/usr/local/lib".to_string())]
+    );
+
+    let json = render_diff(OutputFormat::Json, "base.elf", "cand.elf", &diff);
+    assert_valid_json(&json);
+    assert!(json.contains("/opt/vendor/lib"));
+    assert!(json.contains("/tmp/leak"));
+    assert!(json.contains("/usr/local/lib"));
+
+    let sarif = render_diff(OutputFormat::Sarif, "base.elf", "cand.elf", &diff);
+    assert_valid_json(&sarif);
+    assert!(sarif.contains("\"ruleId\": \"BC104\""));
+
+    // DT_RPATH: appended and removed colon-separated entries
+    let mut base_rpath = default_spec();
+    base_rpath.rpath = Some("/opt/legacy:/usr/local/lib");
+    let mut cand_rpath = default_spec();
+    cand_rpath.rpath = Some("/usr/local/lib:/tmp/rpath-leak:/opt/extra");
+
+    let base = analyze_bytes(&build_elf(&base_rpath)).unwrap();
+    let cand = analyze_bytes(&build_elf(&cand_rpath)).unwrap();
+    let diff = diff_analyses(&base, &cand);
+
+    assert!(!diff.passed);
+    assert_eq!(
+        diff.regressions,
+        vec![
+            DiffRegression::AddedRpath {
+                kind: "DT_RPATH".to_string(),
+                value: "/opt/extra".to_string(),
+            },
+            DiffRegression::AddedRpath {
+                kind: "DT_RPATH".to_string(),
+                value: "/tmp/rpath-leak".to_string(),
+            },
+        ]
+    );
+    assert_eq!(
+        diff.improvements.removed_rpath,
+        vec![("DT_RPATH".to_string(), "/opt/legacy".to_string())]
+    );
+
+    // Pure removal of entries from both DT_RPATH and DT_RUNPATH passes with improvements
+    let mut both_base = default_spec();
+    both_base.rpath = Some("/opt/a:/opt/b");
+    both_base.runpath = Some("$ORIGIN/lib:/tmp/stale");
+    let mut both_cand = default_spec();
+    both_cand.rpath = Some("/opt/a");
+    both_cand.runpath = Some("$ORIGIN/lib");
+
+    let base = analyze_bytes(&build_elf(&both_base)).unwrap();
+    let cand = analyze_bytes(&build_elf(&both_cand)).unwrap();
+    let diff = diff_analyses(&base, &cand);
+
+    assert!(diff.passed);
+    assert!(diff.regressions.is_empty());
+    assert_eq!(
+        diff.improvements.removed_rpath,
+        vec![
+            ("DT_RPATH".to_string(), "/opt/b".to_string()),
+            ("DT_RUNPATH".to_string(), "/tmp/stale".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn diff_ignores_reordered_identical_rpath_and_runpath_entries() {
+    let mut base_spec = default_spec();
+    base_spec.rpath = Some("/opt/a:/opt/b:/opt/c");
+    base_spec.runpath = Some("$ORIGIN/lib:/usr/local/lib:/opt/shared");
+
+    let mut cand_spec = default_spec();
+    cand_spec.rpath = Some("/opt/c:/opt/a:/opt/b");
+    cand_spec.runpath = Some("/opt/shared:$ORIGIN/lib:/usr/local/lib:$ORIGIN/lib");
+
+    let base = analyze_bytes(&build_elf(&base_spec)).unwrap();
+    let cand = analyze_bytes(&build_elf(&cand_spec)).unwrap();
+
+    let fwd = diff_analyses(&base, &cand);
+    assert!(fwd.passed);
+    assert!(fwd.regressions.is_empty());
+    assert!(fwd.improvements.is_empty());
+
+    let rev = diff_analyses(&cand, &base);
+    assert!(rev.passed);
+    assert!(rev.regressions.is_empty());
+    assert!(rev.improvements.is_empty());
+}
+
+#[test]
+fn diff_detects_interpreter_changes_across_all_formats() {
+    let base_glibc = analyze_bytes(&build_elf(&default_spec())).unwrap();
+
+    let mut musl_spec = default_spec();
+    musl_spec.interpreter = Some("/lib/ld-musl-x86_64.so.1");
+    let cand_musl = analyze_bytes(&build_elf(&musl_spec)).unwrap();
+
+    let mut no_interp_spec = default_spec();
+    no_interp_spec.interpreter = None;
+    let cand_none = analyze_bytes(&build_elf(&no_interp_spec)).unwrap();
+
+    // Identical interpreter produces 0 regressions
+    let same = diff_analyses(&base_glibc, &base_glibc);
+    assert!(same.passed);
+    assert!(same.regressions.is_empty());
+
+    // Changed PT_INTERP path (glibc -> musl)
+    let changed = diff_analyses(&base_glibc, &cand_musl);
+    assert!(!changed.passed);
+    assert_eq!(
+        changed.regressions,
+        vec![DiffRegression::InterpreterChanged {
+            baseline: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+            candidate: Some("/lib/ld-musl-x86_64.so.1".to_string()),
+        }]
+    );
+
+    let text = render_diff(OutputFormat::Text, "base.elf", "cand.elf", &changed);
+    assert!(text.contains(
+        "[INTERP] PT_INTERP changed (/lib64/ld-linux-x86-64.so.2 -> /lib/ld-musl-x86_64.so.1)"
+    ));
+
+    let md = render_diff(OutputFormat::Markdown, "base.elf", "cand.elf", &changed);
+    assert!(md.contains("`BC106`"));
+    assert!(
+        md.contains("PT_INTERP changed (/lib64/ld-linux-x86-64.so.2 -> /lib/ld-musl-x86_64.so.1)")
+    );
+
+    let json = render_diff(OutputFormat::Json, "base.elf", "cand.elf", &changed);
+    assert_valid_json(&json);
+    assert!(json.contains("\"rule_id\": \"BC106\""));
+    assert!(json.contains("\"kind\": \"interpreter_changed\""));
+    assert!(json.contains("\"baseline\": \"/lib64/ld-linux-x86-64.so.2\""));
+    assert!(json.contains("\"candidate\": \"/lib/ld-musl-x86_64.so.1\""));
+
+    let sarif = render_diff(OutputFormat::Sarif, "base.elf", "cand.elf", &changed);
+    assert_valid_json(&sarif);
+    assert!(sarif.contains("\"id\": \"BC106\""));
+    assert!(sarif.contains("\"name\": \"InterpreterChanged\""));
+    assert!(sarif.contains("\"ruleId\": \"BC106\""));
+    assert!(sarif.contains("/lib/ld-musl-x86_64.so.1"));
+
+    // Removed PT_INTERP (Some -> None)
+    let removed = diff_analyses(&base_glibc, &cand_none);
+    assert!(!removed.passed);
+    assert_eq!(
+        removed.regressions,
+        vec![DiffRegression::InterpreterChanged {
+            baseline: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+            candidate: None,
+        }]
+    );
+    let removed_text = render_diff(OutputFormat::Text, "base.elf", "cand.elf", &removed);
+    assert!(
+        removed_text.contains("[INTERP] PT_INTERP changed (/lib64/ld-linux-x86-64.so.2 -> none)")
+    );
+    let removed_json = render_diff(OutputFormat::Json, "base.elf", "cand.elf", &removed);
+    assert_valid_json(&removed_json);
+    assert!(removed_json.contains("\"candidate\": null"));
+    let removed_sarif = render_diff(OutputFormat::Sarif, "base.elf", "cand.elf", &removed);
+    assert_valid_json(&removed_sarif);
+    assert!(removed_sarif.contains("\"ruleId\": \"BC106\""));
+
+    // Added PT_INTERP (None -> Some)
+    let added = diff_analyses(&cand_none, &base_glibc);
+    assert!(!added.passed);
+    assert_eq!(
+        added.regressions,
+        vec![DiffRegression::InterpreterChanged {
+            baseline: None,
+            candidate: Some("/lib64/ld-linux-x86-64.so.2".to_string()),
+        }]
+    );
+    let added_text = render_diff(OutputFormat::Text, "base.elf", "cand.elf", &added);
+    assert!(added_text.contains("[INTERP] PT_INTERP changed (none -> /lib64/ld-linux-x86-64.so.2)"));
+    let added_json = render_diff(OutputFormat::Json, "base.elf", "cand.elf", &added);
+    assert_valid_json(&added_json);
+    assert!(added_json.contains("\"baseline\": null"));
+    let added_sarif = render_diff(OutputFormat::Sarif, "base.elf", "cand.elf", &added);
+    assert_valid_json(&added_sarif);
+    assert!(added_sarif.contains("\"ruleId\": \"BC106\""));
 }

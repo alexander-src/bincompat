@@ -448,6 +448,14 @@ fn render_diff_text(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
                         "  [HARDENING] {control} regressed ({baseline} -> {candidate})"
                     );
                 }
+                DiffRegression::InterpreterChanged {
+                    baseline,
+                    candidate,
+                } => {
+                    let prev = baseline.as_deref().unwrap_or("none");
+                    let next = candidate.as_deref().unwrap_or("none");
+                    let _ = writeln!(out, "  [INTERP] PT_INTERP changed ({prev} -> {next})");
+                }
             }
         }
     }
@@ -1193,6 +1201,23 @@ fn push_json_regression(out: &mut String, indent: usize, reg: &DiffRegression, c
                 json_str(&message)
             );
         }
+        DiffRegression::InterpreterChanged {
+            baseline,
+            candidate,
+        } => {
+            let base_json = baseline
+                .as_deref()
+                .map_or_else(|| "null".to_string(), json_str);
+            let cand_json = candidate
+                .as_deref()
+                .map_or_else(|| "null".to_string(), json_str);
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"interpreter_changed\", \"baseline\": {base_json}, \"candidate\": {cand_json}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(&message)
+            );
+        }
     }
 }
 
@@ -1280,6 +1305,11 @@ const DIFF_SARIF_RULES: &[SarifRule] = &[
         id: "BC105",
         name: "HardeningRegressed",
         short_description: "Candidate binary weakened a binary hardening control.",
+    },
+    SarifRule {
+        id: "BC106",
+        name: "InterpreterChanged",
+        short_description: "Candidate binary changed its PT_INTERP dynamic linker path.",
     },
 ];
 
@@ -1490,6 +1520,14 @@ fn regression_summary(reg: &DiffRegression) -> (&'static str, String) {
             "BC105",
             format!("hardening {control} regressed ({baseline} -> {candidate})"),
         ),
+        DiffRegression::InterpreterChanged {
+            baseline,
+            candidate,
+        } => {
+            let prev = baseline.as_deref().unwrap_or("none");
+            let next = candidate.as_deref().unwrap_or("none");
+            ("BC106", format!("PT_INTERP changed ({prev} -> {next})"))
+        }
     }
 }
 
