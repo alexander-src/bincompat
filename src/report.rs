@@ -19,6 +19,7 @@ pub enum OutputFormat {
     Json,
     Markdown,
     Sarif,
+    Github,
 }
 
 impl OutputFormat {
@@ -28,8 +29,9 @@ impl OutputFormat {
             "json" => Ok(Self::Json),
             "markdown" | "md" => Ok(Self::Markdown),
             "sarif" => Ok(Self::Sarif),
+            "github" => Ok(Self::Github),
             _ => Err(BincompatError::InvalidArgument(format!(
-                "unknown --format '{spec}' (expected text, json, markdown, or sarif)"
+                "unknown --format '{spec}' (expected text, json, markdown, sarif, or github)"
             ))),
         }
     }
@@ -59,6 +61,7 @@ pub fn render_scan_with_options(
             render_scan_markdown_with_limit(path_label, analysis, symbol_limit)
         }
         OutputFormat::Sarif => render_scan_sarif(path_label, analysis),
+        OutputFormat::Github => render_scan_github(path_label, analysis),
     }
 }
 
@@ -75,6 +78,7 @@ pub fn render_check(
         OutputFormat::Json => render_check_json(path_label, analysis, policy, eval),
         OutputFormat::Markdown => render_check_markdown(path_label, analysis, policy, eval),
         OutputFormat::Sarif => render_check_sarif(path_label, eval),
+        OutputFormat::Github => render_check_github(path_label, eval),
     }
 }
 
@@ -90,29 +94,41 @@ pub fn render_diff(
         OutputFormat::Json => render_diff_json(baseline_label, candidate_label, diff),
         OutputFormat::Markdown => render_diff_markdown(baseline_label, candidate_label, diff),
         OutputFormat::Sarif => render_diff_sarif(baseline_label, candidate_label, diff),
+        OutputFormat::Github => render_diff_github(baseline_label, candidate_label, diff),
     }
 }
 
-/// Renders `bincompat targets` output in the requested format (`text`, `json`, or `markdown`).
+/// Renders `bincompat targets` output in the requested format (`text`, `json`, `markdown`, or `github`).
 pub fn render_targets(format: OutputFormat) -> String {
     match format {
         OutputFormat::Text => {
+            let distro_width = DISTRO_BASELINES
+                .iter()
+                .map(|d| d.display_name.len())
+                .max()
+                .unwrap_or(0)
+                .max(32);
             let mut out = String::new();
             let _ = writeln!(out, "bincompat targets (built-in Linux distro baselines)");
             let _ = writeln!(
                 out,
-                "  {:<14} {:<32} {:<8} {:<9} DT_RELR",
-                "TARGET", "DISTRO", "GLIBC", "GLIBCXX"
+                "  {:<14} {:<width$} {:<8} {:<9} DT_RELR",
+                "TARGET",
+                "DISTRO",
+                "GLIBC",
+                "GLIBCXX",
+                width = distro_width
             );
             for d in DISTRO_BASELINES {
                 let _ = writeln!(
                     out,
-                    "  {:<14} {:<32} {:<8} {:<9} {}",
+                    "  {:<14} {:<width$} {:<8} {:<9} {}",
                     d.id,
                     d.display_name,
                     d.glibc,
                     d.glibcxx,
-                    if d.supports_dt_relr { "yes" } else { "no" }
+                    if d.supports_dt_relr { "yes" } else { "no" },
+                    width = distro_width
                 );
             }
             out
@@ -149,15 +165,27 @@ pub fn render_targets(format: OutputFormat) -> String {
             for d in DISTRO_BASELINES {
                 let _ = writeln!(
                     out,
-                    "| `{}` | {} | `{}` | `{}` | {} |",
-                    d.id,
-                    d.display_name,
-                    d.glibc,
-                    d.glibcxx,
+                    "| {} | {} | {} | {} | {} |",
+                    md_code(d.id),
+                    md_escape(d.display_name),
+                    md_code(d.glibc),
+                    md_code(d.glibcxx),
                     if d.supports_dt_relr { "yes" } else { "no" }
                 );
             }
             out
+        }
+        OutputFormat::Github => {
+            let summary = DISTRO_BASELINES
+                .iter()
+                .map(|d| format!("{} (glibc {}, glibcxx {})", d.id, d.glibc, d.glibcxx))
+                .collect::<Vec<_>>()
+                .join(", ");
+            format!(
+                "::notice title={}::{}\n",
+                github_escape_property("bincompat targets"),
+                github_escape_data(&summary)
+            )
         }
     }
 }
@@ -281,14 +309,24 @@ fn render_scan_text_with_limit(
     }
 
     let matrix = evaluate_distro_matrix(analysis);
+    let target_width = matrix
+        .iter()
+        .map(|entry| entry.baseline.display_name.len())
+        .max()
+        .unwrap_or(0)
+        .max(32);
+    let divider_width = (target_width + 32).max(78);
     let _ = writeln!(out);
     let _ = writeln!(out, "Distro Compatibility:");
     let _ = writeln!(
         out,
-        "  {:<18} {:<10} {:<12} STATUS",
-        "TARGET", "GLIBC", "GLIBCXX"
+        "  {:<width$} {:<10} {:<12} STATUS",
+        "TARGET",
+        "GLIBC",
+        "GLIBCXX",
+        width = target_width
     );
-    let _ = writeln!(out, "  {}", "-".repeat(78));
+    let _ = writeln!(out, "  {}", "-".repeat(divider_width));
     for entry in &matrix {
         let status = if entry.compatible {
             "OK".to_string()
@@ -297,8 +335,12 @@ fn render_scan_text_with_limit(
         };
         let _ = writeln!(
             out,
-            "  {:<18} {:<10} {:<12} {}",
-            entry.baseline.display_name, entry.baseline.glibc, entry.baseline.glibcxx, status
+            "  {:<width$} {:<10} {:<12} {}",
+            entry.baseline.display_name,
+            entry.baseline.glibc,
+            entry.baseline.glibcxx,
+            status,
+            width = target_width
         );
     }
 
@@ -572,7 +614,7 @@ fn render_scan_markdown_with_limit(
 ) -> String {
     let mut out = String::new();
     let endian = endian_label(analysis.endianness);
-    let _ = writeln!(out, "## bincompat scan: `{}`", md_escape(path_label));
+    let _ = writeln!(out, "## bincompat scan: {}", md_code(path_label));
     let _ = writeln!(out);
     let _ = writeln!(out, "| Property | Value |");
     let _ = writeln!(out, "| --- | --- |");
@@ -602,9 +644,9 @@ fn render_scan_markdown_with_limit(
         "none".to_string()
     } else {
         format!(
-            "present ({}: `{}`)",
+            "present ({}: {})",
             analysis.fortified_symbols.len(),
-            md_escape(&format_name_preview(
+            md_code(&format_name_preview(
                 &analysis.fortified_symbols,
                 symbol_limit
             ))
@@ -612,16 +654,16 @@ fn render_scan_markdown_with_limit(
     };
     let _ = writeln!(out, "| Fortify | {fortify_md} |");
     if let Some(interp) = &analysis.interpreter {
-        let _ = writeln!(out, "| Interpreter | `{}` |", md_escape(interp));
+        let _ = writeln!(out, "| Interpreter | {} |", md_code(interp));
     }
     if let Some(soname) = &analysis.soname {
-        let _ = writeln!(out, "| SONAME | `{}` |", md_escape(soname));
+        let _ = writeln!(out, "| SONAME | {} |", md_code(soname));
     }
     if let Some(rpath) = &analysis.rpath {
-        let _ = writeln!(out, "| DT_RPATH | `{}` |", md_escape(rpath));
+        let _ = writeln!(out, "| DT_RPATH | {} |", md_code(rpath));
     }
     if let Some(runpath) = &analysis.runpath {
-        let _ = writeln!(out, "| DT_RUNPATH | `{}` |", md_escape(runpath));
+        let _ = writeln!(out, "| DT_RUNPATH | {} |", md_code(runpath));
     }
     let needed = if analysis.needed.is_empty() {
         "(none)".to_string()
@@ -629,7 +671,7 @@ fn render_scan_markdown_with_limit(
         analysis
             .needed
             .iter()
-            .map(|n| format!("`{}`", md_escape(n)))
+            .map(|n| md_code(n))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -641,7 +683,7 @@ fn render_scan_markdown_with_limit(
         analysis
             .max_versions
             .iter()
-            .map(|(k, v)| format!("`{k}_{v}`"))
+            .map(|(k, v)| md_code(&format!("{k}_{v}")))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -651,7 +693,7 @@ fn render_scan_markdown_with_limit(
         let tags = analysis
             .abi_tags
             .iter()
-            .map(|t| format!("`{}` (`{}`)", md_escape(&t.tag), md_escape(&t.library)))
+            .map(|t| format!("{} ({})", md_code(&t.tag), md_code(&t.library)))
             .collect::<Vec<_>>()
             .join(", ");
         let _ = writeln!(out, "| ABI Tags | {tags} |");
@@ -674,9 +716,9 @@ fn render_scan_markdown_with_limit(
         };
         let _ = writeln!(
             out,
-            "| {} (`{}`) | {} | {} | {} |",
-            entry.baseline.display_name,
-            entry.baseline.id,
+            "| {} ({}) | {} | {} | {} |",
+            md_escape(entry.baseline.display_name),
+            md_code(entry.baseline.id),
             entry.baseline.glibc,
             entry.baseline.glibcxx,
             status
@@ -693,11 +735,11 @@ fn render_scan_markdown_with_limit(
             let preview = format_symbol_preview(&req.symbols, symbol_limit);
             let _ = writeln!(
                 out,
-                "| `{}` | `{}` | {} | `{}` |",
-                md_escape(&req.library),
-                md_escape(&req.raw_tag),
+                "| {} | {} | {} | {} |",
+                md_code(&req.library),
+                md_code(&req.raw_tag),
                 req.symbols.len(),
-                md_escape(&preview)
+                md_code(&preview)
             );
         }
     }
@@ -718,7 +760,7 @@ fn render_check_markdown(
     } else {
         rules
             .iter()
-            .map(|r| format!("`{}`", md_escape(r)))
+            .map(|r| md_code(r))
             .collect::<Vec<_>>()
             .join(", ")
     };
@@ -752,9 +794,9 @@ fn render_diff_markdown(baseline_label: &str, candidate_label: &str, diff: &Bina
     let mut out = String::new();
     let _ = writeln!(
         out,
-        "## bincompat diff: `{}` -> `{}`",
-        md_escape(baseline_label),
-        md_escape(candidate_label)
+        "## bincompat diff: {} -> {}",
+        md_code(baseline_label),
+        md_code(candidate_label)
     );
     let _ = writeln!(out);
     if diff.passed {
@@ -781,7 +823,7 @@ fn render_diff_markdown(baseline_label: &str, candidate_label: &str, diff: &Bina
         let _ = writeln!(out, "### Improvements");
         let _ = writeln!(out);
         for lib in &diff.improvements.removed_needed {
-            let _ = writeln!(out, "- Removed `DT_NEEDED`: `{}`", md_escape(lib));
+            let _ = writeln!(out, "- Removed `DT_NEEDED`: {}", md_code(lib));
         }
         for (family, old_v, new_v) in &diff.improvements.lowered_versions {
             let next = new_v
@@ -789,33 +831,28 @@ fn render_diff_markdown(baseline_label: &str, candidate_label: &str, diff: &Bina
                 .map_or_else(|| "none".to_string(), ToString::to_string);
             let _ = writeln!(
                 out,
-                "- Lowered `{}` floor: `{old_v}` -> `{next}`",
-                md_escape(family)
+                "- Lowered {} floor: `{old_v}` -> `{next}`",
+                md_code(family)
             );
         }
         for (library, tag) in &diff.improvements.removed_abi_tags {
             let _ = writeln!(
                 out,
-                "- Removed ABI tag `{}` (`{}`)",
-                md_escape(tag),
-                md_escape(library)
+                "- Removed ABI tag {} ({})",
+                md_code(tag),
+                md_code(library)
             );
         }
         for (kind, value) in &diff.improvements.removed_rpath {
-            let _ = writeln!(
-                out,
-                "- Removed `{}`: `{}`",
-                md_escape(kind),
-                md_escape(value)
-            );
+            let _ = writeln!(out, "- Removed {}: {}", md_code(kind), md_code(value));
         }
         for (control, before, after) in &diff.improvements.hardening_improved {
             let _ = writeln!(
                 out,
-                "- Hardening `{}` improved: `{}` -> `{}`",
-                md_escape(control),
-                md_escape(before),
-                md_escape(after)
+                "- Hardening {} improved: {} -> {}",
+                md_code(control),
+                md_code(before),
+                md_code(after)
             );
         }
     }
@@ -1481,6 +1518,7 @@ const DIFF_SARIF_RULES: &[SarifRule] = &[
 ];
 
 fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
+    let normalized_uri = normalize_sarif_uri(path_label);
     let mut out = String::new();
     out.push_str("{\n");
     push_json_kv_str(&mut out, 2, "$schema", SARIF_SCHEMA_URI, true);
@@ -1490,7 +1528,8 @@ fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
     push_sarif_tool(&mut out, 6, &[]);
     let _ = writeln!(
         out,
-        "      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}, \"has_dt_relr\": {}, \"has_fortify_symbols\": {}}}",
+        "      \"artifacts\": [{{\"location\": {{\"uri\": {}}}}}],\n      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}, \"has_dt_relr\": {}, \"has_fortify_symbols\": {}}}",
+        json_str(&normalized_uri),
         json_str(path_label),
         json_str(&analysis.elf_type),
         json_str(&analysis.machine),
@@ -1524,6 +1563,7 @@ fn render_sarif_envelope(
     rules: &[SarifRule],
     results: &[(&'static str, String)],
 ) -> String {
+    let normalized_uri = normalize_sarif_uri(artifact_uri);
     let mut out = String::new();
     out.push_str("{\n");
     push_json_kv_str(&mut out, 2, "$schema", SARIF_SCHEMA_URI, true);
@@ -1537,13 +1577,17 @@ fn render_sarif_envelope(
     } else {
         out.push('\n');
         for (i, (rule_id, msg)) in results.iter().enumerate() {
+            let rule_index = rules
+                .iter()
+                .position(|r| r.id == *rule_id)
+                .expect("SARIF result ruleId must exist in tool.driver.rules");
             let comma = if i + 1 < results.len() { "," } else { "" };
             let _ = writeln!(
                 out,
-                "        {{\"ruleId\": {}, \"level\": \"error\", \"message\": {{\"text\": {}}}, \"locations\": [{{\"physicalLocation\": {{\"artifactLocation\": {{\"uri\": {}}}}}}}]}}{comma}",
+                "        {{\"ruleId\": {}, \"ruleIndex\": {rule_index}, \"level\": \"error\", \"message\": {{\"text\": {}}}, \"locations\": [{{\"physicalLocation\": {{\"artifactLocation\": {{\"uri\": {}}}}}}}]}}{comma}",
                 json_str(rule_id),
                 json_str(msg),
-                json_str(artifact_uri)
+                json_str(&normalized_uri)
             );
         }
         out.push_str("      ]\n");
@@ -1551,6 +1595,115 @@ fn render_sarif_envelope(
     out.push_str("    }\n");
     out.push_str("  ]\n");
     out.push_str("}\n");
+    out
+}
+
+fn render_scan_github(path_label: &str, analysis: &BinaryAnalysis) -> String {
+    let mut out = String::new();
+    let matrix = evaluate_distro_matrix(analysis);
+    let ok_count = matrix.iter().filter(|entry| entry.compatible).count();
+    let incompat: Vec<&str> = matrix
+        .iter()
+        .filter(|entry| !entry.compatible)
+        .map(|entry| entry.baseline.id)
+        .collect();
+    let max_vers = if analysis.max_versions.is_empty() {
+        "none".to_string()
+    } else {
+        analysis
+            .max_versions
+            .iter()
+            .map(|(k, v)| format!("{k}_{v}"))
+            .collect::<Vec<_>>()
+            .join(", ")
+    };
+    let summary = format!(
+        "{} ({}, {}); PIE={}, RELRO={}, NX={}, canary={}, fortify={}; max-versions={}; distros={}/{} compatible",
+        analysis.elf_type,
+        analysis.machine,
+        if analysis.is_dynamic {
+            "dynamic"
+        } else {
+            "static"
+        },
+        analysis.hardening.pie.as_str(),
+        analysis.hardening.relro.as_str(),
+        analysis.hardening.nx.as_str(),
+        canary_label(analysis.hardening.stack_canary),
+        if analysis.has_fortify_symbols() {
+            "present"
+        } else {
+            "none"
+        },
+        max_vers,
+        ok_count,
+        matrix.len()
+    );
+    let file_prop = github_escape_property(path_label);
+    let _ = writeln!(
+        out,
+        "::notice file={file_prop},title={}::{}",
+        github_escape_property("bincompat scan"),
+        github_escape_data(&summary)
+    );
+    if !incompat.is_empty() {
+        let _ = writeln!(
+            out,
+            "::warning file={file_prop},title={}::{}",
+            github_escape_property("bincompat distro compatibility"),
+            github_escape_data(&format!("incompatible with {}", incompat.join(", ")))
+        );
+    }
+    out
+}
+
+fn render_check_github(path_label: &str, eval: &PolicyEvaluation) -> String {
+    let mut out = String::new();
+    let file_prop = github_escape_property(path_label);
+    if eval.passed {
+        let _ = writeln!(
+            out,
+            "::notice file={file_prop},title={}::{}",
+            github_escape_property("bincompat check PASS"),
+            github_escape_data(&format!("PASS ({path_label}): 0 policy violations"))
+        );
+        return out;
+    }
+    for violation in &eval.violations {
+        let (rule_id, msg) = violation_summary(violation);
+        let _ = writeln!(
+            out,
+            "::error file={file_prop},title={}::{}",
+            github_escape_property(&format!("bincompat {rule_id}")),
+            github_escape_data(&msg)
+        );
+    }
+    out
+}
+
+fn render_diff_github(baseline_label: &str, candidate_label: &str, diff: &BinaryDiff) -> String {
+    let mut out = String::new();
+    let file_prop = github_escape_property(candidate_label);
+    if diff.passed {
+        let _ = writeln!(
+            out,
+            "::notice file={file_prop},title={}::{}",
+            github_escape_property("bincompat diff PASS"),
+            github_escape_data(&format!(
+                "PASS ({baseline_label} -> {candidate_label}): 0 regressions"
+            ))
+        );
+        return out;
+    }
+    for reg in &diff.regressions {
+        let (rule_id, msg) = regression_summary(reg);
+        let _ = writeln!(
+            out,
+            "::error file={file_prop},title={}::{}",
+            github_escape_property(&format!("bincompat {rule_id}")),
+            github_escape_data(&msg)
+        );
+    }
     out
 }
 
@@ -1828,10 +1981,110 @@ fn format_name_preview(names: &[String], limit: usize) -> String {
 }
 
 fn md_escape(input: &str) -> String {
-    input
-        .replace('\\', "\\\\")
-        .replace('|', "\\|")
-        .replace('\n', " ")
+    let mut out = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '`' => out.push_str("\\`"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                out.push(' ');
+            }
+            '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn md_code(input: &str) -> String {
+    let mut sanitized = String::with_capacity(input.len());
+    let mut chars = input.chars().peekable();
+    while let Some(ch) = chars.next() {
+        match ch {
+            '|' => sanitized.push_str("\\|"),
+            '\r' => {
+                if chars.peek() == Some(&'\n') {
+                    chars.next();
+                }
+                sanitized.push(' ');
+            }
+            '\n' => sanitized.push(' '),
+            c => sanitized.push(c),
+        }
+    }
+
+    let mut max_run = 0usize;
+    let mut cur_run = 0usize;
+    for ch in sanitized.chars() {
+        if ch == '`' {
+            cur_run += 1;
+            if cur_run > max_run {
+                max_run = cur_run;
+            }
+        } else {
+            cur_run = 0;
+        }
+    }
+
+    let fence = "`".repeat(max_run + 1);
+    let needs_pad = sanitized.starts_with('`')
+        || sanitized.ends_with('`')
+        || (sanitized.starts_with(' ') && sanitized.ends_with(' ') && !sanitized.trim().is_empty());
+    if needs_pad {
+        format!("{fence} {sanitized} {fence}")
+    } else {
+        format!("{fence}{sanitized}{fence}")
+    }
+}
+
+fn normalize_sarif_uri(path_label: &str) -> String {
+    let forward = path_label.replace('\\', "/");
+    let mut trimmed = forward.as_str();
+    while trimmed.len() > 2 && trimmed.starts_with("./") {
+        trimmed = &trimmed[2..];
+    }
+    let mut out = String::with_capacity(trimmed.len());
+    for &b in trimmed.as_bytes() {
+        if b.is_ascii_alphanumeric() || matches!(b, b'-' | b'.' | b'_' | b'~' | b'/') {
+            out.push(b as char);
+        } else {
+            let _ = write!(out, "%{b:02X}");
+        }
+    }
+    out
+}
+
+fn github_escape_property(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            ':' => out.push_str("%3A"),
+            ',' => out.push_str("%2C"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn github_escape_data(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '%' => out.push_str("%25"),
+            '\r' => out.push_str("%0D"),
+            '\n' => out.push_str("%0A"),
+            c => out.push(c),
+        }
+    }
+    out
 }
 
 fn json_str(input: &str) -> String {
@@ -1927,6 +2180,67 @@ mod tests {
             OutputFormat::Markdown
         );
         assert_eq!(OutputFormat::parse("sarif").unwrap(), OutputFormat::Sarif);
+        assert_eq!(OutputFormat::parse("github").unwrap(), OutputFormat::Github);
+        assert_eq!(OutputFormat::parse("GITHUB").unwrap(), OutputFormat::Github);
         assert!(OutputFormat::parse("yaml").is_err());
+    }
+
+    #[test]
+    fn escapes_markdown_table_cells_and_fences_backtick_code_spans() {
+        assert_eq!(md_escape("a\\b|c`d\r\ne\rf\ng"), "a\\\\b\\|c\\`d e f g");
+        assert_eq!(md_code("build/app"), "`build/app`");
+        assert_eq!(md_code("foo`bar"), "``foo`bar``");
+        assert_eq!(md_code("`app`"), "`` `app` ``");
+        assert_eq!(md_code("a``b"), "```a``b```");
+        assert_eq!(md_code("dir|`x`\r\napp"), "``dir\\|`x` app``");
+    }
+
+    #[test]
+    fn normalizes_sarif_uris_for_windows_dot_prefix_and_rfc3986() {
+        assert_eq!(normalize_sarif_uri("./build/app.elf"), "build/app.elf");
+        assert_eq!(normalize_sarif_uri("././dist/app.elf"), "dist/app.elf");
+        assert_eq!(
+            normalize_sarif_uri(".\\build\\Release\\my app [v1]#2?x=1&y=2%3.elf"),
+            "build/Release/my%20app%20%5Bv1%5D%232%3Fx%3D1%26y%3D2%253.elf"
+        );
+        assert_eq!(
+            normalize_sarif_uri("C:\\Users\\dev\\app.elf"),
+            "C%3A/Users/dev/app.elf"
+        );
+        assert_eq!(
+            normalize_sarif_uri("unreserved-09._~/bin"),
+            "unreserved-09._~/bin"
+        );
+    }
+
+    #[test]
+    fn sarif_rule_indices_match_driver_rules_for_check_and_diff() {
+        for rules in [CHECK_SARIF_RULES, DIFF_SARIF_RULES] {
+            let items: Vec<(&'static str, String)> = rules
+                .iter()
+                .map(|rule| (rule.id, format!("msg for {}", rule.id)))
+                .collect();
+            let sarif = render_sarif_envelope("./build/my app.elf", rules, &items);
+            assert!(sarif.contains("\"uri\": \"build/my%20app.elf\""));
+            for (idx, rule) in rules.iter().enumerate() {
+                let expected = format!("\"ruleId\": \"{}\", \"ruleIndex\": {idx}", rule.id);
+                assert!(
+                    sarif.contains(&expected),
+                    "missing {expected} in SARIF:\n{sarif}"
+                );
+            }
+        }
+    }
+
+    #[test]
+    fn escapes_github_actions_properties_and_data() {
+        assert_eq!(
+            github_escape_property("a%b:c,d\re\nf"),
+            "a%25b%3Ac%2Cd%0De%0Af"
+        );
+        assert_eq!(
+            github_escape_data("100% ok: a, b\r\nline2"),
+            "100%25 ok: a, b%0D%0Aline2"
+        );
     }
 }

@@ -32,14 +32,17 @@ bincompat check ./build/app \
 # Fail CI if a new build adds DT_NEEDED entries, raises symbol version floors, adds RPATH/ABI tags, or drops hardening
 bincompat diff ./releases/v1/app ./build/app
 
+# Emit native GitHub Actions workflow annotations directly in CI
+bincompat check ./build/app --target rhel-8 --format github
+
 # Write SARIF directly to a file for GitHub Code Scanning uploads
 bincompat check ./build/app --target rhel-8 --format sarif -o bincompat.sarif
 
-# List built-in Linux distro baselines (text, json, or markdown)
+# List built-in Linux distro baselines (text, json, markdown, or github)
 bincompat targets
 ```
 
-All report commands accept `--format text|json|markdown|sarif` and `-o` / `--out <FILE>` (SARIF 2.1.0 emits rules `BC001`..`BC011` for `check` and `BC101`..`BC106` for `diff`).
+All report commands accept `--format text|json|markdown|sarif|github` and `-o` / `--out <FILE>` (SARIF 2.1.0 emits rules `BC001`..`BC011` for `check` and `BC101`..`BC106` for `diff`).
 
 Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `ubuntu-22.04`, `debian-12`, `ubuntu-24.04`, `rhel-10` (`rocky-10`), and `debian-13`.
 

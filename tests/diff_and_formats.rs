@@ -2316,3 +2316,241 @@ fn cli_scan_all_symbols_and_check_diff_quiet_flags() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn report_distro_alignment_markdown_escaping_sarif_uri_and_rule_index() {
+    let mut base_spec = default_spec();
+    base_spec.glibc_tag = "GLIBC_2.28";
+    base_spec.glibc_sym = "fcntl64";
+    let base = analyze_bytes(&build_elf(&base_spec)).unwrap();
+
+    let mut cand_spec = default_spec();
+    cand_spec.e_type = 2; // no-PIE -> BC004
+    cand_spec.needed = vec!["libc.so.6", "libssl.so.3"]; // BC009 / BC101
+    cand_spec.runpath = Some("/opt/a|b`c"); // BC003 / BC104 + Markdown special chars
+    cand_spec.interpreter = Some("/lib/ld-musl-x86_64.so.1"); // BC008 / BC106
+    cand_spec.glibc_tag = "GLIBC_2.38"; // BC001 / BC102
+    cand_spec.glibc_sym = "__isoc23_strtol";
+    cand_spec.dt_relr = true; // BC002 / BC103
+    let cand = analyze_bytes(&build_elf(&cand_spec)).unwrap();
+
+    // 1. Distro compatibility table aligns every row cleanly with the header columns
+    let scan_text = render_scan(OutputFormat::Text, "base.elf", &base);
+    let mut lines = scan_text.lines();
+    assert!(lines.any(|l| l == "Distro Compatibility:"));
+    let header = lines.next().expect("distro table header");
+    let glibc_col = header.find("GLIBC").expect("GLIBC column");
+    let glibcxx_col = header.find("GLIBCXX").expect("GLIBCXX column");
+    let status_col = header.find("STATUS").expect("STATUS column");
+    assert!(
+        glibc_col >= 34,
+        "TARGET column should accommodate 32+ char labels (header: {header:?})"
+    );
+    let divider = lines.next().expect("distro table divider");
+    assert!(divider.trim().chars().all(|c| c == '-'));
+
+    let mut row_count = 0usize;
+    for row in lines {
+        if row.trim().is_empty() {
+            break;
+        }
+        row_count += 1;
+        assert!(
+            row.len() > status_col,
+            "row shorter than STATUS column: {row:?}"
+        );
+        assert!(
+            row[glibc_col..].starts_with("2."),
+            "GLIBC column misaligned at col {glibc_col} in row: {row:?}"
+        );
+        assert!(
+            row[glibcxx_col..].starts_with("3."),
+            "GLIBCXX column misaligned at col {glibcxx_col} in row: {row:?}"
+        );
+        assert!(
+            row[status_col..].starts_with("OK") || row[status_col..].starts_with("FAIL"),
+            "STATUS column misaligned at col {status_col} in row: {row:?}"
+        );
+    }
+    assert!(row_count >= 10, "expected all distro rows, got {row_count}");
+
+    // 2. Markdown escaping handles pipes, backticks, and CRLF without breaking GFM table rows
+    let tricky_path = "dir|`weird`\r\napp.elf";
+    let scan_md = render_scan(OutputFormat::Markdown, tricky_path, &cand);
+    assert!(scan_md.contains("## bincompat scan: ``dir\\|`weird` app.elf``"));
+    assert!(scan_md.contains("| DT_RUNPATH | ``/opt/a\\|b`c`` |"));
+    assert!(!scan_md.contains('\r'));
+
+    // 3. SARIF normalizes URIs (Windows slashes, leading ./, RFC 3986 percent-encoding)
+    //    and emits accurate ruleIndex matching tool.driver.rules across scan, check, and diff
+    let win_reserved_path = ".\\build\\my app [v1]#2.elf";
+    let expected_uri = "build/my%20app%20%5Bv1%5D%232.elf";
+
+    let scan_sarif = render_scan(OutputFormat::Sarif, win_reserved_path, &cand);
+    assert_valid_json(&scan_sarif);
+    assert!(scan_sarif.contains(&format!("\"uri\": \"{expected_uri}\"")));
+
+    let mut policy = Policy::default();
+    policy.apply_distro_target("rhel-8").unwrap();
+    policy.forbid_rpath = true;
+    policy.require_pie = true;
+    policy.forbid_needed.insert("libssl.so.3".to_string());
+    let eval = policy.evaluate(&cand);
+    let check_sarif = render_check(
+        OutputFormat::Sarif,
+        win_reserved_path,
+        &cand,
+        &policy,
+        &eval,
+    );
+    assert_valid_json(&check_sarif);
+    assert!(check_sarif.contains(&format!("\"uri\": \"{expected_uri}\"")));
+    for (rule_id, rule_index) in [
+        ("BC001", 0),
+        ("BC002", 1),
+        ("BC003", 2),
+        ("BC004", 3),
+        ("BC008", 7),
+        ("BC009", 8),
+    ] {
+        let needle = format!("\"ruleId\": \"{rule_id}\", \"ruleIndex\": {rule_index}");
+        assert!(
+            check_sarif.contains(&needle),
+            "expected {needle} in check SARIF:\n{check_sarif}"
+        );
+    }
+
+    let diff = diff_analyses(&base, &cand);
+    let diff_sarif = render_diff(OutputFormat::Sarif, "base.elf", win_reserved_path, &diff);
+    assert_valid_json(&diff_sarif);
+    assert!(diff_sarif.contains(&format!("\"uri\": \"{expected_uri}\"")));
+    for (rule_id, rule_index) in [
+        ("BC101", 0),
+        ("BC102", 1),
+        ("BC103", 2),
+        ("BC104", 3),
+        ("BC106", 5),
+    ] {
+        let needle = format!("\"ruleId\": \"{rule_id}\", \"ruleIndex\": {rule_index}");
+        assert!(
+            diff_sarif.contains(&needle),
+            "expected {needle} in diff SARIF:\n{diff_sarif}"
+        );
+    }
+}
+
+#[test]
+fn cli_and_library_github_format_annotations_and_escaping() {
+    let mut base_spec = default_spec();
+    base_spec.glibc_tag = "GLIBC_2.28";
+    base_spec.glibc_sym = "fcntl64";
+    let base_bytes = build_elf(&base_spec);
+    let base = analyze_bytes(&base_bytes).unwrap();
+
+    let mut cand_spec = default_spec();
+    cand_spec.needed = vec!["libc.so.6", "libz.so.1"];
+    cand_spec.glibc_tag = "GLIBC_2.38";
+    cand_spec.glibc_sym = "__isoc23_strtol";
+    cand_spec.dt_relr = true;
+    let cand_bytes = build_elf(&cand_spec);
+    let cand = analyze_bytes(&cand_bytes).unwrap();
+
+    // Library-level GitHub Actions escaping for %, :, ,, CR, LF in file property and message
+    let nasty_label = "dir:1,2%3\r\napp.elf";
+    let mut rhel8 = Policy::default();
+    rhel8.apply_distro_target("rhel-8").unwrap();
+
+    let pass_eval = rhel8.evaluate(&base);
+    let check_pass_gh = render_check(OutputFormat::Github, nasty_label, &base, &rhel8, &pass_eval);
+    assert!(check_pass_gh.starts_with(
+        "::notice file=dir%3A1%2C2%253%0D%0Aapp.elf,title=bincompat check PASS::PASS (dir:1,2%253%0D%0Aapp.elf): 0 policy violations"
+    ));
+
+    let fail_eval = rhel8.evaluate(&cand);
+    let check_fail_gh = render_check(OutputFormat::Github, nasty_label, &cand, &rhel8, &fail_eval);
+    assert!(
+        check_fail_gh.contains("::error file=dir%3A1%2C2%253%0D%0Aapp.elf,title=bincompat BC001::")
+    );
+    assert!(
+        check_fail_gh.contains("::error file=dir%3A1%2C2%253%0D%0Aapp.elf,title=bincompat BC002::")
+    );
+
+    let diff_fail = diff_analyses(&base, &cand);
+    let diff_fail_gh = render_diff(OutputFormat::Github, "base.elf", nasty_label, &diff_fail);
+    assert!(
+        diff_fail_gh.contains("::error file=dir%3A1%2C2%253%0D%0Aapp.elf,title=bincompat BC101::")
+    );
+    assert!(
+        diff_fail_gh.contains("::error file=dir%3A1%2C2%253%0D%0Aapp.elf,title=bincompat BC102::")
+    );
+
+    let diff_pass = diff_analyses(&base, &base);
+    let diff_pass_gh = render_diff(OutputFormat::Github, "base.elf", "base.elf", &diff_pass);
+    assert!(diff_pass_gh.contains("::notice file=base.elf,title=bincompat diff PASS::"));
+
+    // CLI end-to-end --format github across check, diff, scan, and targets
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("bincompat_github_fmt_{pid}"));
+    fs::create_dir_all(&dir).unwrap();
+    let base_path = dir.join("base.elf");
+    let cand_path = dir.join("cand.elf");
+    fs::write(&base_path, &base_bytes).unwrap();
+    fs::write(&cand_path, &cand_bytes).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    let cli_check_fail = Command::new(bin)
+        .args(["check", "--target=rhel-8", "--format=github"])
+        .arg(&cand_path)
+        .output()
+        .unwrap();
+    assert_eq!(cli_check_fail.status.code(), Some(1));
+    let cli_check_str = String::from_utf8(cli_check_fail.stdout).unwrap();
+    assert!(cli_check_str.contains("::error file="));
+    assert!(cli_check_str.contains(",title=bincompat BC001::"));
+    assert!(cli_check_str.contains(",title=bincompat BC002::"));
+
+    let cli_check_pass = Command::new(bin)
+        .args(["check", "--target=rhel-8", "--format=github"])
+        .arg(&base_path)
+        .output()
+        .unwrap();
+    assert_eq!(cli_check_pass.status.code(), Some(0));
+    let cli_check_pass_str = String::from_utf8(cli_check_pass.stdout).unwrap();
+    assert!(cli_check_pass_str.contains("::notice file="));
+    assert!(cli_check_pass_str.contains("title=bincompat check PASS::"));
+
+    let cli_diff_fail = Command::new(bin)
+        .args(["diff", "--format=github"])
+        .arg(&base_path)
+        .arg(&cand_path)
+        .output()
+        .unwrap();
+    assert_eq!(cli_diff_fail.status.code(), Some(1));
+    let cli_diff_str = String::from_utf8(cli_diff_fail.stdout).unwrap();
+    assert!(cli_diff_str.contains("::error file="));
+    assert!(cli_diff_str.contains(",title=bincompat BC101::"));
+    assert!(cli_diff_str.contains(",title=bincompat BC102::"));
+
+    let cli_scan = Command::new(bin)
+        .args(["scan", "--format=github"])
+        .arg(&cand_path)
+        .output()
+        .unwrap();
+    assert_eq!(cli_scan.status.code(), Some(0));
+    let cli_scan_str = String::from_utf8(cli_scan.stdout).unwrap();
+    assert!(cli_scan_str.contains("::notice file="));
+    assert!(cli_scan_str.contains("title=bincompat scan::"));
+    assert!(cli_scan_str.contains("::warning file="));
+
+    let cli_targets = Command::new(bin)
+        .args(["targets", "--format=github"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_targets.status.code(), Some(0));
+    let cli_targets_str = String::from_utf8(cli_targets.stdout).unwrap();
+    assert!(cli_targets_str.starts_with("::notice title=bincompat targets::"));
+    assert!(cli_targets_str.contains("rhel-8"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

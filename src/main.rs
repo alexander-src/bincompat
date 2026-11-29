@@ -19,11 +19,11 @@ USAGE:
   bincompat scan <path> [options] [-- <path>]
   bincompat check <path> [options] [-- <path>]
   bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
-  bincompat targets [--format text|json|markdown] [--out <FILE>]
+  bincompat targets [--format text|json|markdown|github] [--out <FILE>]
   bincompat --help | --version
 
 GLOBAL OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show help (global or per-subcommand)
   --                           Treat all remaining arguments as positional paths
@@ -68,7 +68,7 @@ USAGE:
   bincompat scan [options] [--] <path>
 
 OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github
   -o, --out <FILE>             Write report to FILE instead of stdout
   --all-symbols                Show all versioned and fortified symbols without truncation
   -h, --help                   Show this help message
@@ -100,7 +100,7 @@ OPTIONS:
   --require-canary             Fail if no stack canary symbol reference is found
   --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
-  --format <FMT>               Output format: text (default), json, markdown, sarif
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when policy check passes (exit 0)
   -h, --help                   Show this help message
@@ -117,7 +117,7 @@ USAGE:
   bincompat diff [options] [--] <baseline> <candidate>
 
 OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
   -h, --help                   Show this help message
@@ -133,7 +133,7 @@ USAGE:
   bincompat targets [options]
 
 OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown
+  --format <FMT>               Output format: text (default), json, markdown, github
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -408,7 +408,7 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
                 format = OutputFormat::parse(raw)?;
                 if format == OutputFormat::Sarif {
                     return Err(BincompatError::InvalidArgument(
-                        "targets does not support --format sarif (expected text, json, or markdown)"
+                        "targets does not support --format sarif (expected text, json, markdown, or github)"
                             .to_string(),
                     ));
                 }
@@ -501,7 +501,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
 
     let path = path.ok_or_else(|| {
         BincompatError::InvalidArgument(
-            "usage: bincompat scan <path> [--format text|json|markdown|sarif] [--out <FILE>] [--all-symbols]"
+            "usage: bincompat scan <path> [--format text|json|markdown|sarif|github] [--out <FILE>] [--all-symbols]"
                 .to_string(),
         )
     })?;
@@ -587,7 +587,7 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
 
     let (Some(baseline), Some(candidate)) = (baseline, candidate) else {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat diff <baseline> <candidate> [--format text|json|markdown|sarif] [--out <FILE>] [--quiet]"
+            "usage: bincompat diff <baseline> <candidate> [--format text|json|markdown|sarif|github] [--out <FILE>] [--quiet]"
                 .to_string(),
         ));
     };
