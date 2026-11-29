@@ -6,8 +6,8 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bincompat::{
-    analyze_file, diff_analyses, render_check, render_diff, render_scan, render_targets,
-    BincompatError, OutputFormat, Policy, Result, Version,
+    analyze_file, diff_analyses, render_check, render_diff, render_scan_with_options,
+    render_targets, BincompatError, OutputFormat, Policy, Result, Version,
 };
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -16,22 +16,30 @@ const USAGE: &str = "\
 bincompat - Zero-dependency ELF64 Linux binary portability and hardening CI gate
 
 USAGE:
-  bincompat scan <path> [--format text|json|markdown|sarif] [--out <FILE>]
-  bincompat check <path> [options] [--out <FILE>]
-  bincompat diff <baseline> <candidate> [--format text|json|markdown|sarif] [--out <FILE>]
+  bincompat scan <path> [options] [-- <path>]
+  bincompat check <path> [options] [-- <path>]
+  bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
   bincompat targets [--format text|json|markdown] [--out <FILE>]
   bincompat --help | --version
 
 GLOBAL OPTIONS:
   --format <FMT>               Output format: text (default), json, markdown, sarif
   -o, --out <FILE>             Write report to FILE instead of stdout
+  -h, --help                   Show help (global or per-subcommand)
+  --                           Treat all remaining arguments as positional paths
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+
+SCAN OPTIONS:
+  --all-symbols                Show all versioned and fortified symbols without truncation
 
 CHECK OPTIONS:
   --target <DISTRO>            Apply distro preset (centos-7, rhel-8, ubuntu-20.04, debian-11,
                                rhel-9, ubuntu-22.04, debian-12, ubuntu-24.04, rhel-10, debian-13)
-  --max-glibc <VER>            Fail if any symbol requires GLIBC > VER (e.g. 2.28)
-  --max-glibcxx <VER>          Fail if any symbol requires GLIBCXX > VER (e.g. 3.4.28)
-  --max-version <PREFIX=VER>   Fail if PREFIX version exceeds VER (repeatable)
+  --max-glibc <VER>            Fail if any symbol requires GLIBC > VER (overrides --target)
+  --max-glibcxx <VER>          Fail if any symbol requires GLIBCXX > VER (overrides --target)
+  --max-cxxabi <VER>           Fail if any symbol requires CXXABI > VER (overrides --target)
+  --max-version <PREFIX=VER>   Fail if PREFIX version exceeds VER (repeatable, overrides --target)
   --forbid-abi-tag <TAG>       Fail if ABI tag appears in .gnu.version_r (repeatable)
   --forbid-needed <SONAME>     Fail if DT_NEEDED matches SONAME or .so prefix (repeatable)
   --allow-needed <SONAME>      Fail if any DT_NEEDED is outside allowed SONAMEs (repeatable)
@@ -42,6 +50,10 @@ CHECK OPTIONS:
   --require-canary             Fail if no stack canary symbol reference is found
   --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  -q, --quiet                  Suppress stdout report when check passes (exit 0)
+
+DIFF OPTIONS:
+  -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
 
 EXIT CODES:
   0  Scan succeeded, policy check passed, or diff found no regressions
@@ -49,8 +61,108 @@ EXIT CODES:
   2  Usage, I/O, or ELF parsing error
 ";
 
+const SCAN_USAGE: &str = "\
+bincompat scan - Inspect ELF64 portability, symbol versions, and hardening metadata
+
+USAGE:
+  bincompat scan [options] [--] <path>
+
+OPTIONS:
+  --format <FMT>               Output format: text (default), json, markdown, sarif
+  -o, --out <FILE>             Write report to FILE instead of stdout
+  --all-symbols                Show all versioned and fortified symbols without truncation
+  -h, --help                   Show this help message
+  --                           End of options (allows paths starting with '-')
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+";
+
+const CHECK_USAGE: &str = "\
+bincompat check - Gate an ELF64 binary against portability and hardening policies
+
+USAGE:
+  bincompat check [options] [--] <path>
+
+OPTIONS:
+  --target <DISTRO>            Apply distro preset (centos-7, rhel-8, ubuntu-20.04, debian-11,
+                               rhel-9, ubuntu-22.04, debian-12, ubuntu-24.04, rhel-10, debian-13)
+  --max-glibc <VER>            Fail if any symbol requires GLIBC > VER (overrides --target)
+  --max-glibcxx <VER>          Fail if any symbol requires GLIBCXX > VER (overrides --target)
+  --max-cxxabi <VER>           Fail if any symbol requires CXXABI > VER (overrides --target)
+  --max-version <PREFIX=VER>   Fail if PREFIX version exceeds VER (repeatable, overrides --target)
+  --forbid-abi-tag <TAG>       Fail if ABI tag appears in .gnu.version_r (repeatable)
+  --forbid-needed <SONAME>     Fail if DT_NEEDED matches SONAME or .so prefix (repeatable)
+  --allow-needed <SONAME>      Fail if any DT_NEEDED is outside allowed SONAMEs (repeatable)
+  --forbid-rpath               Fail if DT_RPATH or DT_RUNPATH is present
+  --require-pie                Fail if binary is not position-independent (PIE/DSO)
+  --require-relro <LEVEL>      Fail if RELRO is below LEVEL (partial or full)
+  --require-nx                 Fail if PT_GNU_STACK is missing or executable
+  --require-canary             Fail if no stack canary symbol reference is found
+  --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
+  --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  --format <FMT>               Output format: text (default), json, markdown, sarif
+  -o, --out <FILE>             Write report to FILE instead of stdout
+  -q, --quiet                  Suppress stdout report when policy check passes (exit 0)
+  -h, --help                   Show this help message
+  --                           End of options (allows paths starting with '-')
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+Explicit --max-* flags always override --target defaults regardless of flag order.
+";
+
+const DIFF_USAGE: &str = "\
+bincompat diff - Compare baseline and candidate ELF64 binaries for regressions
+
+USAGE:
+  bincompat diff [options] [--] <baseline> <candidate>
+
+OPTIONS:
+  --format <FMT>               Output format: text (default), json, markdown, sarif
+  -o, --out <FILE>             Write report to FILE instead of stdout
+  -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
+  -h, --help                   Show this help message
+  --                           End of options (allows paths starting with '-')
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+";
+
+const TARGETS_USAGE: &str = "\
+bincompat targets - List built-in Linux distribution compatibility baselines
+
+USAGE:
+  bincompat targets [options]
+
+OPTIONS:
+  --format <FMT>               Output format: text (default), json, markdown
+  -o, --out <FILE>             Write report to FILE instead of stdout
+  -h, --help                   Show this help message
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+";
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum HelpTopic {
+    Global,
+    Scan,
+    Check,
+    Diff,
+    Targets,
+}
+
+impl HelpTopic {
+    fn text(self) -> &'static str {
+        match self {
+            Self::Global => USAGE,
+            Self::Scan => SCAN_USAGE,
+            Self::Check => CHECK_USAGE,
+            Self::Diff => DIFF_USAGE,
+            Self::Targets => TARGETS_USAGE,
+        }
+    }
+}
+
 enum Command {
-    Help,
+    Help(HelpTopic),
     Version,
     Targets {
         format: OutputFormat,
@@ -60,18 +172,21 @@ enum Command {
         path: PathBuf,
         format: OutputFormat,
         out: Option<PathBuf>,
+        all_symbols: bool,
     },
     Check {
         path: PathBuf,
         policy: Policy,
         format: OutputFormat,
         out: Option<PathBuf>,
+        quiet: bool,
     },
     Diff {
         baseline: PathBuf,
         candidate: PathBuf,
         format: OutputFormat,
         out: Option<PathBuf>,
+        quiet: bool,
     },
 }
 
@@ -101,8 +216,8 @@ fn emit_output(rendered: &str, out: Option<&Path>) -> Result<()> {
 
 fn run(args: &[String]) -> Result<u8> {
     match parse_args(args)? {
-        Command::Help => {
-            print!("{USAGE}");
+        Command::Help(topic) => {
+            print!("{}", topic.text());
             Ok(0)
         }
         Command::Version => {
@@ -114,10 +229,15 @@ fn run(args: &[String]) -> Result<u8> {
             emit_output(&rendered, out.as_deref())?;
             Ok(0)
         }
-        Command::Scan { path, format, out } => {
+        Command::Scan {
+            path,
+            format,
+            out,
+            all_symbols,
+        } => {
             let analysis = analyze_file(&path)?;
             let label = path.display().to_string();
-            let rendered = render_scan(format, &label, &analysis);
+            let rendered = render_scan_with_options(format, &label, &analysis, all_symbols);
             emit_output(&rendered, out.as_deref())?;
             Ok(0)
         }
@@ -126,12 +246,15 @@ fn run(args: &[String]) -> Result<u8> {
             policy,
             format,
             out,
+            quiet,
         } => {
             let analysis = analyze_file(&path)?;
             let eval = policy.evaluate(&analysis);
-            let label = path.display().to_string();
-            let rendered = render_check(format, &label, &analysis, &policy, &eval);
-            emit_output(&rendered, out.as_deref())?;
+            if !(quiet && eval.passed && out.is_none()) {
+                let label = path.display().to_string();
+                let rendered = render_check(format, &label, &analysis, &policy, &eval);
+                emit_output(&rendered, out.as_deref())?;
+            }
             Ok(if eval.passed { 0 } else { 1 })
         }
         Command::Diff {
@@ -139,14 +262,17 @@ fn run(args: &[String]) -> Result<u8> {
             candidate,
             format,
             out,
+            quiet,
         } => {
             let base_analysis = analyze_file(&baseline)?;
             let cand_analysis = analyze_file(&candidate)?;
             let diff = diff_analyses(&base_analysis, &cand_analysis);
-            let base_label = baseline.display().to_string();
-            let cand_label = candidate.display().to_string();
-            let rendered = render_diff(format, &base_label, &cand_label, &diff);
-            emit_output(&rendered, out.as_deref())?;
+            if !(quiet && diff.passed && out.is_none()) {
+                let base_label = baseline.display().to_string();
+                let cand_label = candidate.display().to_string();
+                let rendered = render_diff(format, &base_label, &cand_label, &diff);
+                emit_output(&rendered, out.as_deref())?;
+            }
             Ok(if diff.passed { 0 } else { 1 })
         }
     }
@@ -161,7 +287,8 @@ fn parse_args(args: &[String]) -> Result<Command> {
     }
 
     match args[0].as_str() {
-        "-h" | "--help" | "help" => Ok(Command::Help),
+        "-h" | "--help" => Ok(Command::Help(HelpTopic::Global)),
+        "help" => parse_help_args(&args[1..]),
         "-V" | "--version" => Ok(Command::Version),
         "targets" => parse_targets_args(&args[1..]),
         "scan" => parse_scan_args(&args[1..]),
@@ -173,16 +300,111 @@ fn parse_args(args: &[String]) -> Result<Command> {
     }
 }
 
+fn parse_help_args(args: &[String]) -> Result<Command> {
+    let Some(first) = args.first() else {
+        return Ok(Command::Help(HelpTopic::Global));
+    };
+    let topic = match first.as_str() {
+        "scan" => HelpTopic::Scan,
+        "check" => HelpTopic::Check,
+        "diff" => HelpTopic::Diff,
+        "targets" => HelpTopic::Targets,
+        other => {
+            return Err(BincompatError::InvalidArgument(format!(
+                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', or 'targets')"
+            )));
+        }
+    };
+    Ok(Command::Help(topic))
+}
+
+fn has_help_flag_before_sentinel(args: &[String]) -> bool {
+    args.iter()
+        .take_while(|arg| arg.as_str() != "--")
+        .any(|arg| arg == "-h" || arg == "--help")
+}
+
+fn split_long_option(arg: &str) -> (&str, Option<&str>) {
+    if arg.starts_with("--") {
+        if let Some((flag, val)) = arg.split_once('=') {
+            return (flag, Some(val));
+        }
+    }
+    (arg, None)
+}
+
+fn take_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+) -> Result<&'a str> {
+    if let Some(val) = inline {
+        Ok(val)
+    } else {
+        *idx += 1;
+        args.get(*idx).map(String::as_str).ok_or_else(|| {
+            BincompatError::InvalidArgument(format!("option '{flag}' requires a value"))
+        })
+    }
+}
+
+fn take_non_empty_value<'a>(
+    args: &'a [String],
+    idx: &mut usize,
+    flag: &str,
+    inline: Option<&'a str>,
+    noun: &str,
+) -> Result<&'a str> {
+    let raw = take_value(args, idx, flag, inline)?;
+    if raw.is_empty() {
+        return Err(BincompatError::InvalidArgument(format!(
+            "{flag} requires a non-empty {noun}"
+        )));
+    }
+    Ok(raw)
+}
+
+fn reject_inline_value(flag: &str, inline: Option<&str>) -> Result<()> {
+    if inline.is_some() {
+        return Err(BincompatError::InvalidArgument(format!(
+            "option '{flag}' does not take a value"
+        )));
+    }
+    Ok(())
+}
+
 fn parse_targets_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Targets));
+    }
+
     let mut format = OutputFormat::Text;
     let mut out: Option<PathBuf> = None;
+    let mut after_sentinel = false;
     let mut idx = 0usize;
 
     while idx < args.len() {
-        match args[idx].as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            return Err(BincompatError::InvalidArgument(format!(
+                "unexpected positional argument '{arg}' for targets"
+            )));
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Targets));
+            }
             "--format" => {
-                let raw = next_value(args, &mut idx, "--format")?;
+                let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
                 if format == OutputFormat::Sarif {
                     return Err(BincompatError::InvalidArgument(
@@ -191,13 +413,13 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
                     ));
                 }
             }
-            flag @ ("-o" | "--out") => {
-                let raw = next_value(args, &mut idx, flag)?;
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
                 out = Some(PathBuf::from(raw));
             }
-            flag if flag.starts_with('-') => {
+            other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
-                    "unknown option '{flag}'"
+                    "unknown option '{arg}'"
                 )));
             }
             positional => {
@@ -213,25 +435,56 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
 }
 
 fn parse_scan_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Scan));
+    }
+
     let mut path: Option<PathBuf> = None;
     let mut format = OutputFormat::Text;
     let mut out: Option<PathBuf> = None;
+    let mut all_symbols = false;
+    let mut after_sentinel = false;
     let mut idx = 0usize;
 
     while idx < args.len() {
-        match args[idx].as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            if path.is_some() {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unexpected extra positional argument '{arg}'"
+                )));
+            }
+            path = Some(PathBuf::from(arg));
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Scan));
+            }
             "--format" => {
-                let raw = next_value(args, &mut idx, "--format")?;
+                let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
             }
-            flag @ ("-o" | "--out") => {
-                let raw = next_value(args, &mut idx, flag)?;
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
                 out = Some(PathBuf::from(raw));
             }
-            flag if flag.starts_with('-') => {
+            "--all-symbols" => {
+                reject_inline_value(flag, inline)?;
+                all_symbols = true;
+            }
+            other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
-                    "unknown option '{flag}'"
+                    "unknown option '{arg}'"
                 )));
             }
             positional => {
@@ -248,34 +501,73 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
 
     let path = path.ok_or_else(|| {
         BincompatError::InvalidArgument(
-            "usage: bincompat scan <path> [--format text|json|markdown|sarif] [--out <FILE>]"
+            "usage: bincompat scan <path> [--format text|json|markdown|sarif] [--out <FILE>] [--all-symbols]"
                 .to_string(),
         )
     })?;
-    Ok(Command::Scan { path, format, out })
+    Ok(Command::Scan {
+        path,
+        format,
+        out,
+        all_symbols,
+    })
 }
 
 fn parse_diff_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Diff));
+    }
+
     let mut baseline: Option<PathBuf> = None;
     let mut candidate: Option<PathBuf> = None;
     let mut format = OutputFormat::Text;
     let mut out: Option<PathBuf> = None;
+    let mut quiet = false;
+    let mut after_sentinel = false;
     let mut idx = 0usize;
 
     while idx < args.len() {
-        match args[idx].as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            if baseline.is_none() {
+                baseline = Some(PathBuf::from(arg));
+            } else if candidate.is_none() {
+                candidate = Some(PathBuf::from(arg));
+            } else {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unexpected extra positional argument '{arg}'"
+                )));
+            }
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Diff));
+            }
             "--format" => {
-                let raw = next_value(args, &mut idx, "--format")?;
+                let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
             }
-            flag @ ("-o" | "--out") => {
-                let raw = next_value(args, &mut idx, flag)?;
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
                 out = Some(PathBuf::from(raw));
             }
-            flag if flag.starts_with('-') => {
+            "-q" | "--quiet" => {
+                reject_inline_value(flag, inline)?;
+                quiet = true;
+            }
+            other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
-                    "unknown option '{flag}'"
+                    "unknown option '{arg}'"
                 )));
             }
             positional => {
@@ -295,7 +587,7 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
 
     let (Some(baseline), Some(candidate)) = (baseline, candidate) else {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat diff <baseline> <candidate> [--format text|json|markdown|sarif] [--out <FILE>]"
+            "usage: bincompat diff <baseline> <candidate> [--format text|json|markdown|sarif] [--out <FILE>] [--quiet]"
                 .to_string(),
         ));
     };
@@ -304,85 +596,114 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
         candidate,
         format,
         out,
+        quiet,
     })
 }
 
 fn parse_check_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Check));
+    }
+
     let mut path: Option<PathBuf> = None;
     let mut policy = Policy::default();
+    let mut targets: Vec<String> = Vec::new();
+    let mut explicit_max_versions: Vec<(String, Version)> = Vec::new();
     let mut format = OutputFormat::Text;
     let mut out: Option<PathBuf> = None;
+    let mut quiet = false;
+    let mut after_sentinel = false;
     let mut idx = 0usize;
 
     while idx < args.len() {
-        match args[idx].as_str() {
-            "-h" | "--help" => return Ok(Command::Help),
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            if path.is_some() {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unexpected extra positional argument '{arg}'"
+                )));
+            }
+            path = Some(PathBuf::from(arg));
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Check));
+            }
             "--format" => {
-                let raw = next_value(args, &mut idx, "--format")?;
+                let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
             }
-            flag @ ("-o" | "--out") => {
-                let raw = next_value(args, &mut idx, flag)?;
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
                 out = Some(PathBuf::from(raw));
             }
+            "-q" | "--quiet" => {
+                reject_inline_value(flag, inline)?;
+                quiet = true;
+            }
             "--target" => {
-                let raw = next_value(args, &mut idx, "--target")?;
-                policy.apply_distro_target(raw)?;
+                let raw = take_value(args, &mut idx, "--target", inline)?;
+                targets.push(raw.to_string());
             }
             "--max-glibc" => {
-                let raw = next_value(args, &mut idx, "--max-glibc")?;
+                let raw = take_value(args, &mut idx, "--max-glibc", inline)?;
                 let ver = Version::parse(raw).ok_or_else(|| {
                     BincompatError::InvalidArgument(format!("invalid GLIBC version '{raw}'"))
                 })?;
-                policy.set_max_version("GLIBC", ver);
+                explicit_max_versions.push(("GLIBC".to_string(), ver));
             }
             "--max-glibcxx" => {
-                let raw = next_value(args, &mut idx, "--max-glibcxx")?;
+                let raw = take_value(args, &mut idx, "--max-glibcxx", inline)?;
                 let ver = Version::parse(raw).ok_or_else(|| {
                     BincompatError::InvalidArgument(format!("invalid GLIBCXX version '{raw}'"))
                 })?;
-                policy.set_max_version("GLIBCXX", ver);
+                explicit_max_versions.push(("GLIBCXX".to_string(), ver));
+            }
+            "--max-cxxabi" => {
+                let raw = take_value(args, &mut idx, "--max-cxxabi", inline)?;
+                let ver = Version::parse(raw).ok_or_else(|| {
+                    BincompatError::InvalidArgument(format!("invalid CXXABI version '{raw}'"))
+                })?;
+                explicit_max_versions.push(("CXXABI".to_string(), ver));
             }
             "--max-version" => {
-                let raw = next_value(args, &mut idx, "--max-version")?;
+                let raw = take_value(args, &mut idx, "--max-version", inline)?;
                 let (family, ver) = Policy::parse_max_version_spec(raw)?;
-                policy.set_max_version(family, ver);
+                explicit_max_versions.push((family, ver));
             }
             "--forbid-abi-tag" => {
-                let raw = next_value(args, &mut idx, "--forbid-abi-tag")?;
-                if raw.is_empty() {
-                    return Err(BincompatError::InvalidArgument(
-                        "--forbid-abi-tag requires a non-empty tag".to_string(),
-                    ));
-                }
+                let raw = take_non_empty_value(args, &mut idx, "--forbid-abi-tag", inline, "tag")?;
                 policy.forbid_abi_tags.insert(raw.to_string());
             }
             "--forbid-needed" => {
-                let raw = next_value(args, &mut idx, "--forbid-needed")?;
-                if raw.is_empty() {
-                    return Err(BincompatError::InvalidArgument(
-                        "--forbid-needed requires a non-empty SONAME".to_string(),
-                    ));
-                }
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--forbid-needed", inline, "SONAME")?;
                 policy.forbid_needed.insert(raw.to_string());
             }
             "--allow-needed" => {
-                let raw = next_value(args, &mut idx, "--allow-needed")?;
-                if raw.is_empty() {
-                    return Err(BincompatError::InvalidArgument(
-                        "--allow-needed requires a non-empty SONAME".to_string(),
-                    ));
-                }
+                let raw = take_non_empty_value(args, &mut idx, "--allow-needed", inline, "SONAME")?;
                 policy.allow_needed.insert(raw.to_string());
             }
             "--forbid-rpath" => {
+                reject_inline_value(flag, inline)?;
                 policy.forbid_rpath = true;
             }
             "--require-pie" => {
+                reject_inline_value(flag, inline)?;
                 policy.require_pie = true;
             }
             "--require-relro" => {
-                let raw = next_value(args, &mut idx, "--require-relro")?;
+                let raw = take_value(args, &mut idx, "--require-relro", inline)?;
                 let level = Policy::parse_relro_level(raw)?;
                 policy.min_relro = Some(match policy.min_relro {
                     Some(existing) if existing > level => existing,
@@ -390,20 +711,24 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 });
             }
             "--require-nx" => {
+                reject_inline_value(flag, inline)?;
                 policy.require_nx = true;
             }
             "--require-canary" => {
+                reject_inline_value(flag, inline)?;
                 policy.require_canary = true;
             }
             "--require-fortify" => {
+                reject_inline_value(flag, inline)?;
                 policy.require_fortify = true;
             }
             "--require-hardening" => {
+                reject_inline_value(flag, inline)?;
                 policy.enable_standard_hardening();
             }
-            flag if flag.starts_with('-') => {
+            other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
-                    "unknown option '{flag}'"
+                    "unknown option '{arg}'"
                 )));
             }
             positional => {
@@ -418,12 +743,21 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         idx += 1;
     }
 
+    // Apply distro targets first, then explicit --max-* overrides so explicit
+    // version ceilings always win regardless of CLI argument order.
+    for target in &targets {
+        policy.apply_distro_target(target)?;
+    }
+    for (family, ver) in explicit_max_versions {
+        policy.set_max_version(family, ver);
+    }
+
     let path = path.ok_or_else(|| {
         BincompatError::InvalidArgument("usage: bincompat check <path> [options]".to_string())
     })?;
     if policy.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "check requires at least one constraint (--target, --max-glibc, --max-glibcxx, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, or --require-hardening)"
+            "check requires at least one constraint (--target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, or --require-hardening)"
                 .to_string(),
         ));
     }
@@ -432,12 +766,6 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         policy,
         format,
         out,
+        quiet,
     })
-}
-
-fn next_value<'a>(args: &'a [String], idx: &mut usize, flag: &str) -> Result<&'a str> {
-    *idx += 1;
-    args.get(*idx)
-        .map(String::as_str)
-        .ok_or_else(|| BincompatError::InvalidArgument(format!("option '{flag}' requires a value")))
 }
