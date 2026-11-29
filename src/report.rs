@@ -37,10 +37,27 @@ impl OutputFormat {
 
 /// Renders `bincompat scan` output in the requested format.
 pub fn render_scan(format: OutputFormat, path_label: &str, analysis: &BinaryAnalysis) -> String {
+    render_scan_with_options(format, path_label, analysis, false)
+}
+
+/// Renders `bincompat scan` output, optionally listing all symbols without truncation.
+pub fn render_scan_with_options(
+    format: OutputFormat,
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    all_symbols: bool,
+) -> String {
+    let symbol_limit = if all_symbols {
+        usize::MAX
+    } else {
+        SAMPLE_SYMBOL_LIMIT
+    };
     match format {
-        OutputFormat::Text => render_scan_text(path_label, analysis),
+        OutputFormat::Text => render_scan_text_with_limit(path_label, analysis, symbol_limit),
         OutputFormat::Json => render_scan_json(path_label, analysis),
-        OutputFormat::Markdown => render_scan_markdown(path_label, analysis),
+        OutputFormat::Markdown => {
+            render_scan_markdown_with_limit(path_label, analysis, symbol_limit)
+        }
         OutputFormat::Sarif => render_scan_sarif(path_label, analysis),
     }
 }
@@ -147,6 +164,14 @@ pub fn render_targets(format: OutputFormat) -> String {
 
 /// Renders a deterministic archival terminal summary for `bincompat scan`.
 pub fn render_scan_text(path_label: &str, analysis: &BinaryAnalysis) -> String {
+    render_scan_text_with_limit(path_label, analysis, SAMPLE_SYMBOL_LIMIT)
+}
+
+fn render_scan_text_with_limit(
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    symbol_limit: usize,
+) -> String {
     let mut out = String::new();
     let endian = endian_label(analysis.endianness);
 
@@ -182,7 +207,7 @@ pub fn render_scan_text(path_label: &str, analysis: &BinaryAnalysis) -> String {
             format!(
                 "present ({}: {})",
                 analysis.fortified_symbols.len(),
-                format_name_preview(&analysis.fortified_symbols, SAMPLE_SYMBOL_LIMIT)
+                format_name_preview(&analysis.fortified_symbols, symbol_limit)
             )
         }
     );
@@ -243,7 +268,7 @@ pub fn render_scan_text(path_label: &str, analysis: &BinaryAnalysis) -> String {
         );
         let _ = writeln!(out, "  {}", "-".repeat(78));
         for req in &analysis.requirements {
-            let preview = format_symbol_preview(&req.symbols, SAMPLE_SYMBOL_LIMIT);
+            let preview = format_symbol_preview(&req.symbols, symbol_limit);
             let _ = writeln!(
                 out,
                 "  {:<24} {:<24} {:>7}  {}",
@@ -537,6 +562,14 @@ fn render_diff_text(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
 }
 
 fn render_scan_markdown(path_label: &str, analysis: &BinaryAnalysis) -> String {
+    render_scan_markdown_with_limit(path_label, analysis, SAMPLE_SYMBOL_LIMIT)
+}
+
+fn render_scan_markdown_with_limit(
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    symbol_limit: usize,
+) -> String {
     let mut out = String::new();
     let endian = endian_label(analysis.endianness);
     let _ = writeln!(out, "## bincompat scan: `{}`", md_escape(path_label));
@@ -573,7 +606,7 @@ fn render_scan_markdown(path_label: &str, analysis: &BinaryAnalysis) -> String {
             analysis.fortified_symbols.len(),
             md_escape(&format_name_preview(
                 &analysis.fortified_symbols,
-                SAMPLE_SYMBOL_LIMIT
+                symbol_limit
             ))
         )
     };
@@ -657,7 +690,7 @@ fn render_scan_markdown(path_label: &str, analysis: &BinaryAnalysis) -> String {
         let _ = writeln!(out, "| Library | Version | Count | Symbols |");
         let _ = writeln!(out, "| --- | --- | ---: | --- |");
         for req in &analysis.requirements {
-            let preview = format_symbol_preview(&req.symbols, SAMPLE_SYMBOL_LIMIT);
+            let preview = format_symbol_preview(&req.symbols, symbol_limit);
             let _ = writeln!(
                 out,
                 "| `{}` | `{}` | {} | `{}` |",

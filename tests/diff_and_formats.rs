@@ -1814,3 +1814,505 @@ fn require_fortify_and_cli_needed_and_fortify_rules_work_across_formats() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_supports_eq_flags_double_dash_sentinel_and_subcommand_help() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("bincompat_cli_eq_sentinel_{pid}"));
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut base_spec = default_spec();
+    base_spec.needed = vec!["libc.so.6", "libm.so.6"];
+    base_spec.glibc_tag = "GLIBC_2.28";
+    base_spec.glibc_sym = "fcntl64";
+
+    let mut cand_spec = default_spec();
+    cand_spec.needed = vec!["libc.so.6", "libssl.so.3"];
+    cand_spec.glibc_tag = "GLIBC_2.31";
+    cand_spec.glibc_sym = "clock_nanosleep";
+
+    fs::write(dir.join("-baseline.elf"), build_elf(&base_spec)).unwrap();
+    fs::write(dir.join("-candidate.elf"), build_elf(&cand_spec)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    // scan with --flag=value and -- sentinel for dash-prefixed filename
+    let scan_out = dir.join("scan.json");
+    let scan = Command::new(bin)
+        .current_dir(&dir)
+        .args([
+            "scan",
+            "--format=json",
+            &format!("--out={}", scan_out.display()),
+            "--",
+            "-baseline.elf",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(scan.status.code(), Some(0));
+    assert!(scan.stdout.is_empty());
+    let scan_json = fs::read_to_string(&scan_out).unwrap();
+    assert_valid_json(&scan_json);
+    assert!(scan_json.contains("-baseline.elf"));
+
+    // check with --flag=value across all value-taking long flags + -- sentinel
+    let check_pass = Command::new(bin)
+        .current_dir(&dir)
+        .args([
+            "check",
+            "--target=rhel-8",
+            "--max-glibc=2.31",
+            "--max-glibcxx=3.4.30",
+            "--max-cxxabi=1.3.11",
+            "--forbid-needed=libz.so",
+            "--allow-needed=libc.so.6",
+            "--allow-needed=libssl.so",
+            "--require-relro=full",
+            "--format=json",
+            "--",
+            "-candidate.elf",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(check_pass.status.code(), Some(0));
+    let check_json = String::from_utf8(check_pass.stdout).unwrap();
+    assert_valid_json(&check_json);
+    assert!(check_json.contains("\"passed\": true"));
+
+    let check_forbid = Command::new(bin)
+        .current_dir(&dir)
+        .args([
+            "check",
+            "--forbid-needed=libssl.so.3",
+            "--format=sarif",
+            "--",
+            "-candidate.elf",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(check_forbid.status.code(), Some(1));
+    let check_sarif = String::from_utf8(check_forbid.stdout).unwrap();
+    assert_valid_json(&check_sarif);
+    assert!(check_sarif.contains("\"ruleId\": \"BC009\""));
+
+    // --max-version=PREFIX=VER splits on the first '=' only
+    let check_max_ver = Command::new(bin)
+        .current_dir(&dir)
+        .args([
+            "check",
+            "--max-version=GLIBC=2.28",
+            "--format=json",
+            "--",
+            "-candidate.elf",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(check_max_ver.status.code(), Some(1));
+    let max_ver_json = String::from_utf8(check_max_ver.stdout).unwrap();
+    assert_valid_json(&max_ver_json);
+    assert!(max_ver_json.contains("\"rule_id\": \"BC001\""));
+
+    // Boolean flags reject unexpected '=value'
+    let bad_bool_scan = Command::new(bin)
+        .current_dir(&dir)
+        .args(["scan", "--all-symbols=true", "--", "-baseline.elf"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_bool_scan.status.code(), Some(2));
+
+    let bad_bool_check = Command::new(bin)
+        .current_dir(&dir)
+        .args([
+            "check",
+            "--target=rhel-8",
+            "--quiet=1",
+            "--",
+            "-baseline.elf",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(bad_bool_check.status.code(), Some(2));
+
+    // diff with --flag=value and -- sentinel for two dash-prefixed filenames
+    let diff_out = dir.join("diff.sarif");
+    let diff = Command::new(bin)
+        .current_dir(&dir)
+        .args([
+            "diff",
+            "--format=sarif",
+            &format!("--out={}", diff_out.display()),
+            "--",
+            "-baseline.elf",
+            "-candidate.elf",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(diff.status.code(), Some(1));
+    assert!(diff.stdout.is_empty());
+    let diff_sarif = fs::read_to_string(&diff_out).unwrap();
+    assert_valid_json(&diff_sarif);
+    assert!(diff_sarif.contains("\"ruleId\": \"BC101\""));
+    assert!(diff_sarif.contains("\"ruleId\": \"BC102\""));
+
+    // targets with --flag=value
+    let targets_out = dir.join("targets.json");
+    let targets = Command::new(bin)
+        .args([
+            "targets",
+            "--format=json",
+            &format!("--out={}", targets_out.display()),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(targets.status.code(), Some(0));
+    assert!(targets.stdout.is_empty());
+    let targets_json = fs::read_to_string(&targets_out).unwrap();
+    assert_valid_json(&targets_json);
+    assert!(targets_json.contains("\"id\": \"rhel-8\""));
+
+    // Subcommand --help, -h, and `help <subcommand>` all exit 0 with focused usage
+    for (args, expected_snippet) in [
+        (vec!["--help"], "bincompat scan"),
+        (vec!["scan", "--help"], "--all-symbols"),
+        (vec!["scan", "-h"], "bincompat scan"),
+        (vec!["help", "scan"], "--all-symbols"),
+        (vec!["check", "--help"], "--max-cxxabi"),
+        (vec!["check", "-h"], "--quiet"),
+        (vec!["help", "check"], "bincompat check"),
+        (vec!["diff", "--help"], "--quiet"),
+        (vec!["diff", "-h"], "bincompat diff"),
+        (vec!["help", "diff"], "bincompat diff"),
+        (vec!["targets", "--help"], "bincompat targets"),
+        (vec!["targets", "-h"], "--format"),
+        (vec!["help", "targets"], "bincompat targets"),
+    ] {
+        let out = Command::new(bin).args(&args).output().unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "help invocation {args:?} should exit 0"
+        );
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert!(
+            text.contains(expected_snippet),
+            "help invocation {args:?} missing '{expected_snippet}':\n{text}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_target_and_explicit_max_version_overrides_are_order_independent() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("bincompat_cli_order_{pid}"));
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut glibc231_spec = default_spec();
+    glibc231_spec.glibc_tag = "GLIBC_2.31";
+    glibc231_spec.glibc_sym = "clock_nanosleep";
+    let glibc231_path = dir.join("glibc231.elf");
+    fs::write(&glibc231_path, build_elf(&glibc231_spec)).unwrap();
+
+    let mut cxxabi_spec = default_spec();
+    cxxabi_spec.glibc_tag = "CXXABI_1.3.13";
+    cxxabi_spec.glibc_sym = "__cxa_init_primary_exception";
+    let cxxabi_path = dir.join("cxxabi.elf");
+    fs::write(&cxxabi_path, build_elf(&cxxabi_spec)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    // Baseline rhel-8 alone fails on GLIBC_2.31 (rhel-8 ceiling is 2.28)
+    let rhel8_only = Command::new(bin)
+        .args(["check", "--target", "rhel-8"])
+        .arg(&glibc231_path)
+        .output()
+        .unwrap();
+    assert_eq!(rhel8_only.status.code(), Some(1));
+
+    // Explicit --max-glibc 2.31 overrides --target rhel-8 regardless of flag order or '=' syntax
+    for args in [
+        vec!["check", "--target", "rhel-8", "--max-glibc", "2.31"],
+        vec!["check", "--max-glibc", "2.31", "--target", "rhel-8"],
+        vec!["check", "--max-glibc=2.31", "--target=rhel-8"],
+        vec!["check", "--target=rhel-8", "--max-glibc=2.31"],
+        vec!["check", "--max-version=GLIBC=2.31", "--target=rhel-8"],
+        vec!["check", "--target=rhel-8", "--max-version=GLIBC=2.31"],
+    ] {
+        let out = Command::new(bin)
+            .args(&args)
+            .args(["--format=json"])
+            .arg(&glibc231_path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            out.status.code(),
+            Some(0),
+            "expected PASS for {args:?}, stderr: {}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        let json = String::from_utf8(out.stdout).unwrap();
+        assert_valid_json(&json);
+        assert!(json.contains("\"passed\": true"));
+        assert!(json.contains("GLIBC<=2.31"));
+    }
+
+    // Tightening override (--max-glibc 2.28 with --target ubuntu-24.04) fails in both orders
+    for args in [
+        vec!["check", "--max-glibc=2.28", "--target=ubuntu-24.04"],
+        vec!["check", "--target=ubuntu-24.04", "--max-glibc=2.28"],
+    ] {
+        let out = Command::new(bin)
+            .args(&args)
+            .arg(&glibc231_path)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "expected FAIL for {args:?}");
+    }
+
+    // --max-cxxabi works with both space and '=' syntax
+    let cxx_fail = Command::new(bin)
+        .args(["check", "--max-cxxabi=1.3.11", "--target=rhel-8"])
+        .arg(&cxxabi_path)
+        .output()
+        .unwrap();
+    assert_eq!(cxx_fail.status.code(), Some(1));
+
+    let cxx_pass = Command::new(bin)
+        .args(["check", "--target=rhel-8", "--max-cxxabi", "1.3.13"])
+        .arg(&cxxabi_path)
+        .output()
+        .unwrap();
+    assert_eq!(cxx_pass.status.code(), Some(0));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn build_many_symbols_elf(version_tag: &str, versioned_syms: &[&str]) -> Vec<u8> {
+    let mut dynstr = StrTab::new();
+    let s_libc = dynstr.push("libc.so.6");
+    let s_tag = dynstr.push(version_tag);
+    let sym_offs: Vec<u32> = versioned_syms.iter().map(|s| dynstr.push(s)).collect();
+
+    let mut dynamic = Vec::new();
+    put_i64(&mut dynamic, 1); // DT_NEEDED
+    put_u64(&mut dynamic, u64::from(s_libc));
+    put_i64(&mut dynamic, 0);
+    put_u64(&mut dynamic, 0);
+
+    let mut dynsym = Vec::new();
+    let mut versym = Vec::new();
+    let push_sym = |buf: &mut Vec<u8>, name: u32, info: u8, shndx: u16| {
+        put_u32(buf, name);
+        buf.push(info);
+        buf.push(0);
+        put_u16(buf, shndx);
+        put_u64(buf, 0);
+        put_u64(buf, 0);
+    };
+    push_sym(&mut dynsym, 0, 0, 0);
+    put_u16(&mut versym, 0);
+    for off in &sym_offs {
+        push_sym(&mut dynsym, *off, (1 << 4) | 2, 0);
+        put_u16(&mut versym, 2);
+    }
+
+    let mut verneed = Vec::new();
+    put_u16(&mut verneed, 1);
+    put_u16(&mut verneed, 1);
+    put_u32(&mut verneed, s_libc);
+    put_u32(&mut verneed, 16);
+    put_u32(&mut verneed, 0);
+    put_u32(&mut verneed, 0);
+    put_u16(&mut verneed, 0);
+    put_u16(&mut verneed, 2);
+    put_u32(&mut verneed, s_tag);
+    put_u32(&mut verneed, 0);
+
+    let mut elf = vec![0u8; 64];
+    let dynstr_off = elf.len() as u64;
+    elf.extend_from_slice(&dynstr.bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynamic_off = elf.len() as u64;
+    elf.extend_from_slice(&dynamic);
+    let dynsym_off = elf.len() as u64;
+    elf.extend_from_slice(&dynsym);
+    let versym_off = elf.len() as u64;
+    elf.extend_from_slice(&versym);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let verneed_off = elf.len() as u64;
+    elf.extend_from_slice(&verneed);
+
+    let shoff = elf.len() as u64;
+    push_shdr(&mut elf, 0, 0, 0, 0, 0);
+    push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+    push_shdr(&mut elf, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+    push_shdr(&mut elf, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+    push_shdr(&mut elf, 0x6fff_ffff, versym_off, versym.len() as u64, 3, 2);
+    push_shdr(
+        &mut elf,
+        0x6fff_fffe,
+        verneed_off,
+        verneed.len() as u64,
+        1,
+        0,
+    );
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3); // ET_DYN
+    put_u16(&mut ehdr, 62); // x86-64
+    put_u32(&mut ehdr, 1);
+    put_u64(&mut ehdr, 0x1040);
+    put_u64(&mut ehdr, 0);
+    put_u64(&mut ehdr, shoff);
+    put_u32(&mut ehdr, 0);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 56);
+    put_u16(&mut ehdr, 0);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 6);
+    put_u16(&mut ehdr, 0);
+    elf[0..64].copy_from_slice(&ehdr);
+    elf
+}
+
+#[test]
+fn cli_scan_all_symbols_and_check_diff_quiet_flags() {
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("bincompat_all_syms_quiet_{pid}"));
+    fs::create_dir_all(&dir).unwrap();
+
+    let many_syms = [
+        "__fort01_chk",
+        "__fort02_chk",
+        "__fort03_chk",
+        "__fort04_chk",
+        "__fort05_chk",
+        "__fort06_chk",
+        "__fort07_chk",
+        "__fort08_chk",
+        "sym_01",
+        "sym_02",
+        "sym_03",
+        "sym_04",
+        "sym_05",
+        "sym_06",
+        "sym_07",
+        "sym_08",
+    ];
+    let many_path = dir.join("many.elf");
+    fs::write(&many_path, build_many_symbols_elf("GLIBC_2.28", &many_syms)).unwrap();
+
+    let mut newer_spec = default_spec();
+    newer_spec.glibc_tag = "GLIBC_2.36";
+    newer_spec.glibc_sym = "arc4random";
+    let newer_path = dir.join("newer.elf");
+    fs::write(&newer_path, build_elf(&newer_spec)).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    // Default scan truncates both Symbol Version Requirements and fortify preview after 6 entries
+    let scan_default = Command::new(bin)
+        .args(["scan"])
+        .arg(&many_path)
+        .output()
+        .unwrap();
+    assert_eq!(scan_default.status.code(), Some(0));
+    let scan_default_str = String::from_utf8(scan_default.stdout).unwrap();
+    assert!(scan_default_str.contains("+2 more"));
+    assert!(scan_default_str.contains("+10 more"));
+    assert!(!scan_default_str.contains("sym_08"));
+    assert!(!scan_default_str.contains("__fort08_chk"));
+
+    // scan --all-symbols lists every symbol without truncation in text and Markdown
+    let scan_all_text = Command::new(bin)
+        .args(["scan", "--all-symbols"])
+        .arg(&many_path)
+        .output()
+        .unwrap();
+    assert_eq!(scan_all_text.status.code(), Some(0));
+    let scan_all_text_str = String::from_utf8(scan_all_text.stdout).unwrap();
+    assert!(!scan_all_text_str.contains(" more"));
+    assert!(scan_all_text_str.contains("__fort08_chk"));
+    assert!(scan_all_text_str.contains("sym_08"));
+
+    let scan_all_md = Command::new(bin)
+        .args(["scan", "--format=markdown", "--all-symbols"])
+        .arg(&many_path)
+        .output()
+        .unwrap();
+    assert_eq!(scan_all_md.status.code(), Some(0));
+    let scan_all_md_str = String::from_utf8(scan_all_md.stdout).unwrap();
+    assert!(!scan_all_md_str.contains(" more"));
+    assert!(scan_all_md_str.contains("__fort08_chk"));
+    assert!(scan_all_md_str.contains("sym_08"));
+
+    // check -q / --quiet suppresses stdout on pass, preserves report on fail, preserves --out
+    for qflag in ["-q", "--quiet"] {
+        let quiet_pass = Command::new(bin)
+            .args(["check", "--target=rhel-8", qflag])
+            .arg(&many_path)
+            .output()
+            .unwrap();
+        assert_eq!(quiet_pass.status.code(), Some(0));
+        assert!(quiet_pass.stdout.is_empty());
+
+        let quiet_fail = Command::new(bin)
+            .args(["check", "--target=rhel-8", qflag])
+            .arg(&newer_path)
+            .output()
+            .unwrap();
+        assert_eq!(quiet_fail.status.code(), Some(1));
+        assert!(!quiet_fail.stdout.is_empty());
+        assert!(String::from_utf8(quiet_fail.stdout)
+            .unwrap()
+            .contains("Policy Status: FAIL"));
+    }
+
+    let quiet_out_file = dir.join("quiet_check.json");
+    let quiet_with_out = Command::new(bin)
+        .args([
+            "check",
+            "--target=rhel-8",
+            "--quiet",
+            "--format=json",
+            &format!("--out={}", quiet_out_file.display()),
+        ])
+        .arg(&many_path)
+        .output()
+        .unwrap();
+    assert_eq!(quiet_with_out.status.code(), Some(0));
+    assert!(quiet_with_out.stdout.is_empty());
+    assert_valid_json(&fs::read_to_string(&quiet_out_file).unwrap());
+
+    // diff -q / --quiet suppresses stdout when no regressions exist, prints report on regression
+    for qflag in ["-q", "--quiet"] {
+        let diff_quiet_pass = Command::new(bin)
+            .args(["diff", qflag])
+            .arg(&many_path)
+            .arg(&many_path)
+            .output()
+            .unwrap();
+        assert_eq!(diff_quiet_pass.status.code(), Some(0));
+        assert!(diff_quiet_pass.stdout.is_empty());
+
+        let diff_quiet_fail = Command::new(bin)
+            .args(["diff", qflag])
+            .arg(&many_path)
+            .arg(&newer_path)
+            .output()
+            .unwrap();
+        assert_eq!(diff_quiet_fail.status.code(), Some(1));
+        assert!(String::from_utf8(diff_quiet_fail.stdout)
+            .unwrap()
+            .contains("Diff Status: FAIL"));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
