@@ -3,7 +3,7 @@ use std::process::Command;
 
 use bincompat::{
     analyze_bytes, diff_analyses, evaluate_distro_matrix, render_check, render_diff, render_scan,
-    DiffRegression, OutputFormat, Policy, Version,
+    DiffRegression, OutputFormat, Policy, Version, Violation,
 };
 
 struct StrTab {
@@ -1134,4 +1134,296 @@ fn diff_detects_interpreter_changes_across_all_formats() {
     let added_sarif = render_diff(OutputFormat::Sarif, "base.elf", "cand.elf", &added);
     assert_valid_json(&added_sarif);
     assert!(added_sarif.contains("\"ruleId\": \"BC106\""));
+}
+
+fn build_minimal_dynamic_elf(
+    interpreter: Option<&str>,
+    needed: &[&str],
+    extra_dyn_tags: &[(i64, u64)],
+) -> Vec<u8> {
+    let mut dynstr = StrTab::new();
+    let needed_offs: Vec<u32> = needed.iter().map(|s| dynstr.push(s)).collect();
+
+    let mut dynamic = Vec::new();
+    for off in &needed_offs {
+        put_i64(&mut dynamic, 1); // DT_NEEDED
+        put_u64(&mut dynamic, u64::from(*off));
+    }
+    for &(tag, val) in extra_dyn_tags {
+        put_i64(&mut dynamic, tag);
+        put_u64(&mut dynamic, val);
+    }
+    put_i64(&mut dynamic, 0); // DT_NULL
+    put_u64(&mut dynamic, 0);
+
+    let phdr_count = if interpreter.is_some() { 1u16 } else { 0u16 };
+    let mut elf = vec![0u8; 64 + usize::from(phdr_count) * 56];
+
+    let interp_range = interpreter.map(|s| {
+        let off = elf.len() as u64;
+        elf.extend_from_slice(s.as_bytes());
+        elf.push(0);
+        let len = (s.len() + 1) as u64;
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        (off, len)
+    });
+
+    let dynstr_off = elf.len() as u64;
+    elf.extend_from_slice(&dynstr.bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynamic_off = elf.len() as u64;
+    elf.extend_from_slice(&dynamic);
+
+    let shoff = elf.len() as u64;
+    push_shdr(&mut elf, 0, 0, 0, 0, 0);
+    push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+    push_shdr(&mut elf, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3); // ET_DYN
+    put_u16(&mut ehdr, 62); // x86-64
+    put_u32(&mut ehdr, 1);
+    put_u64(&mut ehdr, 0x1040);
+    put_u64(&mut ehdr, if phdr_count > 0 { 64 } else { 0 });
+    put_u64(&mut ehdr, shoff);
+    put_u32(&mut ehdr, 0);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 56);
+    put_u16(&mut ehdr, phdr_count);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 3);
+    put_u16(&mut ehdr, 0);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    if let Some((interp_off, interp_len)) = interp_range {
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, 3); // PT_INTERP
+        put_u32(&mut ph, 4); // PF_R
+        put_u64(&mut ph, interp_off);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, interp_len);
+        put_u64(&mut ph, interp_len);
+        put_u64(&mut ph, 1);
+        elf[64..120].copy_from_slice(&ph);
+    }
+
+    elf
+}
+
+#[test]
+fn dynamic_musl_fails_glibc_targets_while_static_binary_passes() {
+    let musl_exec_bytes = build_minimal_dynamic_elf(
+        Some("/lib/ld-musl-x86_64.so.1"),
+        &["libc.musl-x86_64.so.1"],
+        &[],
+    );
+    let musl_dso_bytes = build_minimal_dynamic_elf(None, &["libc.musl-x86_64.so.1"], &[]);
+
+    for bytes in [&musl_exec_bytes, &musl_dso_bytes] {
+        let analysis = analyze_bytes(bytes).unwrap();
+        assert!(analysis.is_dynamic);
+        assert!(analysis.max_versions.is_empty());
+
+        let matrix = evaluate_distro_matrix(&analysis);
+        assert!(!matrix.is_empty());
+        for entry in &matrix {
+            assert!(
+                !entry.compatible,
+                "dynamic musl binary must not report OK for {}",
+                entry.baseline.id
+            );
+            assert!(
+                entry.reasons.iter().any(|r| r.contains("musl")),
+                "expected musl incompatibility reason for {}, got {:?}",
+                entry.baseline.id,
+                entry.reasons
+            );
+        }
+
+        for target in ["rhel-8", "debian-12"] {
+            let mut policy = Policy::default();
+            policy.apply_distro_target(target).unwrap();
+            let eval = policy.evaluate(&analysis);
+            assert!(!eval.passed);
+            assert!(eval.violations.iter().any(|v| matches!(
+                v,
+                Violation::IncompatibleLibc {
+                    detected,
+                    expected,
+                    ..
+                } if detected == "musl" && expected == "glibc"
+            )));
+        }
+    }
+
+    // Verify all report formats and CLI exit code on dynamic musl binary
+    let musl_analysis = analyze_bytes(&musl_exec_bytes).unwrap();
+    let mut rhel8 = Policy::default();
+    rhel8.apply_distro_target("rhel-8").unwrap();
+    let eval = rhel8.evaluate(&musl_analysis);
+
+    let check_text = render_check(
+        OutputFormat::Text,
+        "musl.elf",
+        &musl_analysis,
+        &rhel8,
+        &eval,
+    );
+    assert!(check_text.contains("[LIBC]"));
+    assert!(check_text.contains("ld-musl-x86_64.so.1"));
+
+    let check_md = render_check(
+        OutputFormat::Markdown,
+        "musl.elf",
+        &musl_analysis,
+        &rhel8,
+        &eval,
+    );
+    assert!(check_md.contains("`BC008`"));
+
+    let check_json = render_check(
+        OutputFormat::Json,
+        "musl.elf",
+        &musl_analysis,
+        &rhel8,
+        &eval,
+    );
+    assert_valid_json(&check_json);
+    assert!(check_json.contains("\"rule_id\": \"BC008\""));
+    assert!(check_json.contains("\"kind\": \"incompatible_libc\""));
+    assert!(check_json.contains("\"has_dt_relr\": false"));
+
+    let check_sarif = render_check(
+        OutputFormat::Sarif,
+        "musl.elf",
+        &musl_analysis,
+        &rhel8,
+        &eval,
+    );
+    assert_valid_json(&check_sarif);
+    assert!(check_sarif.contains("\"id\": \"BC008\""));
+    assert!(check_sarif.contains("\"ruleId\": \"BC008\""));
+
+    let pid = std::process::id();
+    let musl_path = std::env::temp_dir().join(format!("bincompat_musl_{pid}.elf"));
+    fs::write(&musl_path, &musl_exec_bytes).unwrap();
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let cli_out = Command::new(bin)
+        .args(["check"])
+        .arg(&musl_path)
+        .args(["--target", "rhel-8", "--format", "sarif"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_out.status.code(), Some(1));
+    let cli_sarif = String::from_utf8(cli_out.stdout).unwrap();
+    assert_valid_json(&cli_sarif);
+    assert!(cli_sarif.contains("\"ruleId\": \"BC008\""));
+    let _ = fs::remove_file(&musl_path);
+
+    // Genuinely static binary (no SHT_DYNAMIC, no PT_INTERP) passes every glibc distro baseline
+    let mut static_ehdr = Vec::with_capacity(64);
+    static_ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    static_ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut static_ehdr, 2); // ET_EXEC
+    put_u16(&mut static_ehdr, 62); // x86-64
+    put_u32(&mut static_ehdr, 1);
+    put_u64(&mut static_ehdr, 0x401000);
+    put_u64(&mut static_ehdr, 0);
+    put_u64(&mut static_ehdr, 0);
+    put_u32(&mut static_ehdr, 0);
+    put_u16(&mut static_ehdr, 64);
+    put_u16(&mut static_ehdr, 56);
+    put_u16(&mut static_ehdr, 0);
+    put_u16(&mut static_ehdr, 64);
+    put_u16(&mut static_ehdr, 0);
+    put_u16(&mut static_ehdr, 0);
+
+    let static_analysis = analyze_bytes(&static_ehdr).unwrap();
+    assert!(!static_analysis.is_dynamic);
+    assert!(evaluate_distro_matrix(&static_analysis)
+        .iter()
+        .all(|entry| entry.compatible));
+    assert!(rhel8.evaluate(&static_analysis).passed);
+}
+
+#[test]
+fn dt_relr_dynamic_tag_without_verneed_enforced_across_matrix_policy_and_formats() {
+    let bytes = build_minimal_dynamic_elf(
+        Some("/lib64/ld-linux-x86-64.so.2"),
+        &["libc.so.6"],
+        &[(36, 0x400), (35, 16)], // DT_RELR + DT_RELRSZ (no .gnu.version_r)
+    );
+    let analysis = analyze_bytes(&bytes).unwrap();
+    assert!(analysis.has_dt_relr);
+    assert!(analysis.abi_tags.is_empty());
+
+    let matrix = evaluate_distro_matrix(&analysis);
+    let find = |id: &str| matrix.iter().find(|d| d.baseline.id == id).unwrap();
+    assert!(!find("rhel-8").compatible);
+    assert!(!find("ubuntu-22.04").compatible);
+    assert!(find("ubuntu-22.04")
+        .reasons
+        .iter()
+        .any(|r| r.contains("DT_RELR")));
+    assert!(find("debian-12").compatible);
+    assert!(find("ubuntu-24.04").compatible);
+    assert!(find("rhel-10").compatible);
+
+    let mut rhel8 = Policy::default();
+    rhel8.apply_distro_target("rhel-8").unwrap();
+    let eval_fail = rhel8.evaluate(&analysis);
+    assert!(!eval_fail.passed);
+    assert!(eval_fail.violations.iter().any(|v| matches!(
+        v,
+        Violation::ForbiddenAbiTag { library, tag, .. }
+            if library == "SHT_DYNAMIC" && tag == "DT_RELR"
+    )));
+
+    let mut debian12 = Policy::default();
+    debian12.apply_distro_target("debian-12").unwrap();
+    assert!(debian12.evaluate(&analysis).passed);
+
+    let scan_text = render_scan(OutputFormat::Text, "relr.elf", &analysis);
+    assert!(scan_text.contains("dt-relr       : present (SHT_DYNAMIC)"));
+
+    let scan_md = render_scan(OutputFormat::Markdown, "relr.elf", &analysis);
+    assert!(scan_md.contains("| DT_RELR | present (`SHT_DYNAMIC`) |"));
+
+    let scan_json = render_scan(OutputFormat::Json, "relr.elf", &analysis);
+    assert_valid_json(&scan_json);
+    assert!(scan_json.contains("\"has_dt_relr\": true"));
+
+    let scan_sarif = render_scan(OutputFormat::Sarif, "relr.elf", &analysis);
+    assert_valid_json(&scan_sarif);
+    assert!(scan_sarif.contains("\"has_dt_relr\": true"));
+
+    let check_json = render_check(
+        OutputFormat::Json,
+        "relr.elf",
+        &analysis,
+        &rhel8,
+        &eval_fail,
+    );
+    assert_valid_json(&check_json);
+    assert!(check_json.contains("\"has_dt_relr\": true"));
+    assert!(check_json.contains("\"rule_id\": \"BC002\""));
+    assert!(check_json.contains("DT_RELR"));
+
+    let check_sarif = render_check(
+        OutputFormat::Sarif,
+        "relr.elf",
+        &analysis,
+        &rhel8,
+        &eval_fail,
+    );
+    assert_valid_json(&check_sarif);
+    assert!(check_sarif.contains("\"ruleId\": \"BC002\""));
+    assert!(check_sarif.contains("DT_RELR"));
 }

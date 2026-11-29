@@ -120,12 +120,34 @@ pub fn supported_target_ids() -> Vec<&'static str> {
     DISTRO_BASELINES.iter().map(|d| d.id).collect()
 }
 
+/// Detects a dynamically linked musl binary from `PT_INTERP` (`ld-musl-*`) or
+/// `DT_NEEDED` (`libc.musl-*`). Returns `None` for genuinely static binaries.
+pub(crate) fn detect_dynamic_musl(analysis: &BinaryAnalysis) -> Option<String> {
+    if let Some(interp) = &analysis.interpreter {
+        let base = interp.rsplit('/').next().unwrap_or(interp.as_str());
+        if base.starts_with("ld-musl-") {
+            return Some(format!("PT_INTERP {interp}"));
+        }
+    }
+    if analysis.is_dynamic {
+        for lib in &analysis.needed {
+            let base = lib.rsplit('/').next().unwrap_or(lib.as_str());
+            if base.starts_with("libc.musl-") {
+                return Some(format!("DT_NEEDED {lib}"));
+            }
+        }
+    }
+    None
+}
+
 /// Evaluates an ELF64 binary analysis against all built-in Linux distribution baselines.
 pub fn evaluate_distro_matrix(analysis: &BinaryAnalysis) -> Vec<DistroCompatibility> {
-    let has_dt_relr = analysis
+    let has_dt_relr_tag = analysis
         .abi_tags
         .iter()
         .any(|t| t.tag == "GLIBC_ABI_DT_RELR");
+    let has_dt_relr = has_dt_relr_tag || analysis.has_dt_relr;
+    let musl_detail = detect_dynamic_musl(analysis);
     let req_glibc = analysis.max_versions.get("GLIBC");
     let req_glibcxx = analysis.max_versions.get("GLIBCXX");
 
@@ -138,6 +160,11 @@ pub fn evaluate_distro_matrix(analysis: &BinaryAnalysis) -> Vec<DistroCompatibil
             let max_glibcxx =
                 Version::parse(baseline.glibcxx).expect("valid static glibcxx version");
 
+            if let Some(detail) = &musl_detail {
+                reasons.push(format!(
+                    "dynamic musl binary ({detail}) incompatible with glibc target"
+                ));
+            }
             if let Some(found) = req_glibc {
                 if found > &max_glibc {
                     reasons.push(format!("GLIBC_{found} > {}", baseline.glibc));
@@ -149,7 +176,11 @@ pub fn evaluate_distro_matrix(analysis: &BinaryAnalysis) -> Vec<DistroCompatibil
                 }
             }
             if has_dt_relr && !baseline.supports_dt_relr {
-                reasons.push("requires GLIBC_ABI_DT_RELR (glibc >= 2.36)".to_string());
+                if has_dt_relr_tag {
+                    reasons.push("requires GLIBC_ABI_DT_RELR (glibc >= 2.36)".to_string());
+                } else {
+                    reasons.push("requires DT_RELR (glibc >= 2.36)".to_string());
+                }
             }
 
             DistroCompatibility {
