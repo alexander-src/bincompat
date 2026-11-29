@@ -402,18 +402,21 @@ fn handles_static_elf_without_dynamic_or_verneed_sections() {
 #[test]
 fn rejects_cyclic_verneed_chain_without_hanging() {
     let mut elf = build_synthetic_dynamic_elf(true);
-    // Locate the first verneed section offset by reading section header 5 (last 64 bytes)
+    // Locate the verneed section offset from section header 5 (last 64 bytes).
+    // Verneed 0 (offset 0) has vernaux at offsets 16, 32, 48; Verneed 1 (offset 64)
+    // has its vernaux at offset 80. Point Vernaux 1 (offset 32) vna_next = 48 so
+    // Verneed 0 visits offset 80 first, then Verneed 1 revisits offset 80 via visited_aux.
     let shdr5_base = elf.len() - 64;
     let verneed_off =
         u64::from_le_bytes(elf[shdr5_base + 24..shdr5_base + 32].try_into().unwrap()) as usize;
-    // Set second Elf64_Verneed.vn_next (at verneed_off + 64 + 12) to point backward by -64 (wrapping u32)
-    let back_step = (-64i32) as u32;
-    elf[verneed_off + 64 + 12..verneed_off + 64 + 16].copy_from_slice(&back_step.to_le_bytes());
+    let jump_to_shared_aux = 48u32;
+    elf[verneed_off + 32 + 12..verneed_off + 32 + 16]
+        .copy_from_slice(&jump_to_shared_aux.to_le_bytes());
 
-    let err = analyze_bytes(&elf).expect_err("cyclic verneed must fail");
+    let err = analyze_bytes(&elf).expect_err("cyclic vernaux chain must fail");
     assert!(
-        matches!(err, BincompatError::CorruptVerneed(_)),
-        "expected CorruptVerneed, got {err:?}"
+        matches!(&err, BincompatError::CorruptVerneed(msg) if msg.contains("cycle detected")),
+        "expected CorruptVerneed with 'cycle detected', got {err:?}"
     );
 }
 
@@ -768,4 +771,217 @@ fn detects_hardening_properties_across_endianness_and_bind_now_variants() {
     for len in 0..via_df_bind_now.len() {
         assert!(analyze_bytes(&via_df_bind_now[..len]).is_err());
     }
+}
+
+#[test]
+fn resolves_pn_xnum_program_headers_from_section_zero_sh_info() {
+    for le in [true, false] {
+        let mut elf = build_synthetic_dynamic_elf(le);
+        // Set e_phnum = PN_XNUM (0xffff) and store actual count (1) in section 0 sh_info.
+        let pn_xnum = if le {
+            0xffffu16.to_le_bytes()
+        } else {
+            0xffffu16.to_be_bytes()
+        };
+        elf[56..58].copy_from_slice(&pn_xnum);
+
+        let shoff = if le {
+            u64::from_le_bytes(elf[40..48].try_into().unwrap())
+        } else {
+            u64::from_be_bytes(elf[40..48].try_into().unwrap())
+        } as usize;
+        let actual_phnum = if le {
+            1u32.to_le_bytes()
+        } else {
+            1u32.to_be_bytes()
+        };
+        elf[shoff + 44..shoff + 48].copy_from_slice(&actual_phnum);
+
+        let report = analyze_bytes(&elf).expect("PN_XNUM binary should parse via sh0.sh_info");
+        assert_eq!(
+            report.interpreter.as_deref(),
+            Some("/lib64/ld-linux-x86-64.so.2")
+        );
+        assert_eq!(report.needed, vec!["libc.so.6", "libstdc++.so.6"]);
+    }
+
+    // PN_XNUM without any section header table must fail cleanly.
+    let mut no_shdr = Vec::with_capacity(64 + 56);
+    no_shdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    no_shdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut no_shdr, 3, true); // ET_DYN
+    put_u16(&mut no_shdr, 62, true); // x86-64
+    put_u32(&mut no_shdr, 1, true);
+    put_u64(&mut no_shdr, 0, true); // e_entry
+    put_u64(&mut no_shdr, 64, true); // e_phoff
+    put_u64(&mut no_shdr, 0, true); // e_shoff (absent)
+    put_u32(&mut no_shdr, 0, true);
+    put_u16(&mut no_shdr, 64, true);
+    put_u16(&mut no_shdr, 56, true);
+    put_u16(&mut no_shdr, 0xffff, true); // PN_XNUM
+    put_u16(&mut no_shdr, 64, true);
+    put_u16(&mut no_shdr, 0, true); // e_shnum
+    put_u16(&mut no_shdr, 0, true);
+    no_shdr.resize(64 + 56, 0);
+
+    let err = analyze_bytes(&no_shdr).expect_err("PN_XNUM without section 0 must fail");
+    assert!(
+        matches!(err, BincompatError::InvalidElf(_)),
+        "expected InvalidElf, got {err:?}"
+    );
+}
+
+#[test]
+fn rejects_invalid_dynamic_and_versym_section_headers() {
+    let base = build_synthetic_dynamic_elf(true);
+    let shoff = u64::from_le_bytes(base[40..48].try_into().unwrap()) as usize;
+    let dyn_shdr = shoff + 2 * 64;
+    let versym_shdr = shoff + 4 * 64;
+
+    // SHT_DYNAMIC sh_entsize = 0 is allowed, nonzero != 16 is rejected.
+    let mut dyn_zero_entsize = base.clone();
+    dyn_zero_entsize[dyn_shdr + 56..dyn_shdr + 64].copy_from_slice(&0u64.to_le_bytes());
+    analyze_bytes(&dyn_zero_entsize).expect("SHT_DYNAMIC sh_entsize 0 should parse");
+
+    let mut dyn_bad_entsize = base.clone();
+    dyn_bad_entsize[dyn_shdr + 56..dyn_shdr + 64].copy_from_slice(&24u64.to_le_bytes());
+    let err = analyze_bytes(&dyn_bad_entsize).expect_err("invalid SHT_DYNAMIC sh_entsize");
+    assert!(
+        matches!(err, BincompatError::CorruptDynamic(_)),
+        "expected CorruptDynamic, got {err:?}"
+    );
+
+    // SHT_GNU_VERSYM sh_entsize = 0 is allowed, nonzero != 2 is rejected.
+    let mut vs_zero_entsize = base.clone();
+    vs_zero_entsize[versym_shdr + 56..versym_shdr + 64].copy_from_slice(&0u64.to_le_bytes());
+    analyze_bytes(&vs_zero_entsize).expect("SHT_GNU_VERSYM sh_entsize 0 should parse");
+
+    let mut vs_bad_entsize = base.clone();
+    vs_bad_entsize[versym_shdr + 56..versym_shdr + 64].copy_from_slice(&4u64.to_le_bytes());
+    let err = analyze_bytes(&vs_bad_entsize).expect_err("invalid SHT_GNU_VERSYM sh_entsize");
+    assert!(
+        matches!(err, BincompatError::CorruptSection(_)),
+        "expected CorruptSection, got {err:?}"
+    );
+
+    // Odd SHT_GNU_VERSYM byte length (13 bytes, using existing 8-byte alignment padding) is rejected.
+    let mut vs_odd_len = base.clone();
+    vs_odd_len[versym_shdr + 32..versym_shdr + 40].copy_from_slice(&13u64.to_le_bytes());
+    let err = analyze_bytes(&vs_odd_len).expect_err("odd SHT_GNU_VERSYM size must fail");
+    assert!(
+        matches!(err, BincompatError::CorruptSection(_)),
+        "expected CorruptSection, got {err:?}"
+    );
+
+    // SHT_GNU_VERSYM sh_link = 0, wrong section type (.dynstr = 1), or out of range (99) is rejected.
+    for bad_link in [0u32, 1u32, 99u32] {
+        let mut vs_bad_link = base.clone();
+        vs_bad_link[versym_shdr + 40..versym_shdr + 44].copy_from_slice(&bad_link.to_le_bytes());
+        let err = analyze_bytes(&vs_bad_link)
+            .expect_err("invalid SHT_GNU_VERSYM sh_link must be rejected");
+        assert!(
+            matches!(err, BincompatError::CorruptSection(_)),
+            "expected CorruptSection for sh_link {bad_link}, got {err:?}"
+        );
+    }
+}
+
+#[test]
+fn rejects_duplicate_verneed_vna_other_indices() {
+    let base = build_synthetic_dynamic_elf(true);
+    let shdr5_base = base.len() - 64;
+    let verneed_off =
+        u64::from_le_bytes(base[shdr5_base + 24..shdr5_base + 32].try_into().unwrap()) as usize;
+
+    // Duplicate vna_other within the same Elf64_Verneed (Vernaux 1 changed from 3 to 2).
+    let mut dup_same = base.clone();
+    dup_same[verneed_off + 32 + 6..verneed_off + 32 + 8].copy_from_slice(&2u16.to_le_bytes());
+    let err = analyze_bytes(&dup_same).expect_err("duplicate vna_other must fail");
+    assert!(
+        matches!(&err, BincompatError::CorruptVerneed(msg) if msg.contains("duplicate")),
+        "expected CorruptVerneed mentioning duplicate, got {err:?}"
+    );
+
+    // Duplicate vna_other across two Elf64_Verneed entries with hidden bit 0x8000 set.
+    let mut dup_cross = base;
+    let hidden_dup: u16 = 2 | 0x8000;
+    dup_cross[verneed_off + 80 + 6..verneed_off + 80 + 8]
+        .copy_from_slice(&hidden_dup.to_le_bytes());
+    let err = analyze_bytes(&dup_cross).expect_err("cross-verneed duplicate vna_other must fail");
+    assert!(
+        matches!(&err, BincompatError::CorruptVerneed(msg) if msg.contains("duplicate")),
+        "expected CorruptVerneed mentioning duplicate, got {err:?}"
+    );
+}
+
+#[test]
+fn classifies_static_pie_as_pie_and_preserves_dso_classification() {
+    let build_static_et_dyn = |e_entry: u64| -> Vec<u8> {
+        let mut elf = vec![0u8; 64 + 2 * 56];
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3, true); // ET_DYN
+        put_u16(&mut ehdr, 62, true); // x86-64
+        put_u32(&mut ehdr, 1, true);
+        put_u64(&mut ehdr, e_entry, true);
+        put_u64(&mut ehdr, 64, true); // e_phoff
+        put_u64(&mut ehdr, 0, true); // e_shoff (no SHT_DYNAMIC -> !is_dynamic)
+        put_u32(&mut ehdr, 0, true);
+        put_u16(&mut ehdr, 64, true);
+        put_u16(&mut ehdr, 56, true);
+        put_u16(&mut ehdr, 2, true); // PT_GNU_RELRO + PT_GNU_STACK
+        put_u16(&mut ehdr, 64, true);
+        put_u16(&mut ehdr, 0, true);
+        put_u16(&mut ehdr, 0, true);
+        elf[0..64].copy_from_slice(&ehdr);
+
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, 0x6474_e552, true); // PT_GNU_RELRO
+        put_u32(&mut ph, 4, true);
+        for _ in 0..6 {
+            put_u64(&mut ph, 0, true);
+        }
+        elf[64..120].copy_from_slice(&ph);
+
+        ph.clear();
+        put_u32(&mut ph, 0x6474_e551, true); // PT_GNU_STACK
+        put_u32(&mut ph, 6, true); // PF_R | PF_W (NX enabled)
+        for _ in 0..6 {
+            put_u64(&mut ph, 0, true);
+        }
+        elf[120..176].copy_from_slice(&ph);
+        elf
+    };
+
+    // Static-PIE: ET_DYN, !is_dynamic, e_entry != 0, no PT_INTERP/DT_SONAME/DF_1_PIE -> PieStatus::Pie.
+    let static_pie = analyze_bytes(&build_static_et_dyn(0x1040)).unwrap();
+    assert_eq!(static_pie.elf_type, "ET_DYN");
+    assert!(!static_pie.is_dynamic);
+    assert!(static_pie.interpreter.is_none());
+    assert_eq!(static_pie.hardening.pie, PieStatus::Pie);
+    assert_eq!(static_pie.hardening.nx, NxStatus::Enabled);
+
+    // Static ET_DYN with zero entry point stays DSO.
+    let zero_entry = analyze_bytes(&build_static_et_dyn(0)).unwrap();
+    assert!(!zero_entry.is_dynamic);
+    assert_eq!(zero_entry.hardening.pie, PieStatus::Dso);
+
+    // Dynamic ET_DYN without PT_INTERP or DF_1_PIE stays DSO even with nonzero e_entry.
+    let mut dynamic_dso = build_synthetic_hardening_elf(SyntheticHardeningOpts {
+        le: true,
+        e_type: 3,
+        has_interp: false,
+        has_gnu_relro: true,
+        gnu_stack_flags: Some(0x6),
+        dt_bind_now: true,
+        dt_flags: 0,
+        dt_flags_1: 0,
+        canary_in_dynsym: false,
+        canary_in_symtab: false,
+    });
+    dynamic_dso[24..32].copy_from_slice(&0x1040u64.to_le_bytes());
+    let dso_report = analyze_bytes(&dynamic_dso).unwrap();
+    assert!(dso_report.is_dynamic);
+    assert_eq!(dso_report.hardening.pie, PieStatus::Dso);
 }

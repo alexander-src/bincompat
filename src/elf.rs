@@ -14,6 +14,7 @@ const ELF64_PHDR_MIN_SIZE: usize = 56;
 const ELF64_SHDR_MIN_SIZE: usize = 64;
 const ELF64_DYN_SIZE: usize = 16;
 const ELF64_SYM_SIZE: usize = 24;
+const ELF64_VERSYM_SIZE: usize = 2;
 const ELF64_VERNEED_SIZE: usize = 16;
 const ELF64_VERNAUX_SIZE: usize = 16;
 
@@ -21,6 +22,8 @@ const ET_REL: u16 = 1;
 const ET_EXEC: u16 = 2;
 const ET_DYN: u16 = 3;
 const ET_CORE: u16 = 4;
+
+const PN_XNUM: u16 = 0xffff;
 
 const PT_INTERP: u32 = 3;
 const PT_GNU_STACK: u32 = 0x6474_e551;
@@ -128,8 +131,8 @@ pub struct AbiTagRequirement {
     pub symbol_count: usize,
 }
 
-/// Position-independent execution status derived from `e_type`, `PT_INTERP`,
-/// `DT_SONAME`, and `DF_1_PIE`.
+/// Position-independent execution status derived from `e_type`, `e_entry`,
+/// `SHT_DYNAMIC`, `PT_INTERP`, `DT_SONAME`, and `DF_1_PIE`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub enum PieStatus {
     Pie,
@@ -248,6 +251,7 @@ struct SectionHeader {
     sh_offset: u64,
     sh_size: u64,
     sh_link: u32,
+    sh_info: u32,
     sh_entsize: u64,
 }
 
@@ -286,6 +290,7 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
 
     let e_type = read_u16_or(endian, bytes, 16, "e_type")?;
     let e_machine = read_u16_or(endian, bytes, 18, "e_machine")?;
+    let e_entry = read_u64_or(endian, bytes, 24, "e_entry")?;
     let e_phoff = read_u64_or(endian, bytes, 32, "e_phoff")?;
     let e_shoff = read_u64_or(endian, bytes, 40, "e_shoff")?;
     let e_phentsize = read_u16_or(endian, bytes, 54, "e_phentsize")?;
@@ -293,8 +298,9 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
     let e_shentsize = read_u16_or(endian, bytes, 58, "e_shentsize")?;
     let e_shnum_raw = read_u16_or(endian, bytes, 60, "e_shnum")?;
 
-    let phdrs = parse_program_headers(bytes, endian, e_phoff, e_phentsize, e_phnum)?;
-    let sections = parse_section_headers(bytes, endian, e_shoff, e_shentsize, e_shnum_raw)?;
+    let (sections, sh0_info) =
+        parse_section_headers(bytes, endian, e_shoff, e_shentsize, e_shnum_raw)?;
+    let phdrs = parse_program_headers(bytes, endian, e_phoff, e_phentsize, e_phnum, sh0_info)?;
 
     let mut is_dynamic = false;
     let mut dynamic_info = DynamicInfo::default();
@@ -303,7 +309,7 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
         is_dynamic = true;
         let dyn_bytes = section_slice(bytes, dyn_shdr, "SHT_DYNAMIC")?;
         let strtab = linked_strtab(bytes, &sections, dyn_shdr.sh_link, "SHT_DYNAMIC")?;
-        dynamic_info = parse_dynamic_section(dyn_bytes, strtab, endian)?;
+        dynamic_info = parse_dynamic_section(dyn_bytes, dyn_shdr.sh_entsize, strtab, endian)?;
     }
 
     let mut requirements = Vec::new();
@@ -347,7 +353,9 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
                 stride,
                 dynsym_count,
                 strtab,
+                versym_shdr,
                 versym_bytes,
+                &sections,
                 endian,
                 &idx_to_req,
                 &mut requirements,
@@ -377,6 +385,8 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
     let hardening = HardeningReport {
         pie: compute_pie_status(
             e_type,
+            is_dynamic,
+            e_entry,
             phdrs.interpreter.as_deref(),
             dynamic_info.soname.as_deref(),
             dynamic_info.dt_flags_1,
@@ -524,13 +534,19 @@ fn has_canary_symbol(
 
 fn compute_pie_status(
     e_type: u16,
+    is_dynamic: bool,
+    e_entry: u64,
     interpreter: Option<&str>,
     soname: Option<&str>,
     dt_flags_1: u64,
 ) -> PieStatus {
     match e_type {
         ET_DYN => {
-            if (dt_flags_1 & DF_1_PIE) != 0 || (interpreter.is_some() && soname.is_none()) {
+            let is_static_pie = !is_dynamic && e_entry != 0 && soname.is_none();
+            if (dt_flags_1 & DF_1_PIE) != 0
+                || (interpreter.is_some() && soname.is_none())
+                || is_static_pie
+            {
                 PieStatus::Pie
             } else {
                 PieStatus::Dso
@@ -581,10 +597,26 @@ fn parse_program_headers(
     endian: Endianness,
     e_phoff: u64,
     e_phentsize: u16,
-    e_phnum: u16,
+    e_phnum_raw: u16,
+    sh0_info: Option<u32>,
 ) -> Result<ProgramHeaderInfo> {
     let mut info = ProgramHeaderInfo::default();
-    if e_phnum == 0 || e_phoff == 0 {
+    if e_phnum_raw == 0 || e_phoff == 0 {
+        return Ok(info);
+    }
+    let phnum = if e_phnum_raw == PN_XNUM {
+        let ext_phnum = sh0_info.ok_or_else(|| {
+            BincompatError::InvalidElf(
+                "e_phnum is PN_XNUM (0xffff) but section header 0 is missing".to_string(),
+            )
+        })?;
+        usize::try_from(ext_phnum).map_err(|_| {
+            BincompatError::InvalidElf("extended phnum (sh_info) overflows usize".to_string())
+        })?
+    } else {
+        usize::from(e_phnum_raw)
+    };
+    if phnum == 0 {
         return Ok(info);
     }
     let entsize = usize::from(e_phentsize);
@@ -595,7 +627,6 @@ fn parse_program_headers(
     }
     let phoff = usize::try_from(e_phoff)
         .map_err(|_| BincompatError::InvalidElf("e_phoff overflows usize".to_string()))?;
-    let phnum = usize::from(e_phnum);
     let total = phnum
         .checked_mul(entsize)
         .and_then(|sz| phoff.checked_add(sz))
@@ -660,9 +691,9 @@ fn parse_section_headers(
     e_shoff: u64,
     e_shentsize: u16,
     e_shnum_raw: u16,
-) -> Result<Vec<SectionHeader>> {
+) -> Result<(Vec<SectionHeader>, Option<u32>)> {
     if e_shoff == 0 {
-        return Ok(Vec::new());
+        return Ok((Vec::new(), None));
     }
     let entsize = usize::from(e_shentsize);
     if entsize < ELF64_SHDR_MIN_SIZE {
@@ -673,6 +704,7 @@ fn parse_section_headers(
     let shoff = usize::try_from(e_shoff)
         .map_err(|_| BincompatError::CorruptSection("e_shoff overflows usize".to_string()))?;
 
+    let mut sh0_info = None;
     let shnum = if e_shnum_raw == 0 {
         let first_end = shoff.checked_add(entsize).ok_or_else(|| {
             BincompatError::CorruptSection("section 0 header overflows".to_string())
@@ -685,6 +717,9 @@ fn parse_section_headers(
         let ext_shnum = endian.read_u64(bytes, shoff + 32).ok_or_else(|| {
             BincompatError::CorruptSection("truncated section 0 sh_size".to_string())
         })?;
+        sh0_info = Some(endian.read_u32(bytes, shoff + 44).ok_or_else(|| {
+            BincompatError::CorruptSection("truncated section 0 sh_info".to_string())
+        })?);
         usize::try_from(ext_shnum).map_err(|_| {
             BincompatError::CorruptSection("extended shnum overflows usize".to_string())
         })?
@@ -722,6 +757,9 @@ fn parse_section_headers(
         let sh_link = endian
             .read_u32(bytes, base + 40)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_link".to_string()))?;
+        let sh_info = endian
+            .read_u32(bytes, base + 44)
+            .ok_or_else(|| BincompatError::CorruptSection("truncated sh_info".to_string()))?;
         let sh_entsize = endian
             .read_u64(bytes, base + 56)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_entsize".to_string()))?;
@@ -730,10 +768,14 @@ fn parse_section_headers(
             sh_offset,
             sh_size,
             sh_link,
+            sh_info,
             sh_entsize,
         });
     }
-    Ok(sections)
+    if let Some(first) = sections.first() {
+        sh0_info = Some(first.sh_info);
+    }
+    Ok((sections, sh0_info))
 }
 
 fn section_slice<'a>(bytes: &'a [u8], shdr: &SectionHeader, label: &str) -> Result<&'a [u8]> {
@@ -799,9 +841,15 @@ fn read_cstr(strtab: &[u8], offset: u64, context: &str) -> Result<String> {
 
 fn parse_dynamic_section(
     dyn_bytes: &[u8],
+    sh_entsize: u64,
     strtab: &[u8],
     endian: Endianness,
 ) -> Result<DynamicInfo> {
+    if sh_entsize != 0 && sh_entsize != ELF64_DYN_SIZE as u64 {
+        return Err(BincompatError::CorruptDynamic(format!(
+            "SHT_DYNAMIC sh_entsize {sh_entsize} is not 0 or {ELF64_DYN_SIZE}"
+        )));
+    }
     if dyn_bytes.len() % ELF64_DYN_SIZE != 0 {
         return Err(BincompatError::CorruptDynamic(format!(
             "SHT_DYNAMIC size {} is not a multiple of {ELF64_DYN_SIZE}",
@@ -920,8 +968,10 @@ fn parse_verneed_section(
                     version_index,
                     symbols: Vec::new(),
                 });
-                if version_index >= 2 {
-                    idx_to_req.insert(version_index, pos);
+                if version_index >= 2 && idx_to_req.insert(version_index, pos).is_some() {
+                    return Err(BincompatError::CorruptVerneed(format!(
+                        "duplicate Elf64_Vernaux vna_other index {version_index} at offset {aux_off}"
+                    )));
                 }
 
                 if aux_idx + 1 < vn_cnt {
@@ -958,12 +1008,47 @@ fn attribute_dynsym_versions(
     stride: usize,
     dynsym_count: usize,
     strtab: &[u8],
+    versym_shdr: &SectionHeader,
     versym_bytes: &[u8],
+    sections: &[SectionHeader],
     endian: Endianness,
     idx_to_req: &BTreeMap<u16, usize>,
     requirements: &mut [VersionRequirement],
 ) -> Result<()> {
-    let expected_versym_bytes = dynsym_count.checked_mul(2).ok_or_else(|| {
+    if versym_shdr.sh_entsize != 0 && versym_shdr.sh_entsize != ELF64_VERSYM_SIZE as u64 {
+        return Err(BincompatError::CorruptSection(format!(
+            "SHT_GNU_VERSYM sh_entsize {} is not 0 or {ELF64_VERSYM_SIZE}",
+            versym_shdr.sh_entsize
+        )));
+    }
+    if versym_bytes.len() % ELF64_VERSYM_SIZE != 0 {
+        return Err(BincompatError::CorruptSection(format!(
+            "SHT_GNU_VERSYM size {} is not a multiple of {ELF64_VERSYM_SIZE}",
+            versym_bytes.len()
+        )));
+    }
+    if versym_shdr.sh_link == 0 {
+        return Err(BincompatError::CorruptSection(
+            "SHT_GNU_VERSYM sh_link is 0 (expected SHT_DYNSYM section index)".to_string(),
+        ));
+    }
+    let link_idx = usize::try_from(versym_shdr.sh_link).map_err(|_| {
+        BincompatError::CorruptSection("SHT_GNU_VERSYM sh_link overflows usize".to_string())
+    })?;
+    let linked = sections.get(link_idx).ok_or_else(|| {
+        BincompatError::CorruptSection(format!(
+            "SHT_GNU_VERSYM sh_link {link_idx} out of range (sections: {})",
+            sections.len()
+        ))
+    })?;
+    if linked.sh_type != SHT_DYNSYM {
+        return Err(BincompatError::CorruptSection(format!(
+            "SHT_GNU_VERSYM linked section {link_idx} is not SHT_DYNSYM (type {})",
+            linked.sh_type
+        )));
+    }
+
+    let expected_versym_bytes = dynsym_count.checked_mul(ELF64_VERSYM_SIZE).ok_or_else(|| {
         BincompatError::CorruptSection("SHT_GNU_VERSYM byte size overflow".to_string())
     })?;
     if versym_bytes.len() < expected_versym_bytes {
