@@ -31,6 +31,10 @@ pub enum DiffRegression {
         baseline: String,
         candidate: String,
     },
+    InterpreterChanged {
+        baseline: Option<String>,
+        candidate: Option<String>,
+    },
 }
 
 /// Non-failing improvements or dependency removals observed between baseline and candidate.
@@ -238,6 +242,14 @@ pub fn diff_analyses(baseline: &BinaryAnalysis, candidate: &BinaryAnalysis) -> B
         ));
     }
 
+    // 6. Dynamic linker / interpreter (PT_INTERP) changes
+    if baseline.interpreter != candidate.interpreter {
+        regressions.push(DiffRegression::InterpreterChanged {
+            baseline: baseline.interpreter.clone(),
+            candidate: candidate.interpreter.clone(),
+        });
+    }
+
     BinaryDiff {
         passed: regressions.is_empty(),
         regressions,
@@ -284,6 +296,23 @@ fn compare_search_path(
         (Some(val), None) => improvements
             .removed_rpath
             .push((kind.to_string(), val.to_string())),
-        _ => {}
+        (Some(base), Some(cand)) => {
+            let base_set: BTreeSet<&str> =
+                base.split(':').filter(|entry| !entry.is_empty()).collect();
+            let cand_set: BTreeSet<&str> =
+                cand.split(':').filter(|entry| !entry.is_empty()).collect();
+            for entry in cand_set.difference(&base_set) {
+                regressions.push(DiffRegression::AddedRpath {
+                    kind: kind.to_string(),
+                    value: (*entry).to_string(),
+                });
+            }
+            for entry in base_set.difference(&cand_set) {
+                improvements
+                    .removed_rpath
+                    .push((kind.to_string(), (*entry).to_string()));
+            }
+        }
+        (None, None) => {}
     }
 }
