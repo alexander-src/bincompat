@@ -1427,3 +1427,390 @@ fn dt_relr_dynamic_tag_without_verneed_enforced_across_matrix_policy_and_formats
     assert!(check_sarif.contains("\"ruleId\": \"BC002\""));
     assert!(check_sarif.contains("DT_RELR"));
 }
+
+fn build_dynsym_dynamic_elf(
+    interpreter: Option<&str>,
+    needed: &[&str],
+    undef_symbols: &[&str],
+) -> Vec<u8> {
+    let mut dynstr = StrTab::new();
+    let needed_offs: Vec<u32> = needed.iter().map(|s| dynstr.push(s)).collect();
+    let sym_offs: Vec<u32> = undef_symbols.iter().map(|s| dynstr.push(s)).collect();
+
+    let mut dynamic = Vec::new();
+    for off in &needed_offs {
+        put_i64(&mut dynamic, 1); // DT_NEEDED
+        put_u64(&mut dynamic, u64::from(*off));
+    }
+    put_i64(&mut dynamic, 0); // DT_NULL
+    put_u64(&mut dynamic, 0);
+
+    let mut dynsym = Vec::new();
+    let push_sym = |buf: &mut Vec<u8>, name: u32, info: u8, shndx: u16| {
+        put_u32(buf, name);
+        buf.push(info);
+        buf.push(0);
+        put_u16(buf, shndx);
+        put_u64(buf, 0);
+        put_u64(buf, 0);
+    };
+    push_sym(&mut dynsym, 0, 0, 0);
+    for off in &sym_offs {
+        push_sym(&mut dynsym, *off, (1 << 4) | 2, 0);
+    }
+
+    let phdr_count = if interpreter.is_some() { 1u16 } else { 0u16 };
+    let mut elf = vec![0u8; 64 + usize::from(phdr_count) * 56];
+
+    let interp_range = interpreter.map(|s| {
+        let off = elf.len() as u64;
+        elf.extend_from_slice(s.as_bytes());
+        elf.push(0);
+        let len = (s.len() + 1) as u64;
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        (off, len)
+    });
+
+    let dynstr_off = elf.len() as u64;
+    elf.extend_from_slice(&dynstr.bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynamic_off = elf.len() as u64;
+    elf.extend_from_slice(&dynamic);
+    let dynsym_off = elf.len() as u64;
+    elf.extend_from_slice(&dynsym);
+
+    let shoff = elf.len() as u64;
+    push_shdr(&mut elf, 0, 0, 0, 0, 0);
+    push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+    push_shdr(&mut elf, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+    push_shdr(&mut elf, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3); // ET_DYN
+    put_u16(&mut ehdr, 62); // x86-64
+    put_u32(&mut ehdr, 1);
+    put_u64(&mut ehdr, 0x1040);
+    put_u64(&mut ehdr, if phdr_count > 0 { 64 } else { 0 });
+    put_u64(&mut ehdr, shoff);
+    put_u32(&mut ehdr, 0);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 56);
+    put_u16(&mut ehdr, phdr_count);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 4);
+    put_u16(&mut ehdr, 0);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    if let Some((interp_off, interp_len)) = interp_range {
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, 3); // PT_INTERP
+        put_u32(&mut ph, 4); // PF_R
+        put_u64(&mut ph, interp_off);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, interp_len);
+        put_u64(&mut ph, interp_len);
+        put_u64(&mut ph, 1);
+        elf[64..120].copy_from_slice(&ph);
+    }
+
+    elf
+}
+
+#[test]
+fn policy_enforces_forbid_needed_allow_needed_and_combined_rules() {
+    let bytes = build_dynsym_dynamic_elf(
+        Some("/lib64/ld-linux-x86-64.so.2"),
+        &["libc.so.6", "libm.so.6", "libssl.so.3", "libz.so.1"],
+        &["puts"],
+    );
+    let analysis = analyze_bytes(&bytes).unwrap();
+
+    // Multiple overlapping forbid rules for the same SONAME produce one violation.
+    let mut forbid_only = Policy::default();
+    forbid_only.forbid_needed.insert("libssl.so".to_string());
+    forbid_only.forbid_needed.insert("libssl.so.3".to_string());
+    forbid_only.forbid_needed.insert("libmvec.so".to_string());
+    let eval_forbid = forbid_only.evaluate(&analysis);
+    assert!(!eval_forbid.passed);
+    assert_eq!(
+        eval_forbid.violations,
+        vec![Violation::ForbiddenNeeded {
+            library: "libssl.so.3".to_string(),
+        }]
+    );
+
+    // Allowlist using exact SONAME and unversioned .so prefix.
+    let mut allow_only = Policy::default();
+    allow_only.allow_needed.insert("libc.so.6".to_string());
+    allow_only.allow_needed.insert("libm.so".to_string());
+    let eval_allow = allow_only.evaluate(&analysis);
+    assert!(!eval_allow.passed);
+    assert_eq!(
+        eval_allow.violations,
+        vec![
+            Violation::DisallowedNeeded {
+                library: "libssl.so.3".to_string(),
+            },
+            Violation::DisallowedNeeded {
+                library: "libz.so.1".to_string(),
+            },
+        ]
+    );
+
+    // Combined forbid + allow emits ForbiddenNeeded (not duplicate DisallowedNeeded) for libssl.so.3,
+    // and DisallowedNeeded for libz.so.1.
+    let mut combined = Policy::default();
+    combined.forbid_needed.insert("libssl.so".to_string());
+    combined.allow_needed.insert("libc.so.6".to_string());
+    combined.allow_needed.insert("libm.so.6".to_string());
+    combined.allow_needed.insert("libssl.so.3".to_string()); // forbid overrides allow
+    let eval_combined = combined.evaluate(&analysis);
+    assert!(!eval_combined.passed);
+    assert_eq!(
+        eval_combined.violations,
+        vec![
+            Violation::ForbiddenNeeded {
+                library: "libssl.so.3".to_string(),
+            },
+            Violation::DisallowedNeeded {
+                library: "libz.so.1".to_string(),
+            },
+        ]
+    );
+
+    let text = render_check(
+        OutputFormat::Text,
+        "app.elf",
+        &analysis,
+        &combined,
+        &eval_combined,
+    );
+    assert!(text.contains("[NEEDED] forbidden DT_NEEDED library present: libssl.so.3"));
+    assert!(text.contains("[NEEDED] DT_NEEDED library not in allowlist: libz.so.1"));
+
+    let md = render_check(
+        OutputFormat::Markdown,
+        "app.elf",
+        &analysis,
+        &combined,
+        &eval_combined,
+    );
+    assert!(md.contains("`BC009`"));
+    assert!(md.contains("`BC010`"));
+
+    let json = render_check(
+        OutputFormat::Json,
+        "app.elf",
+        &analysis,
+        &combined,
+        &eval_combined,
+    );
+    assert_valid_json(&json);
+    assert!(json.contains("\"rule_id\": \"BC009\""));
+    assert!(json.contains("\"kind\": \"forbidden_needed\""));
+    assert!(json.contains("\"rule_id\": \"BC010\""));
+    assert!(json.contains("\"kind\": \"disallowed_needed\""));
+
+    let sarif = render_check(
+        OutputFormat::Sarif,
+        "app.elf",
+        &analysis,
+        &combined,
+        &eval_combined,
+    );
+    assert_valid_json(&sarif);
+    assert!(sarif.contains("\"id\": \"BC009\""));
+    assert!(sarif.contains("\"name\": \"ForbiddenNeededLibrary\""));
+    assert!(sarif.contains("\"id\": \"BC010\""));
+    assert!(sarif.contains("\"name\": \"DisallowedNeededLibrary\""));
+    assert!(sarif.contains("\"ruleId\": \"BC009\""));
+    assert!(sarif.contains("\"ruleId\": \"BC010\""));
+}
+
+#[test]
+fn require_fortify_and_cli_needed_and_fortify_rules_work_across_formats() {
+    let fortified_bytes = build_dynsym_dynamic_elf(
+        Some("/lib64/ld-linux-x86-64.so.2"),
+        &["libc.so.6"],
+        &["__snprintf_chk", "__memcpy_chk", "puts"],
+    );
+    let unfortified_bytes = build_dynsym_dynamic_elf(
+        Some("/lib64/ld-linux-x86-64.so.2"),
+        &["libc.so.6", "libssl.so.3"],
+        &["puts", "__stack_chk_fail"],
+    );
+    let musl_bytes = build_dynsym_dynamic_elf(
+        Some("/lib/ld-musl-x86_64.so.1"),
+        &["libc.musl-x86_64.so.1"],
+        &["puts"],
+    );
+
+    let mut static_ehdr = Vec::with_capacity(64);
+    static_ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    static_ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut static_ehdr, 2); // ET_EXEC
+    put_u16(&mut static_ehdr, 62); // x86-64
+    put_u32(&mut static_ehdr, 1);
+    put_u64(&mut static_ehdr, 0x401000);
+    put_u64(&mut static_ehdr, 0);
+    put_u64(&mut static_ehdr, 0);
+    put_u32(&mut static_ehdr, 0);
+    put_u16(&mut static_ehdr, 64);
+    put_u16(&mut static_ehdr, 56);
+    put_u16(&mut static_ehdr, 0);
+    put_u16(&mut static_ehdr, 64);
+    put_u16(&mut static_ehdr, 0);
+    put_u16(&mut static_ehdr, 0);
+
+    let fortified = analyze_bytes(&fortified_bytes).unwrap();
+    let unfortified = analyze_bytes(&unfortified_bytes).unwrap();
+    let musl = analyze_bytes(&musl_bytes).unwrap();
+    let static_bin = analyze_bytes(&static_ehdr).unwrap();
+
+    let fortify_policy = Policy {
+        require_fortify: true,
+        ..Policy::default()
+    };
+
+    assert!(fortify_policy.evaluate(&fortified).passed);
+    let unfort_eval = fortify_policy.evaluate(&unfortified);
+    assert!(!unfort_eval.passed);
+    assert_eq!(unfort_eval.violations, vec![Violation::MissingFortify]);
+    // Non-glibc and static binaries do not false-positive under --require-fortify.
+    assert!(fortify_policy.evaluate(&musl).passed);
+    assert!(fortify_policy.evaluate(&static_bin).passed);
+
+    // Scan reports surface fortified_symbols cleanly.
+    let scan_text = render_scan(OutputFormat::Text, "fortified.elf", &fortified);
+    assert!(scan_text.contains("fortify       : present (2: __memcpy_chk, __snprintf_chk)"));
+    let scan_md = render_scan(OutputFormat::Markdown, "fortified.elf", &fortified);
+    assert!(scan_md.contains("| Fortify | present (2: `__memcpy_chk, __snprintf_chk`) |"));
+    let scan_json = render_scan(OutputFormat::Json, "fortified.elf", &fortified);
+    assert_valid_json(&scan_json);
+    assert!(scan_json.contains("\"has_fortify_symbols\": true"));
+    assert!(scan_json.contains("\"fortified_symbols\": [\"__memcpy_chk\", \"__snprintf_chk\"]"));
+    let scan_sarif = render_scan(OutputFormat::Sarif, "fortified.elf", &fortified);
+    assert_valid_json(&scan_sarif);
+    assert!(scan_sarif.contains("\"has_fortify_symbols\": true"));
+
+    // Check reports surface BC011 cleanly.
+    let check_text = render_check(
+        OutputFormat::Text,
+        "unfortified.elf",
+        &unfortified,
+        &fortify_policy,
+        &unfort_eval,
+    );
+    assert!(check_text.contains("[HARDENING] _FORTIFY_SOURCE required"));
+    let check_md = render_check(
+        OutputFormat::Markdown,
+        "unfortified.elf",
+        &unfortified,
+        &fortify_policy,
+        &unfort_eval,
+    );
+    assert!(check_md.contains("`BC011`"));
+    let check_json = render_check(
+        OutputFormat::Json,
+        "unfortified.elf",
+        &unfortified,
+        &fortify_policy,
+        &unfort_eval,
+    );
+    assert_valid_json(&check_json);
+    assert!(check_json.contains("\"rule_id\": \"BC011\""));
+    assert!(check_json.contains("\"kind\": \"missing_fortify\""));
+    assert!(check_json.contains("\"has_fortify_symbols\": false"));
+    assert!(check_json.contains("\"fortified_symbols\": []"));
+    let check_sarif = render_check(
+        OutputFormat::Sarif,
+        "unfortified.elf",
+        &unfortified,
+        &fortify_policy,
+        &unfort_eval,
+    );
+    assert_valid_json(&check_sarif);
+    assert!(check_sarif.contains("\"id\": \"BC011\""));
+    assert!(check_sarif.contains("\"name\": \"MissingFortify\""));
+    assert!(check_sarif.contains("\"ruleId\": \"BC011\""));
+
+    // CLI end-to-end exit codes and SARIF/JSON output across platforms.
+    let pid = std::process::id();
+    let dir = std::env::temp_dir().join(format!("bincompat_needed_fortify_{pid}"));
+    fs::create_dir_all(&dir).unwrap();
+    let fort_path = dir.join("fortified.elf");
+    let unfort_path = dir.join("unfortified.elf");
+    let static_path = dir.join("static.elf");
+    fs::write(&fort_path, &fortified_bytes).unwrap();
+    fs::write(&unfort_path, &unfortified_bytes).unwrap();
+    fs::write(&static_path, &static_ehdr).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    let cli_pass = Command::new(bin)
+        .args(["check"])
+        .arg(&fort_path)
+        .args(["--allow-needed", "libc.so.6", "--require-fortify"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_pass.status.code(), Some(0));
+
+    let cli_static = Command::new(bin)
+        .args(["check"])
+        .arg(&static_path)
+        .args(["--require-fortify"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_static.status.code(), Some(0));
+
+    let cli_fail_sarif = Command::new(bin)
+        .args(["check"])
+        .arg(&unfort_path)
+        .args([
+            "--forbid-needed",
+            "libssl.so",
+            "--allow-needed",
+            "libc.so.6",
+            "--require-fortify",
+            "--format",
+            "sarif",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(cli_fail_sarif.status.code(), Some(1));
+    let cli_sarif_str = String::from_utf8(cli_fail_sarif.stdout).unwrap();
+    assert_valid_json(&cli_sarif_str);
+    assert!(cli_sarif_str.contains("\"ruleId\": \"BC009\""));
+    assert!(!cli_sarif_str.contains("\"ruleId\": \"BC010\""));
+    assert!(cli_sarif_str.contains("\"ruleId\": \"BC011\""));
+
+    let cli_allow_fail = Command::new(bin)
+        .args(["check"])
+        .arg(&unfort_path)
+        .args(["--allow-needed", "libc.so.6", "--format", "json"])
+        .output()
+        .unwrap();
+    assert_eq!(cli_allow_fail.status.code(), Some(1));
+    let cli_allow_json = String::from_utf8(cli_allow_fail.stdout).unwrap();
+    assert_valid_json(&cli_allow_json);
+    assert!(cli_allow_json.contains("\"rule_id\": \"BC010\""));
+
+    for flag in ["--forbid-needed", "--allow-needed"] {
+        let empty_arg = Command::new(bin)
+            .args(["check"])
+            .arg(&fort_path)
+            .args([flag, ""])
+            .output()
+            .unwrap();
+        assert_eq!(empty_arg.status.code(), Some(2));
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

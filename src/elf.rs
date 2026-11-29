@@ -224,10 +224,19 @@ pub struct BinaryAnalysis {
     pub dt_flags_1: u64,
     pub has_dt_relr: bool,
     pub hardening: HardeningReport,
+    pub fortified_symbols: Vec<String>,
     pub dynsym_count: usize,
     pub requirements: Vec<VersionRequirement>,
     pub max_versions: BTreeMap<String, Version>,
     pub abi_tags: Vec<AbiTagRequirement>,
+}
+
+impl BinaryAnalysis {
+    /// Returns true when at least one `_FORTIFY_SOURCE` checked dynamic symbol
+    /// (`__*_chk`) is imported.
+    pub fn has_fortify_symbols(&self) -> bool {
+        !self.fortified_symbols.is_empty()
+    }
 }
 
 #[derive(Debug, Default)]
@@ -333,6 +342,7 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
 
     let mut dynsym_count = 0usize;
     let mut stack_canary = false;
+    let mut fortified_symbols = Vec::new();
     if let Some(dynsym_shdr) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) {
         let dynsym_bytes = section_slice(bytes, dynsym_shdr, "SHT_DYNSYM")?;
         let stride = checked_sym_stride(dynsym_shdr.sh_entsize, "SHT_DYNSYM")?;
@@ -346,9 +356,10 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
         dynsym_count = dynsym_bytes.len() / stride;
         let strtab = linked_strtab(bytes, &sections, dynsym_shdr.sh_link, "SHT_DYNSYM")?;
 
-        if has_canary_symbol(dynsym_bytes, stride, dynsym_count, strtab, endian, true)? {
-            stack_canary = true;
-        }
+        let (found_canary, found_fortified) =
+            scan_dynsym_hardening(dynsym_bytes, stride, dynsym_count, strtab, endian)?;
+        stack_canary = found_canary;
+        fortified_symbols = found_fortified;
 
         if let Some(versym_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERSYM) {
             let versym_bytes = section_slice(bytes, versym_shdr, "SHT_GNU_VERSYM")?;
@@ -475,6 +486,7 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
         dt_flags_1: dynamic_info.dt_flags_1,
         has_dt_relr: dynamic_info.has_dt_relr,
         hardening,
+        fortified_symbols,
         dynsym_count,
         requirements,
         max_versions,
@@ -505,6 +517,45 @@ fn is_stack_canary_symbol(name: &str) -> bool {
             | "__stack_chk_guard"
             | "__intel_security_cookie"
     )
+}
+
+fn is_fortified_symbol(name: &str) -> bool {
+    name.strip_prefix("__")
+        .and_then(|rest| rest.strip_suffix("_chk"))
+        .is_some_and(|inner| !inner.is_empty() && inner != "stack" && !inner.starts_with("stack_"))
+}
+
+fn scan_dynsym_hardening(
+    dynsym_bytes: &[u8],
+    stride: usize,
+    sym_count: usize,
+    strtab: &[u8],
+    endian: Endianness,
+) -> Result<(bool, Vec<String>)> {
+    let mut has_canary = false;
+    let mut fortified = Vec::new();
+    for i in 1..sym_count {
+        let sym_off = i * stride;
+        let st_name = endian.read_u32(dynsym_bytes, sym_off).ok_or_else(|| {
+            BincompatError::CorruptSection("truncated Elf64_Sym.st_name".to_string())
+        })?;
+        let st_shndx = endian.read_u16(dynsym_bytes, sym_off + 6).ok_or_else(|| {
+            BincompatError::CorruptSection("truncated Elf64_Sym.st_shndx".to_string())
+        })?;
+        if st_shndx != SHN_UNDEF || st_name == 0 {
+            continue;
+        }
+        let name = read_cstr(strtab, u64::from(st_name), "Elf64_Sym.st_name")?;
+        if is_stack_canary_symbol(&name) {
+            has_canary = true;
+        }
+        if is_fortified_symbol(&name) {
+            fortified.push(name);
+        }
+    }
+    fortified.sort();
+    fortified.dedup();
+    Ok((has_canary, fortified))
 }
 
 fn has_canary_symbol(

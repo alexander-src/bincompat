@@ -173,6 +173,19 @@ pub fn render_scan_text(path_label: &str, analysis: &BinaryAnalysis) -> String {
         analysis.hardening.nx.as_str(),
         canary_label(analysis.hardening.stack_canary)
     );
+    let _ = writeln!(
+        out,
+        "  fortify       : {}",
+        if analysis.fortified_symbols.is_empty() {
+            "none".to_string()
+        } else {
+            format!(
+                "present ({}: {})",
+                analysis.fortified_symbols.len(),
+                format_name_preview(&analysis.fortified_symbols, SAMPLE_SYMBOL_LIMIT)
+            )
+        }
+    );
     if let Some(interp) = &analysis.interpreter {
         let _ = writeln!(out, "  interpreter   : {interp}");
     }
@@ -385,6 +398,24 @@ fn write_violation_text(out: &mut String, violation: &Violation) {
                 "  [LIBC] dynamic {detected} binary ({detail}) is incompatible with {expected} target"
             );
         }
+        Violation::ForbiddenNeeded { library } => {
+            let _ = writeln!(
+                out,
+                "  [NEEDED] forbidden DT_NEEDED library present: {library}"
+            );
+        }
+        Violation::DisallowedNeeded { library } => {
+            let _ = writeln!(
+                out,
+                "  [NEEDED] DT_NEEDED library not in allowlist: {library}"
+            );
+        }
+        Violation::MissingFortify => {
+            let _ = writeln!(
+                out,
+                "  [HARDENING] _FORTIFY_SOURCE required, no __*_chk dynamic symbol found (compile with -O2 -D_FORTIFY_SOURCE=2)"
+            );
+        }
     }
 }
 
@@ -534,6 +565,19 @@ fn render_scan_markdown(path_label: &str, analysis: &BinaryAnalysis) -> String {
         analysis.hardening.nx.as_str(),
         canary_label(analysis.hardening.stack_canary)
     );
+    let fortify_md = if analysis.fortified_symbols.is_empty() {
+        "none".to_string()
+    } else {
+        format!(
+            "present ({}: `{}`)",
+            analysis.fortified_symbols.len(),
+            md_escape(&format_name_preview(
+                &analysis.fortified_symbols,
+                SAMPLE_SYMBOL_LIMIT
+            ))
+        )
+    };
+    let _ = writeln!(out, "| Fortify | {fortify_md} |");
     if let Some(interp) = &analysis.interpreter {
         let _ = writeln!(out, "| Interpreter | `{}` |", md_escape(interp));
     }
@@ -965,6 +1009,18 @@ fn push_json_analysis_fields(
         json_str(analysis.hardening.nx.as_str()),
         analysis.hardening.stack_canary
     );
+    let _ = writeln!(
+        out,
+        "{pad}\"has_fortify_symbols\": {},",
+        analysis.has_fortify_symbols()
+    );
+    push_json_str_array_field(
+        out,
+        indent,
+        "fortified_symbols",
+        &analysis.fortified_symbols,
+        true,
+    );
 
     let _ = write!(out, "{pad}\"max_versions\": {{");
     for (i, (fam, ver)) in analysis.max_versions.iter().enumerate() {
@@ -1151,6 +1207,32 @@ fn push_json_violation(out: &mut String, indent: usize, violation: &Violation, c
                 json_str(&message)
             );
         }
+        Violation::ForbiddenNeeded { library } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"forbidden_needed\", \"library\": {}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(library),
+                json_str(&message)
+            );
+        }
+        Violation::DisallowedNeeded { library } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"disallowed_needed\", \"library\": {}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(library),
+                json_str(&message)
+            );
+        }
+        Violation::MissingFortify => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"missing_fortify\", \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(&message)
+            );
+        }
     }
 }
 
@@ -1315,6 +1397,21 @@ const CHECK_SARIF_RULES: &[SarifRule] = &[
         name: "IncompatibleLibc",
         short_description: "Binary dynamically links against a C library incompatible with the target distribution.",
     },
+    SarifRule {
+        id: "BC009",
+        name: "ForbiddenNeededLibrary",
+        short_description: "Binary declares a forbidden DT_NEEDED shared library dependency.",
+    },
+    SarifRule {
+        id: "BC010",
+        name: "DisallowedNeededLibrary",
+        short_description: "Binary declares a DT_NEEDED shared library outside the configured allowlist.",
+    },
+    SarifRule {
+        id: "BC011",
+        name: "MissingFortify",
+        short_description: "Dynamic glibc binary imports no _FORTIFY_SOURCE __*_chk symbols.",
+    },
 ];
 
 const DIFF_SARIF_RULES: &[SarifRule] = &[
@@ -1360,7 +1457,7 @@ fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
     push_sarif_tool(&mut out, 6, &[]);
     let _ = writeln!(
         out,
-        "      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}, \"has_dt_relr\": {}}}",
+        "      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}, \"has_dt_relr\": {}, \"has_fortify_symbols\": {}}}",
         json_str(path_label),
         json_str(&analysis.elf_type),
         json_str(&analysis.machine),
@@ -1368,7 +1465,8 @@ fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
         json_str(analysis.hardening.relro.as_str()),
         json_str(analysis.hardening.nx.as_str()),
         analysis.hardening.stack_canary,
-        analysis.has_dt_relr
+        analysis.has_dt_relr,
+        analysis.has_fortify_symbols()
     );
     out.push_str("    }\n");
     out.push_str("  ]\n");
@@ -1519,6 +1617,18 @@ fn violation_summary(violation: &Violation) -> (&'static str, String) {
             "BC008",
             format!("dynamic {detected} binary ({detail}) is incompatible with {expected} target"),
         ),
+        Violation::ForbiddenNeeded { library } => (
+            "BC009",
+            format!("forbidden DT_NEEDED library present: {library}"),
+        ),
+        Violation::DisallowedNeeded { library } => (
+            "BC010",
+            format!("DT_NEEDED library not in allowlist: {library}"),
+        ),
+        Violation::MissingFortify => (
+            "BC011",
+            "_FORTIFY_SOURCE required, no __*_chk dynamic symbol found (compile with -O2 -D_FORTIFY_SOURCE=2)".to_string(),
+        ),
     }
 }
 
@@ -1585,6 +1695,12 @@ fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     for tag in &policy.forbid_abi_tags {
         rules.push(format!("forbid-abi-tag={tag}"));
     }
+    for lib in &policy.forbid_needed {
+        rules.push(format!("forbid-needed={lib}"));
+    }
+    for lib in &policy.allow_needed {
+        rules.push(format!("allow-needed={lib}"));
+    }
     if policy.forbid_rpath {
         rules.push("forbid-rpath".to_string());
     }
@@ -1599,6 +1715,9 @@ fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     }
     if policy.require_canary {
         rules.push("require-canary".to_string());
+    }
+    if policy.require_fortify {
+        rules.push("require-fortify".to_string());
     }
     if policy.require_glibc_abi {
         rules.push("target-libc=glibc".to_string());
@@ -1661,6 +1780,15 @@ fn format_symbol_preview(symbols: &[AttributedSymbol], limit: usize) -> String {
         .collect();
     if symbols.len() > limit {
         format!("{}, +{} more", shown.join(", "), symbols.len() - limit)
+    } else {
+        shown.join(", ")
+    }
+}
+
+fn format_name_preview(names: &[String], limit: usize) -> String {
+    let shown: Vec<&str> = names.iter().take(limit).map(String::as_str).collect();
+    if names.len() > limit {
+        format!("{}, +{} more", shown.join(", "), names.len() - limit)
     } else {
         shown.join(", ")
     }
