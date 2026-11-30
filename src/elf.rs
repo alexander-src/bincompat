@@ -29,6 +29,8 @@ const ET_CORE: u16 = 4;
 
 const PN_XNUM: u16 = 0xffff;
 
+const PT_LOAD: u32 = 1;
+const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PT_GNU_RELRO: u32 = 0x6474_e552;
@@ -50,6 +52,11 @@ const STB_WEAK: u8 = 2;
 
 const DT_NULL: i64 = 0;
 const DT_NEEDED: i64 = 1;
+const DT_HASH: i64 = 4;
+const DT_STRTAB: i64 = 5;
+const DT_SYMTAB: i64 = 6;
+const DT_STRSZ: i64 = 10;
+const DT_SYMENT: i64 = 11;
 const DT_SONAME: i64 = 14;
 const DT_RPATH: i64 = 15;
 const DT_TEXTREL: i64 = 22;
@@ -58,7 +65,13 @@ const DT_RUNPATH: i64 = 29;
 const DT_FLAGS: i64 = 30;
 const DT_RELRSZ: i64 = 35;
 const DT_RELR: i64 = 36;
+const DT_GNU_HASH: i64 = 0x6fff_fef5;
+const DT_VERSYM: i64 = 0x6fff_fff0;
 const DT_FLAGS_1: i64 = 0x6fff_fffb;
+const DT_VERNEED: i64 = 0x6fff_fffe;
+const DT_VERNEEDNUM: i64 = 0x6fff_ffff;
+
+const GNU_HASH_CHAIN_CHUNK_WORDS: usize = 1024;
 
 const DF_TEXTREL: u64 = 0x4;
 const DF_BIND_NOW: u64 = 0x8;
@@ -246,11 +259,39 @@ impl BinaryAnalysis {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct LoadSegment {
+    p_vaddr: u64,
+    p_offset: u64,
+    p_filesz: u64,
+}
+
+#[derive(Debug, Clone, Copy)]
+struct DynamicSegment {
+    p_offset: u64,
+    p_filesz: u64,
+}
+
 #[derive(Debug, Default)]
 struct ProgramHeaderInfo {
     interpreter: Option<String>,
     has_gnu_relro: bool,
     gnu_stack_flags: Option<u32>,
+    loads: Vec<LoadSegment>,
+    dynamic_segment: Option<DynamicSegment>,
+}
+
+#[derive(Debug, Default)]
+struct DynamicTablePointers {
+    strtab: Option<u64>,
+    strsz: Option<u64>,
+    symtab: Option<u64>,
+    syment: Option<u64>,
+    hash: Option<u64>,
+    gnu_hash: Option<u64>,
+    versym: Option<u64>,
+    verneed: Option<u64>,
+    verneednum: Option<u64>,
 }
 
 #[derive(Debug, Default)]
@@ -402,6 +443,11 @@ fn analyze_source<S: ElfSource>(source: &S) -> Result<BinaryAnalysis> {
     let mut strtab_cache: BTreeMap<u32, Cow<'_, [u8]>> = BTreeMap::new();
     let mut is_dynamic = false;
     let mut dynamic_info = DynamicInfo::default();
+    let mut requirements = Vec::new();
+    let mut idx_to_req: BTreeMap<u16, usize> = BTreeMap::new();
+    let mut dynsym_count = 0usize;
+    let mut stack_canary = false;
+    let mut fortified_symbols = Vec::new();
 
     if let Some(dyn_shdr) = sections.iter().find(|s| s.sh_type == SHT_DYNAMIC) {
         is_dynamic = true;
@@ -414,70 +460,131 @@ fn analyze_source<S: ElfSource>(source: &S) -> Result<BinaryAnalysis> {
             &mut strtab_cache,
         )?;
         dynamic_info = parse_dynamic_section(&dyn_bytes, dyn_shdr.sh_entsize, strtab, endian)?;
-    }
 
-    let mut requirements = Vec::new();
-    let mut idx_to_req: BTreeMap<u16, usize> = BTreeMap::new();
-
-    if let Some(verneed_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERNEED) {
-        let verneed_bytes = read_section(source, verneed_shdr, "SHT_GNU_VERNEED")?;
-        let strtab = read_linked_strtab(
-            source,
-            &sections,
-            verneed_shdr.sh_link,
-            "SHT_GNU_VERNEED",
-            &mut strtab_cache,
-        )?;
-        parse_verneed_section(
-            &verneed_bytes,
-            strtab,
-            endian,
-            &mut requirements,
-            &mut idx_to_req,
-        )?;
-    }
-
-    let mut dynsym_count = 0usize;
-    let mut stack_canary = false;
-    let mut fortified_symbols = Vec::new();
-    if let Some(dynsym_shdr) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) {
-        let dynsym_bytes = read_section(source, dynsym_shdr, "SHT_DYNSYM")?;
-        let stride = checked_sym_stride(dynsym_shdr.sh_entsize, "SHT_DYNSYM")?;
-        if dynsym_bytes.len() % stride != 0 {
-            return Err(BincompatError::CorruptSection(format!(
-                "SHT_DYNSYM size {} is not a multiple of entry size {}",
-                dynsym_bytes.len(),
-                stride
-            )));
-        }
-        dynsym_count = dynsym_bytes.len() / stride;
-        let strtab = read_linked_strtab(
-            source,
-            &sections,
-            dynsym_shdr.sh_link,
-            "SHT_DYNSYM",
-            &mut strtab_cache,
-        )?;
-
-        let (found_canary, found_fortified) =
-            scan_dynsym_hardening(&dynsym_bytes, stride, dynsym_count, strtab, endian)?;
-        stack_canary = found_canary;
-        fortified_symbols = found_fortified;
-
-        if let Some(versym_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERSYM) {
-            let versym_bytes = read_section(source, versym_shdr, "SHT_GNU_VERSYM")?;
-            attribute_dynsym_versions(
-                &dynsym_bytes,
-                stride,
-                dynsym_count,
-                strtab,
-                versym_shdr,
-                &versym_bytes,
+        if let Some(verneed_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERNEED) {
+            let verneed_bytes = read_section(source, verneed_shdr, "SHT_GNU_VERNEED")?;
+            let strtab = read_linked_strtab(
+                source,
                 &sections,
-                endian,
-                &idx_to_req,
-                &mut requirements,
+                verneed_shdr.sh_link,
+                "SHT_GNU_VERNEED",
+                &mut strtab_cache,
             )?;
+            parse_verneed_section(
+                &verneed_bytes,
+                strtab,
+                endian,
+                &mut requirements,
+                &mut idx_to_req,
+            )?;
+        }
+
+        if let Some(dynsym_shdr) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) {
+            let dynsym_bytes = read_section(source, dynsym_shdr, "SHT_DYNSYM")?;
+            let stride = checked_sym_stride(dynsym_shdr.sh_entsize, "SHT_DYNSYM")?;
+            if dynsym_bytes.len() % stride != 0 {
+                return Err(BincompatError::CorruptSection(format!(
+                    "SHT_DYNSYM size {} is not a multiple of entry size {}",
+                    dynsym_bytes.len(),
+                    stride
+                )));
+            }
+            dynsym_count = dynsym_bytes.len() / stride;
+            let strtab = read_linked_strtab(
+                source,
+                &sections,
+                dynsym_shdr.sh_link,
+                "SHT_DYNSYM",
+                &mut strtab_cache,
+            )?;
+
+            let (found_canary, found_fortified) =
+                scan_dynsym_hardening(&dynsym_bytes, stride, dynsym_count, strtab, endian)?;
+            stack_canary = found_canary;
+            fortified_symbols = found_fortified;
+
+            if let Some(versym_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERSYM) {
+                let versym_bytes = read_section(source, versym_shdr, "SHT_GNU_VERSYM")?;
+                attribute_dynsym_versions(
+                    &dynsym_bytes,
+                    stride,
+                    dynsym_count,
+                    strtab,
+                    versym_shdr,
+                    &versym_bytes,
+                    &sections,
+                    endian,
+                    &idx_to_req,
+                    &mut requirements,
+                )?;
+            }
+        }
+    } else if let Some(dyn_seg) = phdrs.dynamic_segment {
+        is_dynamic = true;
+        let fallback = parse_pt_dynamic_fallback(source, &phdrs.loads, dyn_seg, endian)?;
+        dynamic_info = fallback.dynamic_info;
+        requirements = fallback.requirements;
+        dynsym_count = fallback.dynsym_count;
+        stack_canary = fallback.stack_canary;
+        fortified_symbols = fallback.fortified_symbols;
+    } else {
+        if let Some(verneed_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERNEED) {
+            let verneed_bytes = read_section(source, verneed_shdr, "SHT_GNU_VERNEED")?;
+            let strtab = read_linked_strtab(
+                source,
+                &sections,
+                verneed_shdr.sh_link,
+                "SHT_GNU_VERNEED",
+                &mut strtab_cache,
+            )?;
+            parse_verneed_section(
+                &verneed_bytes,
+                strtab,
+                endian,
+                &mut requirements,
+                &mut idx_to_req,
+            )?;
+        }
+
+        if let Some(dynsym_shdr) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) {
+            let dynsym_bytes = read_section(source, dynsym_shdr, "SHT_DYNSYM")?;
+            let stride = checked_sym_stride(dynsym_shdr.sh_entsize, "SHT_DYNSYM")?;
+            if dynsym_bytes.len() % stride != 0 {
+                return Err(BincompatError::CorruptSection(format!(
+                    "SHT_DYNSYM size {} is not a multiple of entry size {}",
+                    dynsym_bytes.len(),
+                    stride
+                )));
+            }
+            dynsym_count = dynsym_bytes.len() / stride;
+            let strtab = read_linked_strtab(
+                source,
+                &sections,
+                dynsym_shdr.sh_link,
+                "SHT_DYNSYM",
+                &mut strtab_cache,
+            )?;
+
+            let (found_canary, found_fortified) =
+                scan_dynsym_hardening(&dynsym_bytes, stride, dynsym_count, strtab, endian)?;
+            stack_canary = found_canary;
+            fortified_symbols = found_fortified;
+
+            if let Some(versym_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERSYM) {
+                let versym_bytes = read_section(source, versym_shdr, "SHT_GNU_VERSYM")?;
+                attribute_dynsym_versions(
+                    &dynsym_bytes,
+                    stride,
+                    dynsym_count,
+                    strtab,
+                    versym_shdr,
+                    &versym_bytes,
+                    &sections,
+                    endian,
+                    &idx_to_req,
+                    &mut requirements,
+                )?;
+            }
         }
     }
 
@@ -815,6 +922,33 @@ fn parse_program_headers<S: ElfSource>(
         })?;
 
         match p_type {
+            PT_LOAD => {
+                let p_offset = endian.read_u64(&phdr_bytes, base + 8).ok_or_else(|| {
+                    BincompatError::InvalidElf("truncated PT_LOAD p_offset".to_string())
+                })?;
+                let p_vaddr = endian.read_u64(&phdr_bytes, base + 16).ok_or_else(|| {
+                    BincompatError::InvalidElf("truncated PT_LOAD p_vaddr".to_string())
+                })?;
+                let p_filesz = endian.read_u64(&phdr_bytes, base + 32).ok_or_else(|| {
+                    BincompatError::InvalidElf("truncated PT_LOAD p_filesz".to_string())
+                })?;
+                info.loads.push(LoadSegment {
+                    p_vaddr,
+                    p_offset,
+                    p_filesz,
+                });
+            }
+            PT_DYNAMIC => {
+                let p_offset = endian.read_u64(&phdr_bytes, base + 8).ok_or_else(|| {
+                    BincompatError::InvalidElf("truncated PT_DYNAMIC p_offset".to_string())
+                })?;
+                let p_filesz = endian.read_u64(&phdr_bytes, base + 32).ok_or_else(|| {
+                    BincompatError::InvalidElf("truncated PT_DYNAMIC p_filesz".to_string())
+                })?;
+                if info.dynamic_segment.is_none() {
+                    info.dynamic_segment = Some(DynamicSegment { p_offset, p_filesz });
+                }
+            }
             PT_INTERP => {
                 let p_offset = endian.read_u64(&phdr_bytes, base + 8).ok_or_else(|| {
                     BincompatError::InvalidElf("truncated PT_INTERP p_offset".to_string())
@@ -1021,6 +1155,23 @@ fn read_cstr(strtab: &[u8], offset: u64, context: &str) -> Result<String> {
     Ok(String::from_utf8_lossy(&tail[..nul_pos]).into_owned())
 }
 
+fn append_search_path(slot: &mut Option<String>, entry: String) {
+    match slot {
+        None => *slot = Some(entry),
+        Some(existing) => {
+            if entry.is_empty() {
+                return;
+            }
+            if existing.is_empty() {
+                *existing = entry;
+            } else {
+                existing.push(':');
+                existing.push_str(&entry);
+            }
+        }
+    }
+}
+
 fn parse_dynamic_section(
     dyn_bytes: &[u8],
     sh_entsize: u64,
@@ -1058,10 +1209,12 @@ fn parse_dynamic_section(
                 }
             }
             DT_SONAME => info.soname = Some(read_cstr(strtab, d_val, "DT_SONAME")?),
-            DT_RPATH => info.rpath = Some(read_cstr(strtab, d_val, "DT_RPATH")?),
+            DT_RPATH => append_search_path(&mut info.rpath, read_cstr(strtab, d_val, "DT_RPATH")?),
             DT_TEXTREL => info.has_textrel = true,
             DT_BIND_NOW => info.has_dt_bind_now = true,
-            DT_RUNPATH => info.runpath = Some(read_cstr(strtab, d_val, "DT_RUNPATH")?),
+            DT_RUNPATH => {
+                append_search_path(&mut info.runpath, read_cstr(strtab, d_val, "DT_RUNPATH")?)
+            }
             DT_FLAGS => {
                 info.dt_flags |= d_val;
                 if (d_val & DF_TEXTREL) != 0 {
@@ -1079,6 +1232,495 @@ fn parse_dynamic_section(
         }
     }
     Ok(info)
+}
+
+struct PtDynamicFallback {
+    dynamic_info: DynamicInfo,
+    requirements: Vec<VersionRequirement>,
+    dynsym_count: usize,
+    stack_canary: bool,
+    fortified_symbols: Vec<String>,
+}
+
+fn vaddr_to_file_offset(loads: &[LoadSegment], vaddr: u64, file_len: u64) -> Option<(u64, u64)> {
+    for seg in loads {
+        if vaddr >= seg.p_vaddr {
+            let delta = vaddr - seg.p_vaddr;
+            if delta < seg.p_filesz {
+                let file_off = seg.p_offset.checked_add(delta)?;
+                let seg_end = seg.p_offset.checked_add(seg.p_filesz)?.min(file_len);
+                if file_off < seg_end {
+                    return Some((file_off, seg_end - file_off));
+                }
+            }
+        }
+    }
+    None
+}
+
+fn scan_dynamic_table_pointers(
+    dyn_bytes: &[u8],
+    endian: Endianness,
+) -> Result<DynamicTablePointers> {
+    if dyn_bytes.len() % ELF64_DYN_SIZE != 0 {
+        return Err(BincompatError::CorruptDynamic(format!(
+            "PT_DYNAMIC size {} is not a multiple of {ELF64_DYN_SIZE}",
+            dyn_bytes.len()
+        )));
+    }
+    let mut ptrs = DynamicTablePointers::default();
+    let mut off = 0usize;
+    while off < dyn_bytes.len() {
+        let d_tag = endian
+            .read_i64(dyn_bytes, off)
+            .ok_or_else(|| BincompatError::CorruptDynamic("truncated d_tag".to_string()))?;
+        let d_val = endian
+            .read_u64(dyn_bytes, off + 8)
+            .ok_or_else(|| BincompatError::CorruptDynamic("truncated d_val".to_string()))?;
+        off += ELF64_DYN_SIZE;
+
+        match d_tag {
+            DT_NULL => break,
+            DT_HASH => ptrs.hash = Some(d_val),
+            DT_STRTAB => ptrs.strtab = Some(d_val),
+            DT_SYMTAB => ptrs.symtab = Some(d_val),
+            DT_STRSZ => ptrs.strsz = Some(d_val),
+            DT_SYMENT => ptrs.syment = Some(d_val),
+            DT_GNU_HASH => ptrs.gnu_hash = Some(d_val),
+            DT_VERSYM => ptrs.versym = Some(d_val),
+            DT_VERNEED => ptrs.verneed = Some(d_val),
+            DT_VERNEEDNUM => ptrs.verneednum = Some(d_val),
+            _ => {}
+        }
+    }
+    Ok(ptrs)
+}
+
+fn parse_pt_dynamic_fallback<S: ElfSource>(
+    source: &S,
+    loads: &[LoadSegment],
+    dyn_seg: DynamicSegment,
+    endian: Endianness,
+) -> Result<PtDynamicFallback> {
+    let dyn_end = dyn_seg
+        .p_offset
+        .checked_add(dyn_seg.p_filesz)
+        .ok_or_else(|| BincompatError::CorruptDynamic("PT_DYNAMIC range overflows".to_string()))?;
+    if dyn_end > source.len() {
+        return Err(BincompatError::CorruptDynamic(format!(
+            "PT_DYNAMIC range {}..{dyn_end} exceeds file size {}",
+            dyn_seg.p_offset,
+            source.len()
+        )));
+    }
+    let dyn_len = usize::try_from(dyn_seg.p_filesz).map_err(|_| {
+        BincompatError::CorruptDynamic("PT_DYNAMIC size overflows usize".to_string())
+    })?;
+    let dyn_bytes = source.read_range(dyn_seg.p_offset, dyn_len)?;
+    let ptrs = scan_dynamic_table_pointers(&dyn_bytes, endian)?;
+
+    let strtab_bytes: Cow<'_, [u8]> = match (ptrs.strtab, ptrs.strsz) {
+        (Some(vaddr), Some(size)) if size > 0 => {
+            let (off, avail) =
+                vaddr_to_file_offset(loads, vaddr, source.len()).ok_or_else(|| {
+                    BincompatError::CorruptDynamic(format!(
+                        "DT_STRTAB vaddr 0x{vaddr:x} is not mapped by any PT_LOAD segment"
+                    ))
+                })?;
+            if size > avail {
+                return Err(BincompatError::CorruptDynamic(format!(
+                    "DT_STRSZ {size} at file offset {off} exceeds PT_LOAD bounds ({avail} bytes available)"
+                )));
+            }
+            let len = usize::try_from(size).map_err(|_| {
+                BincompatError::CorruptDynamic("DT_STRSZ overflows usize".to_string())
+            })?;
+            source.read_range(off, len)?
+        }
+        _ => Cow::Borrowed(&[]),
+    };
+
+    let dynamic_info = parse_dynamic_section(&dyn_bytes, 0, &strtab_bytes, endian)?;
+
+    let mut requirements = Vec::new();
+    let mut idx_to_req: BTreeMap<u16, usize> = BTreeMap::new();
+    if let (Some(vn_vaddr), Some(vn_num)) = (ptrs.verneed, ptrs.verneednum) {
+        if vn_num > 0 {
+            let (vn_off, vn_avail) = vaddr_to_file_offset(loads, vn_vaddr, source.len())
+                .ok_or_else(|| {
+                    BincompatError::CorruptVerneed(format!(
+                        "DT_VERNEED vaddr 0x{vn_vaddr:x} is not mapped by any PT_LOAD segment"
+                    ))
+                })?;
+            parse_verneed_from_source(
+                source,
+                vn_off,
+                vn_avail,
+                vn_num,
+                &strtab_bytes,
+                endian,
+                &mut requirements,
+                &mut idx_to_req,
+            )?;
+        }
+    }
+
+    let mut dynsym_count = 0usize;
+    let mut stack_canary = false;
+    let mut fortified_symbols = Vec::new();
+
+    if let Some(sym_vaddr) = ptrs.symtab {
+        let stride = checked_sym_stride(ptrs.syment.unwrap_or(0), "DT_SYMTAB")?;
+        let (sym_off, sym_avail) = vaddr_to_file_offset(loads, sym_vaddr, source.len())
+            .ok_or_else(|| {
+                BincompatError::CorruptSection(format!(
+                    "DT_SYMTAB vaddr 0x{sym_vaddr:x} is not mapped by any PT_LOAD segment"
+                ))
+            })?;
+        let max_possible_syms = sym_avail / (stride as u64);
+
+        let sym_count_u64 = if let Some(hash_vaddr) = ptrs.hash {
+            Some(sysv_hash_dynsym_count(
+                source,
+                loads,
+                hash_vaddr,
+                max_possible_syms,
+                endian,
+            )?)
+        } else if let Some(gh_vaddr) = ptrs.gnu_hash {
+            Some(gnu_hash_dynsym_count(
+                source,
+                loads,
+                gh_vaddr,
+                max_possible_syms,
+                endian,
+            )?)
+        } else {
+            None
+        };
+
+        if let Some(count_u64) = sym_count_u64 {
+            dynsym_count = usize::try_from(count_u64).map_err(|_| {
+                BincompatError::CorruptSection("DT_SYMTAB symbol count overflows usize".to_string())
+            })?;
+            let dynsym_len = dynsym_count.checked_mul(stride).ok_or_else(|| {
+                BincompatError::CorruptSection("DT_SYMTAB byte size overflow".to_string())
+            })?;
+            let dynsym_bytes = source.read_range(sym_off, dynsym_len)?;
+            let (found_canary, found_fortified) =
+                scan_dynsym_hardening(&dynsym_bytes, stride, dynsym_count, &strtab_bytes, endian)?;
+            stack_canary = found_canary;
+            fortified_symbols = found_fortified;
+
+            if let Some(vs_vaddr) = ptrs.versym {
+                if dynsym_count > 0 {
+                    let (vs_off, vs_avail) = vaddr_to_file_offset(loads, vs_vaddr, source.len())
+                        .ok_or_else(|| {
+                            BincompatError::CorruptSection(format!(
+                                "DT_VERSYM vaddr 0x{vs_vaddr:x} is not mapped by any PT_LOAD segment"
+                            ))
+                        })?;
+                    let vs_len_u64 = (dynsym_count as u64)
+                        .checked_mul(ELF64_VERSYM_SIZE as u64)
+                        .ok_or_else(|| {
+                            BincompatError::CorruptSection("DT_VERSYM size overflow".to_string())
+                        })?;
+                    if vs_len_u64 > vs_avail {
+                        return Err(BincompatError::CorruptSection(format!(
+                            "DT_VERSYM requires {vs_len_u64} bytes for {dynsym_count} symbols, exceeds PT_LOAD bounds ({vs_avail} available)"
+                        )));
+                    }
+                    let vs_len = usize::try_from(vs_len_u64).map_err(|_| {
+                        BincompatError::CorruptSection("DT_VERSYM size overflows usize".to_string())
+                    })?;
+                    let versym_bytes = source.read_range(vs_off, vs_len)?;
+                    attribute_dynsym_versions_slice(
+                        &dynsym_bytes,
+                        stride,
+                        dynsym_count,
+                        &strtab_bytes,
+                        &versym_bytes,
+                        endian,
+                        &idx_to_req,
+                        &mut requirements,
+                    )?;
+                }
+            }
+        }
+    }
+
+    Ok(PtDynamicFallback {
+        dynamic_info,
+        requirements,
+        dynsym_count,
+        stack_canary,
+        fortified_symbols,
+    })
+}
+
+fn sysv_hash_dynsym_count<S: ElfSource>(
+    source: &S,
+    loads: &[LoadSegment],
+    hash_vaddr: u64,
+    max_possible_syms: u64,
+    endian: Endianness,
+) -> Result<u64> {
+    let (hash_off, hash_avail) =
+        vaddr_to_file_offset(loads, hash_vaddr, source.len()).ok_or_else(|| {
+            BincompatError::CorruptSection(format!(
+                "DT_HASH vaddr 0x{hash_vaddr:x} is not mapped by any PT_LOAD segment"
+            ))
+        })?;
+    if hash_avail < 8 {
+        return Err(BincompatError::CorruptSection(
+            "DT_HASH header is truncated".to_string(),
+        ));
+    }
+    let hdr = source.read_range(hash_off, 8)?;
+    let nchain = u64::from(endian.read_u32(&hdr, 4).unwrap());
+    if nchain > max_possible_syms {
+        return Err(BincompatError::CorruptSection(format!(
+            "DT_HASH nchain {nchain} exceeds DT_SYMTAB PT_LOAD capacity ({max_possible_syms})"
+        )));
+    }
+    Ok(nchain)
+}
+
+fn gnu_hash_dynsym_count<S: ElfSource>(
+    source: &S,
+    loads: &[LoadSegment],
+    gh_vaddr: u64,
+    max_possible_syms: u64,
+    endian: Endianness,
+) -> Result<u64> {
+    let (gh_off, gh_avail) =
+        vaddr_to_file_offset(loads, gh_vaddr, source.len()).ok_or_else(|| {
+            BincompatError::CorruptSection(format!(
+                "DT_GNU_HASH vaddr 0x{gh_vaddr:x} is not mapped by any PT_LOAD segment"
+            ))
+        })?;
+    if gh_avail < 16 {
+        return Err(BincompatError::CorruptSection(
+            "DT_GNU_HASH header is truncated".to_string(),
+        ));
+    }
+    let hdr = source.read_range(gh_off, 16)?;
+    let nbuckets = u64::from(endian.read_u32(&hdr, 0).unwrap());
+    let symoffset = u64::from(endian.read_u32(&hdr, 4).unwrap());
+    let bloom_size = u64::from(endian.read_u32(&hdr, 8).unwrap());
+
+    let bloom_bytes = bloom_size
+        .checked_mul(8)
+        .ok_or_else(|| BincompatError::CorruptSection("DT_GNU_HASH bloom overflow".to_string()))?;
+    let buckets_rel = 16u64
+        .checked_add(bloom_bytes)
+        .ok_or_else(|| BincompatError::CorruptSection("DT_GNU_HASH offset overflow".to_string()))?;
+    let buckets_bytes = nbuckets.checked_mul(4).ok_or_else(|| {
+        BincompatError::CorruptSection("DT_GNU_HASH buckets overflow".to_string())
+    })?;
+    let chains_rel = buckets_rel
+        .checked_add(buckets_bytes)
+        .ok_or_else(|| BincompatError::CorruptSection("DT_GNU_HASH chains overflow".to_string()))?;
+    if chains_rel > gh_avail {
+        return Err(BincompatError::CorruptSection(format!(
+            "DT_GNU_HASH header/bloom/buckets ({chains_rel} bytes) exceed PT_LOAD bounds ({gh_avail})"
+        )));
+    }
+    if symoffset > max_possible_syms {
+        return Err(BincompatError::CorruptSection(format!(
+            "DT_GNU_HASH symoffset {symoffset} exceeds DT_SYMTAB PT_LOAD capacity ({max_possible_syms})"
+        )));
+    }
+
+    let buckets_len = usize::try_from(buckets_bytes).map_err(|_| {
+        BincompatError::CorruptSection("DT_GNU_HASH buckets size overflows usize".to_string())
+    })?;
+    let buckets_buf = source.read_range(gh_off + buckets_rel, buckets_len)?;
+    let mut max_symidx = 0u64;
+    for i in 0..(nbuckets as usize) {
+        let idx = u64::from(endian.read_u32(&buckets_buf, i * 4).unwrap());
+        if idx > max_symidx {
+            max_symidx = idx;
+        }
+    }
+
+    if max_symidx == 0 || max_symidx < symoffset {
+        return Ok(symoffset);
+    }
+    if max_symidx >= max_possible_syms {
+        return Err(BincompatError::CorruptSection(format!(
+            "DT_GNU_HASH bucket symbol index {max_symidx} exceeds DT_SYMTAB capacity ({max_possible_syms})"
+        )));
+    }
+
+    let mut cur_sym = max_symidx;
+    while cur_sym < max_possible_syms {
+        let chain_idx = cur_sym - symoffset;
+        let start_rel = chain_idx
+            .checked_mul(4)
+            .and_then(|off| chains_rel.checked_add(off))
+            .ok_or_else(|| {
+                BincompatError::CorruptSection("DT_GNU_HASH chain offset overflow".to_string())
+            })?;
+        if start_rel >= gh_avail {
+            return Err(BincompatError::CorruptSection(
+                "unterminated DT_GNU_HASH chain exceeds PT_LOAD bounds".to_string(),
+            ));
+        }
+        let avail_words = (gh_avail - start_rel) / 4;
+        let remaining_syms = max_possible_syms - cur_sym;
+        let words_to_read = avail_words
+            .min(remaining_syms)
+            .min(GNU_HASH_CHAIN_CHUNK_WORDS as u64) as usize;
+        if words_to_read == 0 {
+            return Err(BincompatError::CorruptSection(
+                "unterminated DT_GNU_HASH chain".to_string(),
+            ));
+        }
+        let chunk = source.read_range(gh_off + start_rel, words_to_read * 4)?;
+        for i in 0..words_to_read {
+            let word = endian.read_u32(&chunk, i * 4).unwrap();
+            if (word & 1) != 0 {
+                return Ok(cur_sym + (i as u64) + 1);
+            }
+        }
+        cur_sym += words_to_read as u64;
+    }
+
+    Err(BincompatError::CorruptSection(
+        "unterminated DT_GNU_HASH chain exceeds DT_SYMTAB bounds".to_string(),
+    ))
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_verneed_from_source<S: ElfSource>(
+    source: &S,
+    base_off: u64,
+    avail: u64,
+    verneed_num: u64,
+    strtab: &[u8],
+    endian: Endianness,
+    requirements: &mut Vec<VersionRequirement>,
+    idx_to_req: &mut BTreeMap<u16, usize>,
+) -> Result<()> {
+    let max_entries = avail / (ELF64_VERNEED_SIZE as u64);
+    if verneed_num > max_entries {
+        return Err(BincompatError::CorruptVerneed(format!(
+            "DT_VERNEEDNUM {verneed_num} exceeds PT_LOAD capacity ({max_entries})"
+        )));
+    }
+
+    let mut visited_verneed = BTreeSet::new();
+    let mut visited_aux = BTreeSet::new();
+    let mut vn_rel = 0u64;
+
+    for vn_idx in 0..verneed_num {
+        if !visited_verneed.insert(vn_rel) {
+            return Err(BincompatError::CorruptVerneed(format!(
+                "cycle detected in Elf64_Verneed chain at offset {vn_rel}"
+            )));
+        }
+        let vn_end = vn_rel
+            .checked_add(ELF64_VERNEED_SIZE as u64)
+            .ok_or_else(|| {
+                BincompatError::CorruptVerneed("Elf64_Verneed offset overflow".to_string())
+            })?;
+        if vn_end > avail {
+            return Err(BincompatError::CorruptVerneed(format!(
+                "Elf64_Verneed at offset {vn_rel} exceeds PT_LOAD bounds ({avail})"
+            )));
+        }
+
+        let vn_buf = source.read_range(base_off + vn_rel, ELF64_VERNEED_SIZE)?;
+        let vn_version = endian.read_u16(&vn_buf, 0).unwrap();
+        let vn_cnt = endian.read_u16(&vn_buf, 2).unwrap();
+        let vn_file = endian.read_u32(&vn_buf, 4).unwrap();
+        let vn_aux = endian.read_u32(&vn_buf, 8).unwrap();
+        let vn_next = endian.read_u32(&vn_buf, 12).unwrap();
+
+        if vn_version != 1 {
+            return Err(BincompatError::CorruptVerneed(format!(
+                "unsupported Elf64_Verneed version {vn_version} at offset {vn_rel}"
+            )));
+        }
+
+        let library = read_cstr(strtab, u64::from(vn_file), "Elf64_Verneed.vn_file")?;
+
+        if vn_cnt > 0 {
+            let mut aux_rel = vn_rel.checked_add(u64::from(vn_aux)).ok_or_else(|| {
+                BincompatError::CorruptVerneed("Elf64_Verneed.vn_aux overflow".to_string())
+            })?;
+            for aux_idx in 0..vn_cnt {
+                if !visited_aux.insert(aux_rel) {
+                    return Err(BincompatError::CorruptVerneed(format!(
+                        "cycle detected in Elf64_Vernaux chain at offset {aux_rel}"
+                    )));
+                }
+                let aux_end = aux_rel
+                    .checked_add(ELF64_VERNAUX_SIZE as u64)
+                    .ok_or_else(|| {
+                        BincompatError::CorruptVerneed("Elf64_Vernaux offset overflow".to_string())
+                    })?;
+                if aux_end > avail {
+                    return Err(BincompatError::CorruptVerneed(format!(
+                        "Elf64_Vernaux at offset {aux_rel} exceeds PT_LOAD bounds ({avail})"
+                    )));
+                }
+
+                let aux_buf = source.read_range(base_off + aux_rel, ELF64_VERNAUX_SIZE)?;
+                let vna_other = endian.read_u16(&aux_buf, 6).unwrap();
+                let vna_name = endian.read_u32(&aux_buf, 8).unwrap();
+                let vna_next = endian.read_u32(&aux_buf, 12).unwrap();
+
+                let version_index = vna_other & VERSYM_VERSION_MASK;
+                let raw_tag = read_cstr(strtab, u64::from(vna_name), "Elf64_Vernaux.vna_name")?;
+                let parsed = VersionTag::parse(&raw_tag);
+
+                let pos = requirements.len();
+                requirements.push(VersionRequirement {
+                    library: library.clone(),
+                    raw_tag,
+                    parsed,
+                    version_index,
+                    symbols: Vec::new(),
+                });
+                if version_index >= 2 && idx_to_req.insert(version_index, pos).is_some() {
+                    return Err(BincompatError::CorruptVerneed(format!(
+                        "duplicate Elf64_Vernaux vna_other index {version_index} at offset {aux_rel}"
+                    )));
+                }
+
+                if aux_idx + 1 < vn_cnt {
+                    if vna_next == 0 {
+                        return Err(BincompatError::CorruptVerneed(format!(
+                            "Elf64_Vernaux terminated early at entry {} of {}",
+                            aux_idx + 1,
+                            vn_cnt
+                        )));
+                    }
+                    aux_rel = aux_rel.checked_add(u64::from(vna_next)).ok_or_else(|| {
+                        BincompatError::CorruptVerneed(
+                            "Elf64_Vernaux.vna_next overflow".to_string(),
+                        )
+                    })?;
+                }
+            }
+        }
+
+        if vn_idx + 1 < verneed_num {
+            if vn_next == 0 {
+                return Err(BincompatError::CorruptVerneed(format!(
+                    "Elf64_Verneed terminated early at entry {} of {verneed_num}",
+                    vn_idx + 1
+                )));
+            }
+            vn_rel = vn_rel.checked_add(u64::from(vn_next)).ok_or_else(|| {
+                BincompatError::CorruptVerneed("Elf64_Verneed.vn_next overflow".to_string())
+            })?;
+        }
+    }
+
+    Ok(())
 }
 
 fn parse_verneed_section(
@@ -1254,6 +1896,29 @@ fn attribute_dynsym_versions(
         )));
     }
 
+    attribute_dynsym_versions_slice(
+        dynsym_bytes,
+        stride,
+        dynsym_count,
+        strtab,
+        versym_bytes,
+        endian,
+        idx_to_req,
+        requirements,
+    )
+}
+
+#[allow(clippy::too_many_arguments)]
+fn attribute_dynsym_versions_slice(
+    dynsym_bytes: &[u8],
+    stride: usize,
+    dynsym_count: usize,
+    strtab: &[u8],
+    versym_bytes: &[u8],
+    endian: Endianness,
+    idx_to_req: &BTreeMap<u16, usize>,
+    requirements: &mut [VersionRequirement],
+) -> Result<()> {
     for i in 1..dynsym_count {
         let sym_off = i * stride;
         let st_name = endian.read_u32(dynsym_bytes, sym_off).ok_or_else(|| {

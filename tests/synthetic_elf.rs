@@ -1912,3 +1912,461 @@ fn streaming_analyze_file_matches_analyze_bytes_across_valid_corrupt_and_large_p
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[derive(Clone, Copy)]
+enum HashKind {
+    SysV,
+    GnuWithExports,
+    GnuEmptyBuckets,
+}
+
+fn build_stripped_pt_dynamic_elf(le: bool, hash_kind: HashKind) -> Vec<u8> {
+    let mut dynstr = StrTab::new();
+    let s_libc = dynstr.push("libc.so.6");
+    let s_libz = dynstr.push("libz.so.1");
+    let s_rp1 = dynstr.push("$ORIGIN/lib");
+    let s_rp2 = dynstr.push("/opt/vendor/lib");
+    let s_glibc_238 = dynstr.push("GLIBC_2.38");
+    let s_relr_tag = dynstr.push("GLIBC_ABI_DT_RELR");
+    let s_zlib_12 = dynstr.push("ZLIB_1.2.0");
+    let s_sym_strtol = dynstr.push("__isoc23_strtol");
+    let s_sym_canary = dynstr.push("__stack_chk_fail");
+    let s_sym_memcpy = dynstr.push("__memcpy_chk");
+    let s_sym_deflate = dynstr.push("deflateInit_");
+    let s_sym_export = dynstr.push("app_exported_entry");
+
+    let push_sym = |buf: &mut Vec<u8>, name: u32, info: u8, shndx: u16| {
+        put_u32(buf, name, le);
+        buf.push(info);
+        buf.push(0);
+        put_u16(buf, shndx, le);
+        put_u64(buf, 0, le);
+        put_u64(buf, 0, le);
+    };
+
+    // 0: null, 1..=4: undefined imports, optional 5: defined export (for GnuWithExports)
+    let mut dynsym = Vec::new();
+    let mut versym = Vec::new();
+    push_sym(&mut dynsym, 0, 0, 0);
+    put_u16(&mut versym, 0, le);
+    push_sym(&mut dynsym, s_sym_strtol, (1 << 4) | 2, 0);
+    put_u16(&mut versym, 2, le);
+    push_sym(&mut dynsym, s_sym_canary, (1 << 4) | 2, 0);
+    put_u16(&mut versym, 2, le);
+    push_sym(&mut dynsym, s_sym_memcpy, (1 << 4) | 2, 0);
+    put_u16(&mut versym, 2, le);
+    push_sym(&mut dynsym, s_sym_deflate, (1 << 4) | 2, 0);
+    put_u16(&mut versym, 4, le);
+    if matches!(hash_kind, HashKind::GnuWithExports) {
+        push_sym(&mut dynsym, s_sym_export, (1 << 4) | 2, 1); // defined
+        put_u16(&mut versym, 1, le);
+    }
+    let sym_count = (dynsym.len() / 24) as u32;
+
+    // Verneed: 2 libraries (libc.so.6 with GLIBC_2.38 [2] + GLIBC_ABI_DT_RELR [3], libz.so.1 with ZLIB_1.2.0 [4])
+    let mut verneed = Vec::new();
+    // Verneed 0: libc.so.6 (16 + 2*16 = 48 bytes total, vn_next = 48)
+    put_u16(&mut verneed, 1, le);
+    put_u16(&mut verneed, 2, le);
+    put_u32(&mut verneed, s_libc, le);
+    put_u32(&mut verneed, 16, le);
+    put_u32(&mut verneed, 48, le);
+    // Vernaux 0: GLIBC_2.38 (idx 2)
+    put_u32(&mut verneed, 0, le);
+    put_u16(&mut verneed, 0, le);
+    put_u16(&mut verneed, 2, le);
+    put_u32(&mut verneed, s_glibc_238, le);
+    put_u32(&mut verneed, 16, le);
+    // Vernaux 1: GLIBC_ABI_DT_RELR (idx 3)
+    put_u32(&mut verneed, 0, le);
+    put_u16(&mut verneed, 0, le);
+    put_u16(&mut verneed, 3, le);
+    put_u32(&mut verneed, s_relr_tag, le);
+    put_u32(&mut verneed, 0, le);
+    // Verneed 1: libz.so.1
+    put_u16(&mut verneed, 1, le);
+    put_u16(&mut verneed, 1, le);
+    put_u32(&mut verneed, s_libz, le);
+    put_u32(&mut verneed, 16, le);
+    put_u32(&mut verneed, 0, le);
+    // Vernaux 0: ZLIB_1.2.0 (idx 4)
+    put_u32(&mut verneed, 0, le);
+    put_u16(&mut verneed, 0, le);
+    put_u16(&mut verneed, 4, le);
+    put_u32(&mut verneed, s_zlib_12, le);
+    put_u32(&mut verneed, 0, le);
+
+    let mut hash_bytes = Vec::new();
+    match hash_kind {
+        HashKind::SysV => {
+            put_u32(&mut hash_bytes, 1, le); // nbucket
+            put_u32(&mut hash_bytes, sym_count, le); // nchain == dynsym count
+            put_u32(&mut hash_bytes, 0, le); // bucket[0]
+            for _ in 0..sym_count {
+                put_u32(&mut hash_bytes, 0, le);
+            }
+        }
+        HashKind::GnuWithExports => {
+            // nbuckets=2, symoffset=5, bloom_size=1, bloom_shift=6
+            put_u32(&mut hash_bytes, 2, le);
+            put_u32(&mut hash_bytes, 5, le);
+            put_u32(&mut hash_bytes, 1, le);
+            put_u32(&mut hash_bytes, 6, le);
+            put_u64(&mut hash_bytes, 0, le); // bloom[0]
+            put_u32(&mut hash_bytes, 0, le); // bucket[0] empty
+            put_u32(&mut hash_bytes, 5, le); // bucket[1] -> sym 5
+            put_u32(&mut hash_bytes, 0xabcd_0001, le); // chain[0] LSB=1 (terminates at sym 5 -> count 6)
+        }
+        HashKind::GnuEmptyBuckets => {
+            // nbuckets=1, symoffset=5 (all 5 entries unhashed), bloom_size=1, bloom_shift=6
+            put_u32(&mut hash_bytes, 1, le);
+            put_u32(&mut hash_bytes, sym_count, le);
+            put_u32(&mut hash_bytes, 1, le);
+            put_u32(&mut hash_bytes, 6, le);
+            put_u64(&mut hash_bytes, 0, le); // bloom[0]
+            put_u32(&mut hash_bytes, 0, le); // bucket[0] empty -> count = symoffset
+        }
+    }
+
+    // Layout: 64-byte Ehdr + 6 Phdrs (2 PT_LOAD, PT_DYNAMIC, PT_INTERP, PT_GNU_RELRO, PT_GNU_STACK)
+    // Load 0: p_vaddr = 0x40_0000, p_offset = 0 (contains Ehdr, Phdrs, interp, dynstr, dynsym, versym, verneed, hash)
+    // Load 1: p_vaddr = 0x60_0000, p_offset = dyn_off (contains PT_DYNAMIC in a separate load segment)
+    const BASE_VADDR: u64 = 0x40_0000;
+    const DATA_VADDR: u64 = 0x60_0000;
+    let phdr_count = 6u16;
+    let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+
+    let mut elf = vec![0u8; 64 + usize::from(phdr_count) * 56];
+    let interp_off = elf.len() as u64;
+    elf.extend_from_slice(interp);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynstr_off = elf.len() as u64;
+    elf.extend_from_slice(&dynstr.bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynsym_off = elf.len() as u64;
+    elf.extend_from_slice(&dynsym);
+    let versym_off = elf.len() as u64;
+    elf.extend_from_slice(&versym);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let verneed_off = elf.len() as u64;
+    elf.extend_from_slice(&verneed);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let hash_off = elf.len() as u64;
+    elf.extend_from_slice(&hash_bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let load0_filesz = elf.len() as u64;
+
+    let mut dynamic = Vec::new();
+    put_i64(&mut dynamic, 1, le); // DT_NEEDED libc
+    put_u64(&mut dynamic, u64::from(s_libc), le);
+    put_i64(&mut dynamic, 1, le); // DT_NEEDED libz
+    put_u64(&mut dynamic, u64::from(s_libz), le);
+    put_i64(&mut dynamic, 29, le); // DT_RUNPATH #1
+    put_u64(&mut dynamic, u64::from(s_rp1), le);
+    put_i64(&mut dynamic, 29, le); // DT_RUNPATH #2 (concatenated with ':')
+    put_u64(&mut dynamic, u64::from(s_rp2), le);
+    put_i64(&mut dynamic, 5, le); // DT_STRTAB
+    put_u64(&mut dynamic, BASE_VADDR + dynstr_off, le);
+    put_i64(&mut dynamic, 10, le); // DT_STRSZ
+    put_u64(&mut dynamic, dynstr.bytes.len() as u64, le);
+    put_i64(&mut dynamic, 6, le); // DT_SYMTAB
+    put_u64(&mut dynamic, BASE_VADDR + dynsym_off, le);
+    put_i64(&mut dynamic, 11, le); // DT_SYMENT
+    put_u64(&mut dynamic, 24, le);
+    match hash_kind {
+        HashKind::SysV => {
+            put_i64(&mut dynamic, 4, le); // DT_HASH
+            put_u64(&mut dynamic, BASE_VADDR + hash_off, le);
+        }
+        HashKind::GnuWithExports | HashKind::GnuEmptyBuckets => {
+            put_i64(&mut dynamic, 0x6fff_fef5, le); // DT_GNU_HASH
+            put_u64(&mut dynamic, BASE_VADDR + hash_off, le);
+        }
+    }
+    put_i64(&mut dynamic, 0x6fff_fff0, le); // DT_VERSYM
+    put_u64(&mut dynamic, BASE_VADDR + versym_off, le);
+    put_i64(&mut dynamic, 0x6fff_fffe, le); // DT_VERNEED
+    put_u64(&mut dynamic, BASE_VADDR + verneed_off, le);
+    put_i64(&mut dynamic, 0x6fff_ffff, le); // DT_VERNEEDNUM
+    put_u64(&mut dynamic, 2, le);
+    put_i64(&mut dynamic, 22, le); // DT_TEXTREL
+    put_u64(&mut dynamic, 0, le);
+    put_i64(&mut dynamic, 36, le); // DT_RELR
+    put_u64(&mut dynamic, BASE_VADDR + 0x100, le);
+    put_i64(&mut dynamic, 0x6fff_fffb, le); // DT_FLAGS_1 = DF_1_PIE | DF_1_NOW
+    put_u64(&mut dynamic, 0x0800_0001, le);
+    put_i64(&mut dynamic, 0, le); // DT_NULL
+    put_u64(&mut dynamic, 0, le);
+
+    let dyn_off = elf.len() as u64;
+    elf.extend_from_slice(&dynamic);
+    let dyn_filesz = dynamic.len() as u64;
+
+    // Ehdr with e_shoff = 0, e_shnum = 0 (section headers completely stripped!)
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, if le { 1 } else { 2 }, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3, le); // ET_DYN
+    put_u16(&mut ehdr, 62, le); // x86-64
+    put_u32(&mut ehdr, 1, le);
+    put_u64(&mut ehdr, BASE_VADDR + 0x200, le);
+    put_u64(&mut ehdr, 64, le); // e_phoff
+    put_u64(&mut ehdr, 0, le); // e_shoff == 0
+    put_u32(&mut ehdr, 0, le);
+    put_u16(&mut ehdr, 64, le);
+    put_u16(&mut ehdr, 56, le);
+    put_u16(&mut ehdr, phdr_count, le);
+    put_u16(&mut ehdr, 0, le); // e_shentsize == 0
+    put_u16(&mut ehdr, 0, le); // e_shnum == 0
+    put_u16(&mut ehdr, 0, le);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    let mut write_phdr =
+        |slot: usize, p_type: u32, p_flags: u32, off: u64, vaddr: u64, filesz: u64| {
+            let mut ph = Vec::with_capacity(56);
+            put_u32(&mut ph, p_type, le);
+            put_u32(&mut ph, p_flags, le);
+            put_u64(&mut ph, off, le);
+            put_u64(&mut ph, vaddr, le);
+            put_u64(&mut ph, vaddr, le);
+            put_u64(&mut ph, filesz, le);
+            put_u64(&mut ph, filesz, le);
+            put_u64(&mut ph, 8, le);
+            let start = 64 + slot * 56;
+            elf[start..start + 56].copy_from_slice(&ph);
+        };
+    write_phdr(0, 1, 5, 0, BASE_VADDR, load0_filesz); // PT_LOAD 0
+    write_phdr(1, 1, 6, dyn_off, DATA_VADDR, dyn_filesz); // PT_LOAD 1
+    write_phdr(2, 2, 6, dyn_off, DATA_VADDR, dyn_filesz); // PT_DYNAMIC
+    write_phdr(
+        3,
+        3,
+        4,
+        interp_off,
+        BASE_VADDR + interp_off,
+        interp.len() as u64,
+    ); // PT_INTERP
+    write_phdr(4, 0x6474_e552, 4, dyn_off, DATA_VADDR, dyn_filesz); // PT_GNU_RELRO
+    write_phdr(5, 0x6474_e551, 6, 0, 0, 0); // PT_GNU_STACK (RW, NX enabled)
+
+    elf
+}
+
+#[test]
+fn parses_section_header_stripped_elf_via_pt_dynamic_with_sysv_and_gnu_hash() {
+    let dir = std::env::temp_dir().join(format!("bincompat_pt_dyn_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    for le in [true, false] {
+        for (tag, kind, expected_syms) in [
+            ("sysv", HashKind::SysV, 5usize),
+            ("gnu_exports", HashKind::GnuWithExports, 6usize),
+            ("gnu_empty", HashKind::GnuEmptyBuckets, 5usize),
+        ] {
+            let bytes = build_stripped_pt_dynamic_elf(le, kind);
+            let from_bytes = analyze_bytes(&bytes).expect("stripped PT_DYNAMIC ELF should parse");
+
+            let path = dir.join(format!(
+                "stripped_{tag}_{}.elf",
+                if le { "le" } else { "be" }
+            ));
+            fs::write(&path, &bytes).unwrap();
+            let from_file = analyze_file(&path).unwrap();
+            assert_eq!(
+                from_file, from_bytes,
+                "streaming analyze_file must match analyze_bytes for stripped {tag}"
+            );
+
+            assert!(from_bytes.is_dynamic);
+            assert_eq!(
+                from_bytes.interpreter.as_deref(),
+                Some("/lib64/ld-linux-x86-64.so.2")
+            );
+            assert_eq!(from_bytes.needed, vec!["libc.so.6", "libz.so.1"]);
+            assert_eq!(
+                from_bytes.runpath.as_deref(),
+                Some("$ORIGIN/lib:/opt/vendor/lib")
+            );
+            assert_eq!(from_bytes.hardening.pie, PieStatus::Pie);
+            assert_eq!(from_bytes.hardening.relro, RelroStatus::Full);
+            assert_eq!(from_bytes.hardening.nx, NxStatus::Enabled);
+            assert!(from_bytes.hardening.stack_canary);
+            assert!(from_bytes.has_textrel);
+            assert!(from_bytes.has_dt_relr);
+            assert_eq!(from_bytes.fortified_symbols, vec!["__memcpy_chk"]);
+            assert_eq!(from_bytes.dynsym_count, expected_syms);
+            assert_eq!(
+                from_bytes.max_versions.get("GLIBC"),
+                Some(&Version::parse("2.38").unwrap())
+            );
+            assert_eq!(
+                from_bytes.max_versions.get("ZLIB"),
+                Some(&Version::parse("1.2.0").unwrap())
+            );
+            assert_eq!(from_bytes.abi_tags.len(), 1);
+            assert_eq!(from_bytes.abi_tags[0].tag, "GLIBC_ABI_DT_RELR");
+
+            let glibc_req = from_bytes
+                .requirements
+                .iter()
+                .find(|r| r.raw_tag == "GLIBC_2.38")
+                .expect("GLIBC_2.38 requirement");
+            let sym_names: Vec<&str> = glibc_req.symbols.iter().map(|s| s.name.as_str()).collect();
+            assert_eq!(
+                sym_names,
+                vec!["__isoc23_strtol", "__memcpy_chk", "__stack_chk_fail"]
+            );
+        }
+    }
+
+    // Malformed/truncated PT_DYNAMIC inputs never panic, hang, or OOM
+    let valid_gnu = build_stripped_pt_dynamic_elf(true, HashKind::GnuWithExports);
+    for len in 0..valid_gnu.len() {
+        let _ = analyze_bytes(&valid_gnu[..len]);
+    }
+
+    // Unterminated DT_GNU_HASH chain (clear LSB on chain[0]) returns CorruptSection instead of looping
+    let mut unterminated_gnu = valid_gnu.clone();
+    let needle = 0xabcd_0001u32.to_le_bytes();
+    let pos = unterminated_gnu
+        .windows(4)
+        .position(|w| w == needle)
+        .expect("find DT_GNU_HASH chain word");
+    unterminated_gnu[pos..pos + 4].copy_from_slice(&0xabcd_0000u32.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&unterminated_gnu).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    // Huge PT_DYNAMIC p_filesz returns CorruptDynamic cleanly
+    let mut huge_pt_dyn = valid_gnu.clone();
+    let pt_dyn_phdr = 64 + 2 * 56;
+    huge_pt_dyn[pt_dyn_phdr + 32..pt_dyn_phdr + 40].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&huge_pt_dyn).unwrap_err(),
+        BincompatError::CorruptDynamic(_)
+    ));
+
+    // Out-of-bounds DT_STRTAB vaddr returns CorruptDynamic cleanly
+    let mut bad_strtab = valid_gnu.clone();
+    let dyn_off = u64::from_le_bytes(
+        bad_strtab[pt_dyn_phdr + 8..pt_dyn_phdr + 16]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let dyn_len = u64::from_le_bytes(
+        bad_strtab[pt_dyn_phdr + 32..pt_dyn_phdr + 40]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+    let mut off = dyn_off;
+    while off < dyn_off + dyn_len {
+        let tag = i64::from_le_bytes(bad_strtab[off..off + 8].try_into().unwrap());
+        if tag == 5 {
+            bad_strtab[off + 8..off + 16].copy_from_slice(&0xdead_beef_0000u64.to_le_bytes());
+        }
+        off += 16;
+    }
+    assert!(matches!(
+        analyze_bytes(&bad_strtab).unwrap_err(),
+        BincompatError::CorruptDynamic(_)
+    ));
+
+    // Huge DT_VERNEEDNUM returns CorruptVerneed without hanging or OOM
+    let mut huge_vn = valid_gnu.clone();
+    let mut off = dyn_off;
+    while off < dyn_off + dyn_len {
+        let tag = i64::from_le_bytes(huge_vn[off..off + 8].try_into().unwrap());
+        if tag == 0x6fff_ffff {
+            huge_vn[off + 8..off + 16].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+        }
+        off += 16;
+    }
+    assert!(matches!(
+        analyze_bytes(&huge_vn).unwrap_err(),
+        BincompatError::CorruptVerneed(_)
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn concatenates_multiple_dt_rpath_and_dt_runpath_entries_in_order() {
+    let mut dynstr = StrTab::new();
+    let s_libc = dynstr.push("libc.so.6");
+    let s_r1 = dynstr.push("/opt/r1");
+    let s_empty = dynstr.push("");
+    let s_r2 = dynstr.push("/opt/r2");
+    let s_rp1 = dynstr.push("$ORIGIN/lib");
+    let s_rp2 = dynstr.push("/opt/a");
+    let s_rp3 = dynstr.push("/opt/b");
+
+    let mut dynamic = Vec::new();
+    put_i64(&mut dynamic, 1, true);
+    put_u64(&mut dynamic, u64::from(s_libc), true);
+    for r in [s_r1, s_empty, s_r2] {
+        put_i64(&mut dynamic, 15, true); // DT_RPATH
+        put_u64(&mut dynamic, u64::from(r), true);
+    }
+    for rp in [s_rp1, s_rp2, s_rp3] {
+        put_i64(&mut dynamic, 29, true); // DT_RUNPATH
+        put_u64(&mut dynamic, u64::from(rp), true);
+    }
+    put_i64(&mut dynamic, 0, true);
+    put_u64(&mut dynamic, 0, true);
+
+    let mut elf = vec![0u8; 64];
+    let dynstr_off = elf.len() as u64;
+    elf.extend_from_slice(&dynstr.bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynamic_off = elf.len() as u64;
+    elf.extend_from_slice(&dynamic);
+
+    let shoff = elf.len() as u64;
+    push_shdr(&mut elf, true, 0, 0, 0, 0, 0);
+    push_shdr(
+        &mut elf,
+        true,
+        3,
+        dynstr_off,
+        dynstr.bytes.len() as u64,
+        0,
+        0,
+    );
+    push_shdr(&mut elf, true, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3, true);
+    put_u16(&mut ehdr, 62, true);
+    put_u32(&mut ehdr, 1, true);
+    put_u64(&mut ehdr, 0, true);
+    put_u64(&mut ehdr, 0, true);
+    put_u64(&mut ehdr, shoff, true);
+    put_u32(&mut ehdr, 0, true);
+    put_u16(&mut ehdr, 64, true);
+    put_u16(&mut ehdr, 56, true);
+    put_u16(&mut ehdr, 0, true);
+    put_u16(&mut ehdr, 64, true);
+    put_u16(&mut ehdr, 3, true);
+    put_u16(&mut ehdr, 0, true);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    let report = analyze_bytes(&elf).unwrap();
+    assert_eq!(report.rpath.as_deref(), Some("/opt/r1:/opt/r2"));
+    assert_eq!(report.runpath.as_deref(), Some("$ORIGIN/lib:/opt/a:/opt/b"));
+}

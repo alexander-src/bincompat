@@ -35,7 +35,7 @@ impl Shell {
 const SUBCOMMANDS: &str = "scan check diff targets completions help";
 const FORMAT_VALUES: &str = "text json markdown sarif github";
 const TARGETS_FORMAT_VALUES: &str = "text json markdown github";
-const RELRO_VALUES: &str = "none partial full";
+const RELRO_VALUES: &str = "partial full";
 const SHELL_VALUES: &str = "bash zsh fish";
 
 const SCAN_FLAGS: &str = "-r --recursive --format -o --out --all-symbols -h --help";
@@ -704,12 +704,16 @@ mod tests {
                     "{shell:?} completion missing format value {fmt}"
                 );
             }
-            for relro in ["none", "partial", "full"] {
+            for relro in ["partial", "full"] {
                 assert!(
                     script.contains(relro),
                     "{shell:?} completion missing relro level {relro}"
                 );
             }
+            assert!(
+                !script.contains("none partial full"),
+                "{shell:?} completion must not advertise invalid --require-relro value 'none'"
+            );
             for target_id in &targets {
                 assert!(
                     script.contains(target_id),
