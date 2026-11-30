@@ -41,6 +41,12 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B bincompat");
     let _ = writeln!(
         out,
+        ".B tree\n[\\fIOPTIONS\\fR] [\\fB\\-\\-\\fR] \\fIBINARY\\fR"
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
         ".B explain\n\\fIRULE_ID\\fR | \\fB\\-\\-list\\fR [\\fB\\-\\-format\\fR \\fItext|json\\fR] [\\fB\\-o\\fR \\fIFILE\\fR]"
     );
     let _ = writeln!(out, ".br");
@@ -349,6 +355,66 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
     let _ = writeln!(out, "Select output format and optional output file.");
 
+    let _ = writeln!(out, ".SS tree");
+    let _ = writeln!(
+        out,
+        "Statically resolve the recursive ELF64 DT_NEEDED dependency tree for \\fIBINARY\\fR without \
+        executing the target binary or dynamic linker (safe alternative to \\fBldd\\fR(1)). \
+        Search order matches ELF loader semantics: DT_RPATH (inherited when no DT_RUNPATH is set), \
+        \\fB\\-\\-search\\-path\\fR, optional LD_LIBRARY_PATH (\\fB\\-\\-use\\-env\\fR), DT_RUNPATH, \
+        and standard system directories. Expands $ORIGIN/${{ORIGIN}} and $LIB/${{LIB}}, validates \
+        matching ELF64 class, endianness, and e_machine, detects dependency cycles, and computes a \
+        merged transitive symbol-version and distribution compatibility summary."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-search\\-path \" DIR\"");
+    let _ = writeln!(
+        out,
+        "Additional library search directory checked after DT_RPATH (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-sysroot \" DIR\"");
+    let _ = writeln!(
+        out,
+        "Prefix absolute DT_RPATH/DT_RUNPATH entries and standard system library directories with \\fIDIR\\fR."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-use\\-env");
+    let _ = writeln!(
+        out,
+        "Also search directories listed in LD_LIBRARY_PATH (disabled by default for deterministic CI runs)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-no\\-default\\-paths");
+    let _ = writeln!(
+        out,
+        "Skip standard system library search directories (/lib64, /usr/lib64, multiarch dirs, /lib, /usr/lib)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-max\\-depth \" N\"");
+    let _ = writeln!(
+        out,
+        "Maximum transitive resolution depth (default: 32; must be at least 1)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-fail\\-on\\-missing");
+    let _ = writeln!(
+        out,
+        "Exit with status 1 if any DT_NEEDED library cannot be resolved."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-q \", \" \\-\\-quiet");
+    let _ = writeln!(
+        out,
+        "Suppress stdout report when no dependencies are missing."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
+    let _ = writeln!(
+        out,
+        "Select output format (\\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, or \\fBhtml\\fR) and optional output file."
+    );
+
     let _ = writeln!(out, ".SS explain");
     let _ = writeln!(
         out,
@@ -486,13 +552,13 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B 0");
     let _ = writeln!(
         out,
-        "Scan, targets, completions, or manpage succeeded; policy check passed; or diff found zero regressions."
+        "Scan, tree, explain, targets, completions, or manpage succeeded; policy check passed; or diff found zero regressions."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".B 1");
     let _ = writeln!(
         out,
-        "Policy check reported one or more violations, or diff detected one or more regressions."
+        "Policy check reported one or more violations, diff detected one or more regressions, or tree \\-\\-fail\\-on\\-missing found unresolved dependencies."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".B 2");
@@ -519,6 +585,10 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "bincompat diff baseline.json ./build/app \\-\\-format=html \\-o diff-report.html"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat tree ./build/app \\-\\-sysroot=/mnt/rootfs \\-\\-fail\\-on\\-missing"
     );
     let _ = writeln!(out, "bincompat explain BC002");
     let _ = writeln!(out, "bincompat explain \\-\\-list \\-\\-format=json");
@@ -580,6 +650,7 @@ mod tests {
             "scan",
             "check",
             "diff",
+            "tree",
             "explain",
             "targets",
             "completions",

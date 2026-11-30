@@ -1,0 +1,1470 @@
+use std::collections::{BTreeMap, BTreeSet};
+use std::env;
+use std::fmt::Write;
+use std::fs;
+use std::io::{ErrorKind, Read};
+use std::path::{Path, PathBuf};
+
+use crate::distro::{evaluate_distro_matrix, DistroCompatibility};
+use crate::elf::{
+    analyze_file_with_options, AbiTagRequirement, AnalyzeOptions, BinaryAnalysis, Endianness,
+};
+use crate::error::{BincompatError, Result};
+use crate::html::render_tree_html;
+use crate::report::{endian_label, OutputFormat};
+use crate::version::Version;
+
+const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
+const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
+const ELFCLASS64: u8 = 2;
+const ELFDATA2LSB: u8 = 1;
+const ELFDATA2MSB: u8 = 2;
+
+/// Default maximum recursion depth for `bincompat tree`.
+pub const DEFAULT_TREE_MAX_DEPTH: usize = 32;
+
+/// Configuration options for static ELF64 dynamic dependency tree resolution.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeOptions {
+    /// Additional library search directories (`--search-path`), searched after `DT_RPATH`.
+    pub search_paths: Vec<PathBuf>,
+    /// Optional root filesystem directory (`--sysroot`) prefixed onto absolute ELF search paths
+    /// and standard system library directories.
+    pub sysroot: Option<PathBuf>,
+    /// When true, also search directories from the `LD_LIBRARY_PATH` environment variable.
+    /// Disabled by default so CI runs remain deterministic.
+    pub use_env: bool,
+    /// When true, skip standard system library directories (`/lib64`, `/usr/lib64`, etc.).
+    pub no_default_paths: bool,
+    /// Maximum recursion depth for transitive `DT_NEEDED` resolution (root dependencies are depth 1).
+    pub max_depth: usize,
+}
+
+impl Default for TreeOptions {
+    fn default() -> Self {
+        Self {
+            search_paths: Vec::new(),
+            sysroot: None,
+            use_env: false,
+            no_default_paths: false,
+            max_depth: DEFAULT_TREE_MAX_DEPTH,
+        }
+    }
+}
+
+/// Which ELF loader search-path layer satisfied a `DT_NEEDED` entry.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ResolutionSource {
+    DirectPath,
+    Rpath,
+    SearchPath,
+    LdLibraryPath,
+    Runpath,
+    DefaultPath,
+}
+
+impl ResolutionSource {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::DirectPath => "direct",
+            Self::Rpath => "rpath",
+            Self::SearchPath => "search-path",
+            Self::LdLibraryPath => "LD_LIBRARY_PATH",
+            Self::Runpath => "runpath",
+            Self::DefaultPath => "default",
+        }
+    }
+}
+
+/// Resolution outcome for one `DT_NEEDED` edge in the dependency tree.
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum DependencyStatus {
+    /// First expansion of a resolved ELF64 library; transitive dependencies are populated.
+    Resolved,
+    /// Library was already expanded elsewhere in the tree; children are omitted to avoid duplication.
+    Seen,
+    /// Circular dependency pointing back to an active ancestor on the current resolution path.
+    Cycle,
+    /// Library resolved cleanly, but transitive expansion stopped because `--max-depth` was reached.
+    DepthLimit,
+    /// No matching ELF64 object (same class, endianness, and `e_machine`) was found.
+    Missing,
+}
+
+impl DependencyStatus {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Resolved => "resolved",
+            Self::Seen => "seen",
+            Self::Cycle => "cycle",
+            Self::DepthLimit => "depth-limit",
+            Self::Missing => "missing",
+        }
+    }
+}
+
+/// One node in a static ELF64 dynamic dependency tree.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyNode {
+    pub needed: String,
+    pub status: DependencyStatus,
+    pub resolved_path: Option<PathBuf>,
+    pub source: Option<ResolutionSource>,
+    pub searched_paths: Vec<PathBuf>,
+    pub soname: Option<String>,
+    pub max_versions: BTreeMap<String, Version>,
+    pub rpath: Option<String>,
+    pub runpath: Option<String>,
+    pub children: Vec<DependencyNode>,
+}
+
+/// Summary record for each unique resolved shared library in the transitive closure.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ResolvedLibrarySummary {
+    pub path: PathBuf,
+    pub soname: Option<String>,
+    pub source: ResolutionSource,
+    pub max_versions: BTreeMap<String, Version>,
+    pub has_dt_relr: bool,
+    pub abi_tags: Vec<AbiTagRequirement>,
+}
+
+/// Aggregated transitive ABI and resolution summary across root and all resolved libraries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeSummary {
+    pub unique_resolved: usize,
+    pub missing_count: usize,
+    pub missing_libraries: Vec<String>,
+    pub cycle_count: usize,
+    pub depth_limited_count: usize,
+    pub max_versions: BTreeMap<String, Version>,
+    pub abi_tags: Vec<AbiTagRequirement>,
+    pub has_dt_relr: bool,
+    pub distro_matrix: Vec<DistroCompatibility>,
+}
+
+/// Complete static ELF64 dynamic dependency tree and transitive ABI summary.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct DependencyTree {
+    pub root_path: PathBuf,
+    pub root_analysis: BinaryAnalysis,
+    pub root_children: Vec<DependencyNode>,
+    pub resolved_libraries: Vec<ResolvedLibrarySummary>,
+    pub summary: TreeSummary,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+struct Elf64Arch {
+    endianness: Endianness,
+    e_machine: u16,
+}
+
+fn probe_elf64_arch(path: &Path) -> Option<Elf64Arch> {
+    let meta = fs::metadata(path).ok()?;
+    if !meta.is_file() {
+        return None;
+    }
+    let mut file = fs::File::open(path).ok()?;
+    let mut buf = [0u8; 20];
+    let mut read = 0usize;
+    while read < buf.len() {
+        match file.read(&mut buf[read..]) {
+            Ok(0) => return None,
+            Ok(n) => read += n,
+            Err(err) if err.kind() == ErrorKind::Interrupted => continue,
+            Err(_) => return None,
+        }
+    }
+    if buf[0..4] != ELF_MAGIC || buf[4] != ELFCLASS64 {
+        return None;
+    }
+    let endianness = match buf[5] {
+        ELFDATA2LSB => Endianness::Little,
+        ELFDATA2MSB => Endianness::Big,
+        _ => return None,
+    };
+    let e_machine = match endianness {
+        Endianness::Little => u16::from_le_bytes([buf[18], buf[19]]),
+        Endianness::Big => u16::from_be_bytes([buf[18], buf[19]]),
+    };
+    Some(Elf64Arch {
+        endianness,
+        e_machine,
+    })
+}
+
+fn canonical_key(path: &Path) -> PathBuf {
+    fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
+}
+
+fn origin_dir_for(path: &Path) -> PathBuf {
+    let canonical = canonical_key(path);
+    match canonical.parent() {
+        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+        _ => PathBuf::from("."),
+    }
+}
+
+fn lib_dir_token(machine: &str) -> &'static str {
+    match machine {
+        "x86-64" | "aarch64" | "powerpc64" | "s390x" | "riscv" | "loongarch" => "lib64",
+        _ => "lib",
+    }
+}
+
+fn default_system_dirs(machine: &str, sysroot: Option<&Path>) -> Vec<PathBuf> {
+    let mut raw: Vec<&'static str> = Vec::with_capacity(8);
+    match machine {
+        "x86-64" => {
+            raw.push("/lib/x86_64-linux-gnu");
+            raw.push("/usr/lib/x86_64-linux-gnu");
+        }
+        "aarch64" => {
+            raw.push("/lib/aarch64-linux-gnu");
+            raw.push("/usr/lib/aarch64-linux-gnu");
+        }
+        "riscv" => {
+            raw.push("/lib/riscv64-linux-gnu");
+            raw.push("/usr/lib/riscv64-linux-gnu");
+        }
+        "powerpc64" => {
+            raw.push("/lib/powerpc64le-linux-gnu");
+            raw.push("/usr/lib/powerpc64le-linux-gnu");
+            raw.push("/lib/powerpc64-linux-gnu");
+            raw.push("/usr/lib/powerpc64-linux-gnu");
+        }
+        "s390x" => {
+            raw.push("/lib/s390x-linux-gnu");
+            raw.push("/usr/lib/s390x-linux-gnu");
+        }
+        "loongarch" => {
+            raw.push("/lib/loongarch64-linux-gnu");
+            raw.push("/usr/lib/loongarch64-linux-gnu");
+        }
+        _ => {}
+    }
+    raw.extend_from_slice(&[
+        "/lib64",
+        "/usr/lib64",
+        "/lib",
+        "/usr/lib",
+        "/usr/local/lib64",
+        "/usr/local/lib",
+    ]);
+
+    raw.into_iter()
+        .map(|dir| match sysroot {
+            Some(root) => rebase_under_sysroot(root, dir),
+            None => PathBuf::from(dir),
+        })
+        .collect()
+}
+
+fn rebase_under_sysroot(sysroot: &Path, abs_posix_path: &str) -> PathBuf {
+    let trimmed = abs_posix_path.trim_start_matches('/');
+    if trimmed.is_empty() {
+        sysroot.to_path_buf()
+    } else {
+        sysroot.join(trimmed)
+    }
+}
+
+fn expand_elf_tokens(entry: &str, origin_dir: &Path, lib_token: &str) -> String {
+    let origin_str = origin_dir.to_string_lossy();
+    let bytes = entry.as_bytes();
+    let mut out = String::with_capacity(entry.len() + origin_str.len());
+    let mut i = 0usize;
+
+    while i < bytes.len() {
+        if bytes[i] == b'$' {
+            let rest = &entry[i + 1..];
+            if let Some(after) = rest.strip_prefix("{ORIGIN}") {
+                out.push_str(&origin_str);
+                i = entry.len() - after.len();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("ORIGIN") {
+                if !after
+                    .as_bytes()
+                    .first()
+                    .map(|&b| b.is_ascii_alphanumeric() || b == b'_')
+                    .unwrap_or(false)
+                {
+                    out.push_str(&origin_str);
+                    i = entry.len() - after.len();
+                    continue;
+                }
+            }
+            if let Some(after) = rest.strip_prefix("{LIB}") {
+                out.push_str(lib_token);
+                i = entry.len() - after.len();
+                continue;
+            }
+            if let Some(after) = rest.strip_prefix("LIB") {
+                if !after
+                    .as_bytes()
+                    .first()
+                    .map(|&b| b.is_ascii_alphanumeric() || b == b'_')
+                    .unwrap_or(false)
+                {
+                    out.push_str(lib_token);
+                    i = entry.len() - after.len();
+                    continue;
+                }
+            }
+        }
+        let ch = entry[i..].chars().next().unwrap();
+        out.push(ch);
+        i += ch.len_utf8();
+    }
+    out
+}
+
+fn expand_search_list(
+    raw: &str,
+    origin_dir: &Path,
+    lib_token: &str,
+    sysroot: Option<&Path>,
+) -> Vec<PathBuf> {
+    let mut out = Vec::new();
+    for part in raw.split(':') {
+        if part.is_empty() {
+            out.push(PathBuf::from("."));
+            continue;
+        }
+        let started_with_slash = part.starts_with('/');
+        let expanded = expand_elf_tokens(part, origin_dir, lib_token);
+        if started_with_slash {
+            if let Some(root) = sysroot {
+                out.push(rebase_under_sysroot(root, &expanded));
+                continue;
+            }
+        }
+        out.push(PathBuf::from(expanded));
+    }
+    out
+}
+
+fn load_env_library_paths() -> Vec<PathBuf> {
+    match env::var_os("LD_LIBRARY_PATH") {
+        Some(val) if !val.is_empty() => env::split_paths(&val)
+            .map(|p| {
+                if p.as_os_str().is_empty() {
+                    PathBuf::from(".")
+                } else {
+                    p
+                }
+            })
+            .collect(),
+        _ => Vec::new(),
+    }
+}
+
+struct CachedLibrary {
+    path: PathBuf,
+    source: ResolutionSource,
+    analysis: BinaryAnalysis,
+}
+
+struct ResolverState<'a> {
+    options: &'a TreeOptions,
+    root_arch: Elf64Arch,
+    lib_token: &'static str,
+    env_paths: Vec<PathBuf>,
+    default_paths: Vec<PathBuf>,
+    active_stack: Vec<PathBuf>,
+    inherited_rpaths: Vec<Vec<PathBuf>>,
+    cache: BTreeMap<PathBuf, CachedLibrary>,
+    expanded: BTreeSet<PathBuf>,
+    missing_libraries: BTreeSet<String>,
+    cycle_count: usize,
+    depth_limited_count: usize,
+}
+
+impl<'a> ResolverState<'a> {
+    fn resolve_children(
+        &mut self,
+        parent_path: &Path,
+        parent_analysis: &BinaryAnalysis,
+        depth: usize,
+    ) -> Result<Vec<DependencyNode>> {
+        if parent_analysis.needed.is_empty() {
+            return Ok(Vec::new());
+        }
+
+        let origin_dir = origin_dir_for(parent_path);
+        let parent_has_runpath = parent_analysis.runpath.is_some();
+
+        let own_rpath = if !parent_has_runpath {
+            parent_analysis.rpath.as_deref().map(|raw| {
+                expand_search_list(
+                    raw,
+                    &origin_dir,
+                    self.lib_token,
+                    self.options.sysroot.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        let own_runpath = parent_analysis
+            .runpath
+            .as_deref()
+            .map(|raw| {
+                expand_search_list(
+                    raw,
+                    &origin_dir,
+                    self.lib_token,
+                    self.options.sysroot.as_deref(),
+                )
+            })
+            .unwrap_or_default();
+
+        let mut nodes = Vec::with_capacity(parent_analysis.needed.len());
+        for needed in &parent_analysis.needed {
+            let node = self.resolve_one(
+                needed,
+                &origin_dir,
+                parent_has_runpath,
+                own_rpath.as_deref(),
+                &own_runpath,
+                depth,
+            )?;
+            nodes.push(node);
+        }
+        Ok(nodes)
+    }
+
+    fn find_candidate(
+        &self,
+        needed: &str,
+        origin_dir: &Path,
+        parent_has_runpath: bool,
+        own_rpath: Option<&[PathBuf]>,
+        own_runpath: &[PathBuf],
+    ) -> (Option<(PathBuf, ResolutionSource)>, Vec<PathBuf>) {
+        let mut searched = Vec::new();
+        let mut seen_dirs = BTreeSet::new();
+
+        // Direct path in DT_NEEDED (contains '/') bypasses search directories per ld.so(8).
+        if needed.contains('/') {
+            let started_with_slash = needed.starts_with('/');
+            let expanded = expand_elf_tokens(needed, origin_dir, self.lib_token);
+            let candidate = if started_with_slash {
+                match self.options.sysroot.as_deref() {
+                    Some(root) => rebase_under_sysroot(root, &expanded),
+                    None => PathBuf::from(&expanded),
+                }
+            } else {
+                PathBuf::from(&expanded)
+            };
+            if probe_elf64_arch(&candidate) == Some(self.root_arch) {
+                return (Some((candidate, ResolutionSource::DirectPath)), Vec::new());
+            }
+            searched.push(candidate);
+            return (None, searched);
+        }
+
+        let mut try_dirs = |dirs: &[PathBuf], source: ResolutionSource| {
+            for dir in dirs {
+                if !seen_dirs.insert(dir.clone()) {
+                    continue;
+                }
+                let candidate = dir.join(needed);
+                if probe_elf64_arch(&candidate) == Some(self.root_arch) {
+                    return Some((candidate, source));
+                }
+                searched.push(dir.clone());
+            }
+            None
+        };
+
+        // 1. DT_RPATH (own + inherited ancestors) when referencing object has no DT_RUNPATH.
+        if !parent_has_runpath {
+            if let Some(rpath_dirs) = own_rpath {
+                if let Some(hit) = try_dirs(rpath_dirs, ResolutionSource::Rpath) {
+                    return (Some(hit), Vec::new());
+                }
+            }
+            for ancestor_rpath in self.inherited_rpaths.iter().rev() {
+                if let Some(hit) = try_dirs(ancestor_rpath, ResolutionSource::Rpath) {
+                    return (Some(hit), Vec::new());
+                }
+            }
+        }
+
+        // 2. Explicit CLI --search-path directories.
+        if let Some(hit) = try_dirs(&self.options.search_paths, ResolutionSource::SearchPath) {
+            return (Some(hit), Vec::new());
+        }
+
+        // 3. LD_LIBRARY_PATH (only when --use-env is explicitly enabled).
+        if self.options.use_env {
+            if let Some(hit) = try_dirs(&self.env_paths, ResolutionSource::LdLibraryPath) {
+                return (Some(hit), Vec::new());
+            }
+        }
+
+        // 4. Referencing object's own DT_RUNPATH (never inherited).
+        if let Some(hit) = try_dirs(own_runpath, ResolutionSource::Runpath) {
+            return (Some(hit), Vec::new());
+        }
+
+        // 5. Standard system library directories (prefixed by --sysroot if set; skipped by --no-default-paths).
+        if !self.options.no_default_paths {
+            if let Some(hit) = try_dirs(&self.default_paths, ResolutionSource::DefaultPath) {
+                return (Some(hit), Vec::new());
+            }
+        }
+
+        (None, searched)
+    }
+
+    fn resolve_one(
+        &mut self,
+        needed: &str,
+        origin_dir: &Path,
+        parent_has_runpath: bool,
+        own_rpath: Option<&[PathBuf]>,
+        own_runpath: &[PathBuf],
+        depth: usize,
+    ) -> Result<DependencyNode> {
+        let (found, searched_paths) = self.find_candidate(
+            needed,
+            origin_dir,
+            parent_has_runpath,
+            own_rpath,
+            own_runpath,
+        );
+
+        let Some((resolved_path, source)) = found else {
+            self.missing_libraries.insert(needed.to_string());
+            return Ok(DependencyNode {
+                needed: needed.to_string(),
+                status: DependencyStatus::Missing,
+                resolved_path: None,
+                source: None,
+                searched_paths,
+                soname: None,
+                max_versions: BTreeMap::new(),
+                rpath: None,
+                runpath: None,
+                children: Vec::new(),
+            });
+        };
+
+        let key = canonical_key(&resolved_path);
+
+        // Ensure analysis is cached for this resolved library (excluding root if it cycles back to root).
+        let (soname, max_versions, rpath, runpath, has_needed) =
+            if let Some(cached) = self.cache.get(&key) {
+                (
+                    cached.analysis.soname.clone(),
+                    cached.analysis.max_versions.clone(),
+                    cached.analysis.rpath.clone(),
+                    cached.analysis.runpath.clone(),
+                    !cached.analysis.needed.is_empty(),
+                )
+            } else {
+                let analysis = analyze_file_with_options(
+                    &resolved_path,
+                    AnalyzeOptions {
+                        include_attributed_symbols: false,
+                    },
+                )?;
+                let meta = (
+                    analysis.soname.clone(),
+                    analysis.max_versions.clone(),
+                    analysis.rpath.clone(),
+                    analysis.runpath.clone(),
+                    !analysis.needed.is_empty(),
+                );
+                // Do not insert root itself into resolved shared libraries if it cycled back to root.
+                if self.active_stack.first() != Some(&key) {
+                    self.cache.insert(
+                        key.clone(),
+                        CachedLibrary {
+                            path: resolved_path.clone(),
+                            source,
+                            analysis,
+                        },
+                    );
+                }
+                meta
+            };
+
+        // 1. Active ancestor check -> circular dependency.
+        if self.active_stack.contains(&key) {
+            self.cycle_count += 1;
+            return Ok(DependencyNode {
+                needed: needed.to_string(),
+                status: DependencyStatus::Cycle,
+                resolved_path: Some(resolved_path),
+                source: Some(source),
+                searched_paths: Vec::new(),
+                soname,
+                max_versions,
+                rpath,
+                runpath,
+                children: Vec::new(),
+            });
+        }
+
+        // 2. Already expanded earlier in the tree -> deduplicated reference.
+        if self.expanded.contains(&key) {
+            return Ok(DependencyNode {
+                needed: needed.to_string(),
+                status: DependencyStatus::Seen,
+                resolved_path: Some(resolved_path),
+                source: Some(source),
+                searched_paths: Vec::new(),
+                soname,
+                max_versions,
+                rpath,
+                runpath,
+                children: Vec::new(),
+            });
+        }
+
+        // 3. Depth limit check (only marks DepthLimit if the library actually has transitive deps).
+        if depth >= self.options.max_depth && has_needed {
+            self.depth_limited_count += 1;
+            return Ok(DependencyNode {
+                needed: needed.to_string(),
+                status: DependencyStatus::DepthLimit,
+                resolved_path: Some(resolved_path),
+                source: Some(source),
+                searched_paths: Vec::new(),
+                soname,
+                max_versions,
+                rpath,
+                runpath,
+                children: Vec::new(),
+            });
+        }
+
+        // 4. First expansion: recurse into transitive DT_NEEDED entries.
+        self.expanded.insert(key.clone());
+        let child_analysis = self
+            .cache
+            .get(&key)
+            .map(|c| c.analysis.clone())
+            .expect("cached analysis present");
+
+        let pushed_rpath = if child_analysis.runpath.is_none() {
+            if let Some(raw_rpath) = child_analysis.rpath.as_deref() {
+                let child_origin = origin_dir_for(&resolved_path);
+                let expanded_rpath = expand_search_list(
+                    raw_rpath,
+                    &child_origin,
+                    self.lib_token,
+                    self.options.sysroot.as_deref(),
+                );
+                self.inherited_rpaths.push(expanded_rpath);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        self.active_stack.push(key);
+        let children = self.resolve_children(&resolved_path, &child_analysis, depth + 1)?;
+        self.active_stack.pop();
+        if pushed_rpath {
+            self.inherited_rpaths.pop();
+        }
+
+        Ok(DependencyNode {
+            needed: needed.to_string(),
+            status: DependencyStatus::Resolved,
+            resolved_path: Some(resolved_path),
+            source: Some(source),
+            searched_paths: Vec::new(),
+            soname,
+            max_versions,
+            rpath,
+            runpath,
+            children,
+        })
+    }
+}
+
+/// Statically resolves the ELF64 `DT_NEEDED` dependency tree for `root_path` without
+/// executing the binary or invoking any dynamic linker.
+pub fn resolve_dependency_tree(root_path: &Path, options: &TreeOptions) -> Result<DependencyTree> {
+    let root_analysis = analyze_file_with_options(
+        root_path,
+        AnalyzeOptions {
+            include_attributed_symbols: false,
+        },
+    )?;
+    let root_arch = probe_elf64_arch(root_path).ok_or_else(|| {
+        BincompatError::InvalidElf("unable to read ELF64 architecture header".to_string())
+    })?;
+
+    let lib_token = lib_dir_token(&root_analysis.machine);
+    let root_key = canonical_key(root_path);
+    let root_origin = origin_dir_for(root_path);
+
+    let mut inherited_rpaths = Vec::new();
+    if root_analysis.runpath.is_none() {
+        if let Some(raw_rpath) = root_analysis.rpath.as_deref() {
+            inherited_rpaths.push(expand_search_list(
+                raw_rpath,
+                &root_origin,
+                lib_token,
+                options.sysroot.as_deref(),
+            ));
+        }
+    }
+
+    let env_paths = if options.use_env {
+        load_env_library_paths()
+    } else {
+        Vec::new()
+    };
+    let default_paths = if options.no_default_paths {
+        Vec::new()
+    } else {
+        default_system_dirs(&root_analysis.machine, options.sysroot.as_deref())
+    };
+
+    let mut state = ResolverState {
+        options,
+        root_arch,
+        lib_token,
+        env_paths,
+        default_paths,
+        active_stack: vec![root_key],
+        inherited_rpaths,
+        cache: BTreeMap::new(),
+        expanded: BTreeSet::new(),
+        missing_libraries: BTreeSet::new(),
+        cycle_count: 0,
+        depth_limited_count: 0,
+    };
+
+    let root_children = if options.max_depth == 0 {
+        if !root_analysis.needed.is_empty() {
+            state.depth_limited_count += 1;
+        }
+        Vec::new()
+    } else {
+        state.resolve_children(root_path, &root_analysis, 1)?
+    };
+
+    // Aggregate transitive ABI posture across root + all unique resolved libraries.
+    let mut merged_max_versions = root_analysis.max_versions.clone();
+    let mut merged_abi_tags: BTreeSet<(String, String)> = root_analysis
+        .abi_tags
+        .iter()
+        .map(|t| (t.library.clone(), t.tag.clone()))
+        .collect();
+    let mut merged_has_dt_relr = root_analysis.has_dt_relr;
+    let mut merged_needed: BTreeSet<String> = root_analysis.needed.iter().cloned().collect();
+
+    let mut resolved_libraries = Vec::with_capacity(state.cache.len());
+    for entry in state.cache.values() {
+        for (family, ver) in &entry.analysis.max_versions {
+            match merged_max_versions.get_mut(family.as_str()) {
+                Some(cur) if ver > cur => *cur = ver.clone(),
+                Some(_) => {}
+                None => {
+                    merged_max_versions.insert(family.clone(), ver.clone());
+                }
+            }
+        }
+        for tag in &entry.analysis.abi_tags {
+            merged_abi_tags.insert((tag.library.clone(), tag.tag.clone()));
+        }
+        if entry.analysis.has_dt_relr {
+            merged_has_dt_relr = true;
+        }
+        for lib in &entry.analysis.needed {
+            merged_needed.insert(lib.clone());
+        }
+        resolved_libraries.push(ResolvedLibrarySummary {
+            path: entry.path.clone(),
+            soname: entry.analysis.soname.clone(),
+            source: entry.source,
+            max_versions: entry.analysis.max_versions.clone(),
+            has_dt_relr: entry.analysis.has_dt_relr,
+            abi_tags: entry.analysis.abi_tags.clone(),
+        });
+    }
+    resolved_libraries.sort_by(|a, b| a.path.cmp(&b.path));
+
+    let abi_tags: Vec<AbiTagRequirement> = merged_abi_tags
+        .into_iter()
+        .map(|(library, tag)| AbiTagRequirement {
+            library,
+            tag,
+            symbol_count: 0,
+        })
+        .collect();
+
+    let mut merged_analysis = root_analysis.clone();
+    merged_analysis.max_versions = merged_max_versions.clone();
+    merged_analysis.abi_tags = abi_tags.clone();
+    merged_analysis.has_dt_relr = merged_has_dt_relr;
+    merged_analysis.needed = merged_needed.into_iter().collect();
+    let distro_matrix = evaluate_distro_matrix(&merged_analysis);
+
+    let missing_libraries: Vec<String> = state.missing_libraries.into_iter().collect();
+    let summary = TreeSummary {
+        unique_resolved: resolved_libraries.len(),
+        missing_count: missing_libraries.len(),
+        missing_libraries,
+        cycle_count: state.cycle_count,
+        depth_limited_count: state.depth_limited_count,
+        max_versions: merged_max_versions,
+        abi_tags,
+        has_dt_relr: merged_has_dt_relr,
+        distro_matrix,
+    };
+
+    Ok(DependencyTree {
+        root_path: root_path.to_path_buf(),
+        root_analysis,
+        root_children,
+        resolved_libraries,
+        summary,
+    })
+}
+
+/// Renders a resolved ELF64 dependency tree in `text`, `json`, `markdown`, or `html` format.
+pub fn render_tree(format: OutputFormat, tree: &DependencyTree) -> Result<String> {
+    match format {
+        OutputFormat::Text => Ok(render_tree_text(tree)),
+        OutputFormat::Json => Ok(render_tree_json(tree)),
+        OutputFormat::Markdown => Ok(render_tree_markdown(tree)),
+        OutputFormat::Html => Ok(render_tree_html(tree)),
+        OutputFormat::Sarif => Err(BincompatError::InvalidArgument(
+            "tree does not support --format sarif (expected text, json, markdown, or html)"
+                .to_string(),
+        )),
+        OutputFormat::Github => Err(BincompatError::InvalidArgument(
+            "tree does not support --format github (expected text, json, markdown, or html)"
+                .to_string(),
+        )),
+    }
+}
+
+pub(crate) fn format_versions_inline(versions: &BTreeMap<String, Version>) -> String {
+    if versions.is_empty() {
+        return String::new();
+    }
+    let mut out = String::new();
+    for (i, (family, ver)) in versions.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        let _ = write!(out, "{family}_{ver}");
+    }
+    out
+}
+
+fn format_node_line(node: &DependencyNode) -> String {
+    match node.status {
+        DependencyStatus::Resolved => {
+            let path = node
+                .resolved_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let src = node.source.map(ResolutionSource::as_str).unwrap_or("?");
+            let vers = format_versions_inline(&node.max_versions);
+            if vers.is_empty() {
+                format!("{} => {path} [{src}]", node.needed)
+            } else {
+                format!("{} => {path} [{src}] ({vers})", node.needed)
+            }
+        }
+        DependencyStatus::Seen => {
+            let path = node
+                .resolved_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            format!("{} => {path} [seen]", node.needed)
+        }
+        DependencyStatus::Cycle => {
+            let path = node
+                .resolved_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            format!("{} => {path} [cycle]", node.needed)
+        }
+        DependencyStatus::DepthLimit => {
+            let path = node
+                .resolved_path
+                .as_ref()
+                .map(|p| p.display().to_string())
+                .unwrap_or_default();
+            let src = node.source.map(ResolutionSource::as_str).unwrap_or("?");
+            format!("{} => {path} [{src}, depth-limit]", node.needed)
+        }
+        DependencyStatus::Missing => format!("{} => [MISSING]", node.needed),
+    }
+}
+
+fn write_ascii_tree_nodes(out: &mut String, nodes: &[DependencyNode], prefix: &str) {
+    for (idx, node) in nodes.iter().enumerate() {
+        let is_last = idx + 1 == nodes.len();
+        let branch = if is_last { "`-- " } else { "|-- " };
+        let _ = writeln!(out, "{prefix}{branch}{}", format_node_line(node));
+        if !node.children.is_empty() {
+            let child_prefix = if is_last {
+                format!("{prefix}    ")
+            } else {
+                format!("{prefix}|   ")
+            };
+            write_ascii_tree_nodes(out, &node.children, &child_prefix);
+        }
+    }
+}
+
+fn render_tree_text(tree: &DependencyTree) -> String {
+    let mut out = String::with_capacity(4096);
+    let r = &tree.root_analysis;
+    let linking = if r.is_dynamic { "dynamic" } else { "static" };
+    let _ = writeln!(out, "Root Binary: {}", tree.root_path.display());
+    let _ = writeln!(
+        out,
+        "ELF Format:  {} ({}, {}, {linking})",
+        r.elf_type,
+        r.machine,
+        endian_label(r.endianness)
+    );
+    if let Some(interp) = &r.interpreter {
+        let _ = writeln!(out, "Interpreter: {interp}");
+    }
+    if let Some(rpath) = &r.rpath {
+        let _ = writeln!(out, "DT_RPATH:    {rpath}");
+    }
+    if let Some(runpath) = &r.runpath {
+        let _ = writeln!(out, "DT_RUNPATH:  {runpath}");
+    }
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "Dependency Tree:");
+    let root_vers = format_versions_inline(&r.max_versions);
+    if root_vers.is_empty() {
+        let _ = writeln!(out, "{}", tree.root_path.display());
+    } else {
+        let _ = writeln!(out, "{} ({root_vers})", tree.root_path.display());
+    }
+    if tree.root_children.is_empty() {
+        let _ = writeln!(out, "  (no DT_NEEDED dependencies)");
+    } else {
+        write_ascii_tree_nodes(&mut out, &tree.root_children, "");
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Transitive ABI Summary:");
+    let _ = writeln!(
+        out,
+        "  Unique Libraries: {} resolved, {} missing, {} cycle(s){}",
+        tree.summary.unique_resolved,
+        tree.summary.missing_count,
+        tree.summary.cycle_count,
+        if tree.summary.depth_limited_count > 0 {
+            format!(", {} depth-limited", tree.summary.depth_limited_count)
+        } else {
+            String::new()
+        }
+    );
+    if !tree.summary.missing_libraries.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Missing Libraries: {}",
+            tree.summary.missing_libraries.join(", ")
+        );
+    }
+    if tree.summary.max_versions.is_empty() {
+        let _ = writeln!(out, "  Merged Max Versions: (none)");
+    } else {
+        let _ = writeln!(
+            out,
+            "  Merged Max Versions: {}",
+            format_versions_inline(&tree.summary.max_versions)
+        );
+    }
+    if !tree.summary.abi_tags.is_empty() || tree.summary.has_dt_relr {
+        let mut tags: Vec<String> = tree
+            .summary
+            .abi_tags
+            .iter()
+            .map(|t| format!("{} ({})", t.tag, t.library))
+            .collect();
+        if tree.summary.has_dt_relr
+            && !tree
+                .summary
+                .abi_tags
+                .iter()
+                .any(|t| t.tag == "GLIBC_ABI_DT_RELR")
+        {
+            tags.push("DT_RELR".to_string());
+        }
+        let _ = writeln!(out, "  Merged ABI Tags: {}", tags.join(", "));
+    }
+
+    let _ = writeln!(out);
+    let _ = writeln!(out, "Transitive Distribution Compatibility:");
+    let name_width = tree
+        .summary
+        .distro_matrix
+        .iter()
+        .map(|d| d.baseline.display_name.len())
+        .max()
+        .unwrap_or(20);
+    for entry in &tree.summary.distro_matrix {
+        let status = if entry.compatible {
+            "compatible"
+        } else {
+            "INCOMPATIBLE"
+        };
+        if entry.reasons.is_empty() {
+            let _ = writeln!(
+                out,
+                "  {:<name_width$}  {status}",
+                entry.baseline.display_name
+            );
+        } else {
+            let _ = writeln!(
+                out,
+                "  {:<name_width$}  {status} ({})",
+                entry.baseline.display_name,
+                entry.reasons.join("; ")
+            );
+        }
+    }
+    out
+}
+
+fn push_json_str(out: &mut String, input: &str) {
+    out.push('"');
+    for ch in input.chars() {
+        match ch {
+            '"' => out.push_str("\\\""),
+            '\\' => out.push_str("\\\\"),
+            '\u{08}' => out.push_str("\\b"),
+            '\u{0c}' => out.push_str("\\f"),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if (c as u32) < 0x20 => {
+                let _ = write!(out, "\\u{:04x}", c as u32);
+            }
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+fn push_opt_json_str(out: &mut String, val: Option<&str>) {
+    match val {
+        Some(s) => push_json_str(out, s),
+        None => out.push_str("null"),
+    }
+}
+
+fn push_indent(out: &mut String, spaces: usize) {
+    for _ in 0..spaces {
+        out.push(' ');
+    }
+}
+
+fn push_versions_json(out: &mut String, versions: &BTreeMap<String, Version>) {
+    out.push('{');
+    for (i, (family, ver)) in versions.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        push_json_str(out, family);
+        out.push_str(": ");
+        push_json_str(out, &ver.to_string());
+    }
+    out.push('}');
+}
+
+fn push_abi_tags_json(out: &mut String, tags: &[AbiTagRequirement]) {
+    out.push('[');
+    for (i, tag) in tags.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        out.push_str("{\"library\": ");
+        push_json_str(out, &tag.library);
+        out.push_str(", \"tag\": ");
+        push_json_str(out, &tag.tag);
+        out.push('}');
+    }
+    out.push(']');
+}
+
+fn push_node_json(out: &mut String, node: &DependencyNode, indent: usize) {
+    push_indent(out, indent);
+    out.push_str("{\n");
+    let inner = indent + 2;
+
+    push_indent(out, inner);
+    out.push_str("\"needed\": ");
+    push_json_str(out, &node.needed);
+    out.push_str(",\n");
+
+    push_indent(out, inner);
+    out.push_str("\"status\": ");
+    push_json_str(out, node.status.as_str());
+    out.push_str(",\n");
+
+    push_indent(out, inner);
+    out.push_str("\"resolved_path\": ");
+    let resolved_str = node.resolved_path.as_ref().map(|p| p.display().to_string());
+    push_opt_json_str(out, resolved_str.as_deref());
+    out.push_str(",\n");
+
+    push_indent(out, inner);
+    out.push_str("\"source\": ");
+    push_opt_json_str(out, node.source.map(ResolutionSource::as_str));
+    out.push_str(",\n");
+
+    push_indent(out, inner);
+    out.push_str("\"soname\": ");
+    push_opt_json_str(out, node.soname.as_deref());
+    out.push_str(",\n");
+
+    push_indent(out, inner);
+    out.push_str("\"rpath\": ");
+    push_opt_json_str(out, node.rpath.as_deref());
+    out.push_str(",\n");
+
+    push_indent(out, inner);
+    out.push_str("\"runpath\": ");
+    push_opt_json_str(out, node.runpath.as_deref());
+    out.push_str(",\n");
+
+    push_indent(out, inner);
+    out.push_str("\"max_versions\": ");
+    push_versions_json(out, &node.max_versions);
+    out.push_str(",\n");
+
+    push_indent(out, inner);
+    out.push_str("\"searched_paths\": [");
+    for (i, p) in node.searched_paths.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        push_json_str(out, &p.display().to_string());
+    }
+    out.push_str("],\n");
+
+    push_indent(out, inner);
+    if node.children.is_empty() {
+        out.push_str("\"children\": []\n");
+    } else {
+        out.push_str("\"children\": [\n");
+        for (i, child) in node.children.iter().enumerate() {
+            push_node_json(out, child, inner + 2);
+            if i + 1 < node.children.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        push_indent(out, inner);
+        out.push_str("]\n");
+    }
+
+    push_indent(out, indent);
+    out.push('}');
+}
+
+fn render_tree_json(tree: &DependencyTree) -> String {
+    let mut out = String::with_capacity(8 * 1024);
+    let r = &tree.root_analysis;
+    out.push_str("{\n");
+    out.push_str("  \"schema_version\": \"1\",\n");
+    out.push_str("  \"tool_version\": ");
+    push_json_str(&mut out, VERSION_STR);
+    out.push_str(",\n  \"command\": \"tree\",\n");
+
+    out.push_str("  \"root\": {\n");
+    out.push_str("    \"path\": ");
+    push_json_str(&mut out, &tree.root_path.display().to_string());
+    out.push_str(",\n    \"elf_type\": ");
+    push_json_str(&mut out, &r.elf_type);
+    out.push_str(",\n    \"machine\": ");
+    push_json_str(&mut out, &r.machine);
+    out.push_str(",\n    \"endianness\": ");
+    push_json_str(&mut out, endian_label(r.endianness));
+    let _ = writeln!(out, ",\n    \"is_dynamic\": {},", r.is_dynamic);
+    out.push_str("    \"interpreter\": ");
+    push_opt_json_str(&mut out, r.interpreter.as_deref());
+    out.push_str(",\n    \"rpath\": ");
+    push_opt_json_str(&mut out, r.rpath.as_deref());
+    out.push_str(",\n    \"runpath\": ");
+    push_opt_json_str(&mut out, r.runpath.as_deref());
+    let _ = writeln!(out, ",\n    \"has_dt_relr\": {},", r.has_dt_relr);
+    out.push_str("    \"max_versions\": ");
+    push_versions_json(&mut out, &r.max_versions);
+    out.push_str(",\n    \"abi_tags\": ");
+    push_abi_tags_json(&mut out, &r.abi_tags);
+    out.push_str("\n  },\n");
+
+    if tree.root_children.is_empty() {
+        out.push_str("  \"tree\": [],\n");
+    } else {
+        out.push_str("  \"tree\": [\n");
+        for (i, node) in tree.root_children.iter().enumerate() {
+            push_node_json(&mut out, node, 4);
+            if i + 1 < tree.root_children.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ],\n");
+    }
+
+    if tree.resolved_libraries.is_empty() {
+        out.push_str("  \"resolved_libraries\": [],\n");
+    } else {
+        out.push_str("  \"resolved_libraries\": [\n");
+        for (i, lib) in tree.resolved_libraries.iter().enumerate() {
+            out.push_str("    {\n      \"path\": ");
+            push_json_str(&mut out, &lib.path.display().to_string());
+            out.push_str(",\n      \"soname\": ");
+            push_opt_json_str(&mut out, lib.soname.as_deref());
+            out.push_str(",\n      \"source\": ");
+            push_json_str(&mut out, lib.source.as_str());
+            let _ = writeln!(out, ",\n      \"has_dt_relr\": {},", lib.has_dt_relr);
+            out.push_str("      \"max_versions\": ");
+            push_versions_json(&mut out, &lib.max_versions);
+            out.push_str(",\n      \"abi_tags\": ");
+            push_abi_tags_json(&mut out, &lib.abi_tags);
+            out.push_str("\n    }");
+            if i + 1 < tree.resolved_libraries.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        out.push_str("  ],\n");
+    }
+
+    out.push_str("  \"summary\": {\n");
+    let _ = writeln!(
+        out,
+        "    \"unique_resolved\": {},",
+        tree.summary.unique_resolved
+    );
+    let _ = writeln!(
+        out,
+        "    \"missing_count\": {},",
+        tree.summary.missing_count
+    );
+    out.push_str("    \"missing_libraries\": [");
+    for (i, lib) in tree.summary.missing_libraries.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        push_json_str(&mut out, lib);
+    }
+    out.push_str("],\n");
+    let _ = writeln!(out, "    \"cycle_count\": {},", tree.summary.cycle_count);
+    let _ = writeln!(
+        out,
+        "    \"depth_limited_count\": {},",
+        tree.summary.depth_limited_count
+    );
+    let _ = writeln!(out, "    \"has_dt_relr\": {},", tree.summary.has_dt_relr);
+    out.push_str("    \"max_versions\": ");
+    push_versions_json(&mut out, &tree.summary.max_versions);
+    out.push_str(",\n    \"abi_tags\": ");
+    push_abi_tags_json(&mut out, &tree.summary.abi_tags);
+    out.push_str(",\n    \"distro_compatibility\": [\n");
+    for (i, entry) in tree.summary.distro_matrix.iter().enumerate() {
+        out.push_str("      {\"id\": ");
+        push_json_str(&mut out, entry.baseline.id);
+        out.push_str(", \"display_name\": ");
+        push_json_str(&mut out, entry.baseline.display_name);
+        let _ = write!(
+            out,
+            ", \"compatible\": {}, \"reasons\": [",
+            entry.compatible
+        );
+        for (ri, reason) in entry.reasons.iter().enumerate() {
+            if ri > 0 {
+                out.push_str(", ");
+            }
+            push_json_str(&mut out, reason);
+        }
+        out.push_str("]}");
+        if i + 1 < tree.summary.distro_matrix.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("    ]\n  }\n}\n");
+    out
+}
+
+fn md_escape_cell(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '|' => out.push_str("\\|"),
+            '`' => out.push_str("\\`"),
+            '\r' | '\n' => out.push(' '),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+fn render_tree_markdown(tree: &DependencyTree) -> String {
+    let mut out = String::with_capacity(4096);
+    let r = &tree.root_analysis;
+    let _ = writeln!(
+        out,
+        "## bincompat dependency tree: `{}`",
+        md_escape_cell(&tree.root_path.display().to_string())
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "- **ELF Format:** `{} ({}, {})`",
+        r.elf_type,
+        r.machine,
+        endian_label(r.endianness)
+    );
+    let _ = writeln!(
+        out,
+        "- **Resolved Libraries:** `{}` unique, `{}` missing, `{}` cycle(s)",
+        tree.summary.unique_resolved, tree.summary.missing_count, tree.summary.cycle_count
+    );
+    let merged_vers = format_versions_inline(&tree.summary.max_versions);
+    let _ = writeln!(
+        out,
+        "- **Merged Max Versions:** `{}`",
+        if merged_vers.is_empty() {
+            "(none)"
+        } else {
+            &merged_vers
+        }
+    );
+    let _ = writeln!(out);
+
+    let _ = writeln!(out, "### Dependency Tree");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "```text");
+    let _ = writeln!(out, "{}", tree.root_path.display());
+    if tree.root_children.is_empty() {
+        let _ = writeln!(out, "  (no DT_NEEDED dependencies)");
+    } else {
+        write_ascii_tree_nodes(&mut out, &tree.root_children, "");
+    }
+    let _ = writeln!(out, "```");
+    let _ = writeln!(out);
+
+    if !tree.resolved_libraries.is_empty() {
+        let _ = writeln!(out, "### Resolved Libraries");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "| Library | Source | SONAME | Max Versions |");
+        let _ = writeln!(out, "| --- | --- | --- | --- |");
+        for lib in &tree.resolved_libraries {
+            let vers = format_versions_inline(&lib.max_versions);
+            let _ = writeln!(
+                out,
+                "| `{}` | `{}` | `{}` | `{}` |",
+                md_escape_cell(&lib.path.display().to_string()),
+                lib.source.as_str(),
+                md_escape_cell(lib.soname.as_deref().unwrap_or("-")),
+                if vers.is_empty() { "-" } else { &vers }
+            );
+        }
+        let _ = writeln!(out);
+    }
+
+    if !tree.summary.missing_libraries.is_empty() {
+        let _ = writeln!(out, "### Missing Libraries");
+        let _ = writeln!(out);
+        for lib in &tree.summary.missing_libraries {
+            let _ = writeln!(out, "- `{}`", md_escape_cell(lib));
+        }
+        let _ = writeln!(out);
+    }
+
+    let _ = writeln!(out, "### Transitive Distribution Compatibility");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "| Target | Distribution | Status | Details |");
+    let _ = writeln!(out, "| --- | --- | --- | --- |");
+    for entry in &tree.summary.distro_matrix {
+        let status = if entry.compatible {
+            "compatible"
+        } else {
+            "INCOMPATIBLE"
+        };
+        let details = if entry.reasons.is_empty() {
+            "OK".to_string()
+        } else {
+            md_escape_cell(&entry.reasons.join("; "))
+        };
+        let _ = writeln!(
+            out,
+            "| `{}` | {} | {} | {} |",
+            entry.baseline.id, entry.baseline.display_name, status, details
+        );
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn expands_origin_and_lib_tokens_and_preserves_unknown_variables() {
+        let origin = Path::new("/opt/app/bin");
+        assert_eq!(
+            expand_elf_tokens("$ORIGIN/../lib", origin, "lib64"),
+            "/opt/app/bin/../lib"
+        );
+        assert_eq!(
+            expand_elf_tokens("${ORIGIN}/../$LIB/extra", origin, "lib64"),
+            "/opt/app/bin/../lib64/extra"
+        );
+        assert_eq!(
+            expand_elf_tokens("${LIB}/vendor:$ORIGIN_CUSTOM", origin, "lib64"),
+            "lib64/vendor:$ORIGIN_CUSTOM"
+        );
+    }
+
+    #[test]
+    fn splits_colon_list_before_expanding_windows_style_origin_and_sysroot() {
+        let win_origin = Path::new("C:\\build\\bin");
+        let dirs = expand_search_list(
+            "$ORIGIN/../lib:/opt/vendor/lib:",
+            win_origin,
+            "lib64",
+            Some(Path::new("/tmp/rootfs")),
+        );
+        assert_eq!(dirs.len(), 3);
+        assert_eq!(dirs[0], PathBuf::from("C:\\build\\bin/../lib"));
+        assert_eq!(dirs[1], PathBuf::from("/tmp/rootfs").join("opt/vendor/lib"));
+        assert_eq!(dirs[2], PathBuf::from("."));
+    }
+
+    #[test]
+    fn default_system_dirs_include_arch_multiarch_and_respect_sysroot() {
+        let x86_dirs = default_system_dirs("x86-64", Some(Path::new("/rootfs")));
+        assert!(x86_dirs.contains(&PathBuf::from("/rootfs").join("lib/x86_64-linux-gnu")));
+        assert!(x86_dirs.contains(&PathBuf::from("/rootfs").join("usr/lib64")));
+
+        let arm_dirs = default_system_dirs("aarch64", None);
+        assert!(arm_dirs.contains(&PathBuf::from("/lib/aarch64-linux-gnu")));
+        assert!(arm_dirs.contains(&PathBuf::from("/usr/lib/aarch64-linux-gnu")));
+    }
+}
