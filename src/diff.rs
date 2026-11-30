@@ -150,8 +150,13 @@ pub fn diff_analyses(baseline: &BinaryAnalysis, candidate: &BinaryAnalysis) -> B
         })
         .collect();
 
+    let mut added_glibc_dt_relr = false;
+    let mut removed_glibc_dt_relr = false;
     for ((library, tag), symbols) in &cand_tags {
         if !base_tags.contains(&(*library, *tag)) {
+            if *tag == "GLIBC_ABI_DT_RELR" {
+                added_glibc_dt_relr = true;
+            }
             regressions.push(DiffRegression::AddedAbiTag {
                 library: (*library).to_string(),
                 tag: (*tag).to_string(),
@@ -161,10 +166,25 @@ pub fn diff_analyses(baseline: &BinaryAnalysis, candidate: &BinaryAnalysis) -> B
     }
     for (library, tag) in &base_tags {
         if !cand_tags.contains_key(&(*library, *tag)) {
+            if *tag == "GLIBC_ABI_DT_RELR" {
+                removed_glibc_dt_relr = true;
+            }
             improvements
                 .removed_abi_tags
                 .push(((*library).to_string(), (*tag).to_string()));
         }
+    }
+
+    if !baseline.has_dt_relr && candidate.has_dt_relr && !added_glibc_dt_relr {
+        regressions.push(DiffRegression::AddedAbiTag {
+            library: "SHT_DYNAMIC".to_string(),
+            tag: "DT_RELR".to_string(),
+            symbols: Vec::new(),
+        });
+    } else if baseline.has_dt_relr && !candidate.has_dt_relr && !removed_glibc_dt_relr {
+        improvements
+            .removed_abi_tags
+            .push(("SHT_DYNAMIC".to_string(), "DT_RELR".to_string()));
     }
 
     // 4. DT_RPATH / DT_RUNPATH additions and removals
@@ -242,6 +262,36 @@ pub fn diff_analyses(baseline: &BinaryAnalysis, candidate: &BinaryAnalysis) -> B
         ));
     }
 
+    let base_fortify = baseline.has_fortify_symbols();
+    let cand_fortify = candidate.has_fortify_symbols();
+    if base_fortify && !cand_fortify {
+        regressions.push(DiffRegression::HardeningRegressed {
+            control: "fortify".to_string(),
+            baseline: "present".to_string(),
+            candidate: "absent".to_string(),
+        });
+    } else if !base_fortify && cand_fortify {
+        improvements.hardening_improved.push((
+            "fortify".to_string(),
+            "absent".to_string(),
+            "present".to_string(),
+        ));
+    }
+
+    if !baseline.has_textrel && candidate.has_textrel {
+        regressions.push(DiffRegression::HardeningRegressed {
+            control: "textrel".to_string(),
+            baseline: "absent".to_string(),
+            candidate: "present".to_string(),
+        });
+    } else if baseline.has_textrel && !candidate.has_textrel {
+        improvements.hardening_improved.push((
+            "textrel".to_string(),
+            "present".to_string(),
+            "absent".to_string(),
+        ));
+    }
+
     // 6. Dynamic linker / interpreter (PT_INTERP) changes
     if baseline.interpreter != candidate.interpreter {
         regressions.push(DiffRegression::InterpreterChanged {
@@ -281,6 +331,24 @@ fn candidate_reqs_above(
     out
 }
 
+const EMPTY_SEARCH_PATH_ENTRY: &str = "(empty/CWD)";
+
+fn search_path_entries(raw: Option<&str>) -> BTreeSet<&str> {
+    match raw {
+        None => BTreeSet::new(),
+        Some(val) => val
+            .split(':')
+            .map(|entry| {
+                if entry.is_empty() {
+                    EMPTY_SEARCH_PATH_ENTRY
+                } else {
+                    entry
+                }
+            })
+            .collect(),
+    }
+}
+
 fn compare_search_path(
     kind: &str,
     baseline: Option<&str>,
@@ -288,31 +356,17 @@ fn compare_search_path(
     regressions: &mut Vec<DiffRegression>,
     improvements: &mut DiffImprovements,
 ) {
-    match (baseline, candidate) {
-        (None, Some(val)) => regressions.push(DiffRegression::AddedRpath {
+    let base_set = search_path_entries(baseline);
+    let cand_set = search_path_entries(candidate);
+    for entry in cand_set.difference(&base_set) {
+        regressions.push(DiffRegression::AddedRpath {
             kind: kind.to_string(),
-            value: val.to_string(),
-        }),
-        (Some(val), None) => improvements
+            value: (*entry).to_string(),
+        });
+    }
+    for entry in base_set.difference(&cand_set) {
+        improvements
             .removed_rpath
-            .push((kind.to_string(), val.to_string())),
-        (Some(base), Some(cand)) => {
-            let base_set: BTreeSet<&str> =
-                base.split(':').filter(|entry| !entry.is_empty()).collect();
-            let cand_set: BTreeSet<&str> =
-                cand.split(':').filter(|entry| !entry.is_empty()).collect();
-            for entry in cand_set.difference(&base_set) {
-                regressions.push(DiffRegression::AddedRpath {
-                    kind: kind.to_string(),
-                    value: (*entry).to_string(),
-                });
-            }
-            for entry in base_set.difference(&cand_set) {
-                improvements
-                    .removed_rpath
-                    .push((kind.to_string(), (*entry).to_string()));
-            }
-        }
-        (None, None) => {}
+            .push((kind.to_string(), (*entry).to_string()));
     }
 }

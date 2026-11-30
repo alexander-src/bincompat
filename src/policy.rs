@@ -16,6 +16,7 @@ pub struct Policy {
     /// When non-empty, any `DT_NEEDED` entry not matching at least one rule fails.
     pub allow_needed: BTreeSet<String>,
     pub forbid_rpath: bool,
+    pub forbid_textrel: bool,
     pub require_pie: bool,
     pub require_nx: bool,
     pub min_relro: Option<RelroStatus>,
@@ -31,6 +32,7 @@ impl Policy {
             && self.forbid_needed.is_empty()
             && self.allow_needed.is_empty()
             && !self.forbid_rpath
+            && !self.forbid_textrel
             && !self.require_pie
             && !self.require_nx
             && self.min_relro.is_none()
@@ -242,6 +244,10 @@ impl Policy {
             violations.push(Violation::MissingFortify);
         }
 
+        if self.forbid_textrel && analysis.has_textrel {
+            violations.push(Violation::ForbiddenTextrel);
+        }
+
         PolicyEvaluation {
             passed: violations.is_empty(),
             violations,
@@ -313,6 +319,7 @@ pub enum Violation {
         library: String,
     },
     MissingFortify,
+    ForbiddenTextrel,
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]

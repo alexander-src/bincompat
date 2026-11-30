@@ -73,12 +73,35 @@ pub fn render_check(
     policy: &Policy,
     eval: &PolicyEvaluation,
 ) -> String {
+    render_check_with_options(format, path_label, analysis, policy, eval, false)
+}
+
+/// Renders `bincompat check` output, optionally listing all symbols without truncation.
+pub fn render_check_with_options(
+    format: OutputFormat,
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    policy: &Policy,
+    eval: &PolicyEvaluation,
+    all_symbols: bool,
+) -> String {
+    let symbol_limit = if all_symbols {
+        usize::MAX
+    } else {
+        SAMPLE_SYMBOL_LIMIT
+    };
     match format {
-        OutputFormat::Text => render_check_text(path_label, analysis, policy, eval),
-        OutputFormat::Json => render_check_json(path_label, analysis, policy, eval),
-        OutputFormat::Markdown => render_check_markdown(path_label, analysis, policy, eval),
-        OutputFormat::Sarif => render_check_sarif(path_label, eval),
-        OutputFormat::Github => render_check_github(path_label, eval),
+        OutputFormat::Text => {
+            render_check_text_with_limit(path_label, analysis, policy, eval, symbol_limit)
+        }
+        OutputFormat::Json => {
+            render_check_json_with_limit(path_label, analysis, policy, eval, symbol_limit)
+        }
+        OutputFormat::Markdown => {
+            render_check_markdown_with_limit(path_label, analysis, policy, eval, symbol_limit)
+        }
+        OutputFormat::Sarif => render_check_sarif_with_limit(path_label, eval, symbol_limit),
+        OutputFormat::Github => render_check_github_with_limit(path_label, eval, symbol_limit),
     }
 }
 
@@ -285,6 +308,9 @@ fn render_scan_text_with_limit(
     if analysis.has_dt_relr {
         let _ = writeln!(out, "  dt-relr       : present (SHT_DYNAMIC)");
     }
+    if analysis.has_textrel {
+        let _ = writeln!(out, "  textrel       : present (DT_TEXTREL/DF_TEXTREL)");
+    }
 
     if !analysis.requirements.is_empty() {
         let _ = writeln!(out);
@@ -354,7 +380,17 @@ pub fn render_check_text(
     policy: &Policy,
     eval: &PolicyEvaluation,
 ) -> String {
-    let mut out = render_scan_text(path_label, analysis);
+    render_check_text_with_limit(path_label, analysis, policy, eval, SAMPLE_SYMBOL_LIMIT)
+}
+
+fn render_check_text_with_limit(
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    policy: &Policy,
+    eval: &PolicyEvaluation,
+    symbol_limit: usize,
+) -> String {
+    let mut out = render_scan_text_with_limit(path_label, analysis, symbol_limit);
     let _ = writeln!(out);
 
     let rules = policy_rule_labels(policy);
@@ -483,6 +519,12 @@ fn write_violation_text(out: &mut String, violation: &Violation) {
                 "  [HARDENING] _FORTIFY_SOURCE required, no __*_chk dynamic symbol found (compile with -O2 -D_FORTIFY_SOURCE=2)"
             );
         }
+        Violation::ForbiddenTextrel => {
+            let _ = writeln!(
+                out,
+                "  [HARDENING] text relocations forbidden, found DT_TEXTREL/DF_TEXTREL (recompile objects with -fPIC/-fPIE)"
+            );
+        }
     }
 }
 
@@ -603,10 +645,6 @@ fn render_diff_text(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
     out
 }
 
-fn render_scan_markdown(path_label: &str, analysis: &BinaryAnalysis) -> String {
-    render_scan_markdown_with_limit(path_label, analysis, SAMPLE_SYMBOL_LIMIT)
-}
-
 fn render_scan_markdown_with_limit(
     path_label: &str,
     analysis: &BinaryAnalysis,
@@ -701,6 +739,9 @@ fn render_scan_markdown_with_limit(
     if analysis.has_dt_relr {
         let _ = writeln!(out, "| DT_RELR | present (`SHT_DYNAMIC`) |");
     }
+    if analysis.has_textrel {
+        let _ = writeln!(out, "| Textrel | present (`DT_TEXTREL`/`DF_TEXTREL`) |");
+    }
 
     let matrix = evaluate_distro_matrix(analysis);
     let _ = writeln!(out);
@@ -747,13 +788,14 @@ fn render_scan_markdown_with_limit(
     out
 }
 
-fn render_check_markdown(
+fn render_check_markdown_with_limit(
     path_label: &str,
     analysis: &BinaryAnalysis,
     policy: &Policy,
     eval: &PolicyEvaluation,
+    symbol_limit: usize,
 ) -> String {
-    let mut out = render_scan_markdown(path_label, analysis);
+    let mut out = render_scan_markdown_with_limit(path_label, analysis, symbol_limit);
     let rules = policy_rule_labels(policy);
     let rules_str = if rules.is_empty() {
         "(none)".to_string()
@@ -784,7 +826,7 @@ fn render_check_markdown(
     let _ = writeln!(out, "| Rule | Detail |");
     let _ = writeln!(out, "| --- | --- |");
     for violation in &eval.violations {
-        let (rule_id, msg) = violation_summary(violation);
+        let (rule_id, msg) = violation_summary_with_limit(violation, symbol_limit);
         let _ = writeln!(out, "| `{rule_id}` | {} |", md_escape(&msg));
     }
     out
@@ -873,11 +915,12 @@ fn render_scan_json(path_label: &str, analysis: &BinaryAnalysis) -> String {
     out
 }
 
-fn render_check_json(
+fn render_check_json_with_limit(
     path_label: &str,
     analysis: &BinaryAnalysis,
     policy: &Policy,
     eval: &PolicyEvaluation,
+    symbol_limit: usize,
 ) -> String {
     let matrix = evaluate_distro_matrix(analysis);
     let rules = policy_rule_labels(policy);
@@ -901,7 +944,7 @@ fn render_check_json(
             } else {
                 ""
             };
-            push_json_violation(&mut out, 4, violation, comma);
+            push_json_violation(&mut out, 4, violation, symbol_limit, comma);
         }
         out.push_str("  ],\n");
     }
@@ -1059,6 +1102,7 @@ fn push_json_analysis_fields(
     );
     let _ = writeln!(out, "{pad}\"is_dynamic\": {},", analysis.is_dynamic);
     let _ = writeln!(out, "{pad}\"has_dt_relr\": {},", analysis.has_dt_relr);
+    let _ = writeln!(out, "{pad}\"has_textrel\": {},", analysis.has_textrel);
     push_json_kv_opt_str(
         out,
         indent,
@@ -1174,9 +1218,15 @@ fn push_json_analysis_fields(
     }
 }
 
-fn push_json_violation(out: &mut String, indent: usize, violation: &Violation, comma: &str) {
+fn push_json_violation(
+    out: &mut String,
+    indent: usize,
+    violation: &Violation,
+    symbol_limit: usize,
+    comma: &str,
+) {
     let pad = " ".repeat(indent);
-    let (rule_id, message) = violation_summary(violation);
+    let (rule_id, message) = violation_summary_with_limit(violation, symbol_limit);
     match violation {
         Violation::VersionExceeded {
             library,
@@ -1299,6 +1349,14 @@ fn push_json_violation(out: &mut String, indent: usize, violation: &Violation, c
             let _ = writeln!(
                 out,
                 "{pad}{{\"rule_id\": {}, \"kind\": \"missing_fortify\", \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(&message)
+            );
+        }
+        Violation::ForbiddenTextrel => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"forbidden_textrel\", \"message\": {}}}{comma}",
                 json_str(rule_id),
                 json_str(&message)
             );
@@ -1482,6 +1540,11 @@ const CHECK_SARIF_RULES: &[SarifRule] = &[
         name: "MissingFortify",
         short_description: "Dynamic glibc binary imports no _FORTIFY_SOURCE __*_chk symbols.",
     },
+    SarifRule {
+        id: "BC012",
+        name: "ForbiddenTextrel",
+        short_description: "Binary contains text relocations (DT_TEXTREL or DF_TEXTREL), requiring writable executable code at load time.",
+    },
 ];
 
 const DIFF_SARIF_RULES: &[SarifRule] = &[
@@ -1526,9 +1589,10 @@ fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
     out.push_str("  \"runs\": [\n");
     out.push_str("    {\n");
     push_sarif_tool(&mut out, 6, &[]);
+    out.push_str("      \"invocations\": [{\"executionSuccessful\": true}],\n");
     let _ = writeln!(
         out,
-        "      \"artifacts\": [{{\"location\": {{\"uri\": {}}}}}],\n      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}, \"has_dt_relr\": {}, \"has_fortify_symbols\": {}}}",
+        "      \"artifacts\": [{{\"location\": {{\"uri\": {}}}}}],\n      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}, \"has_dt_relr\": {}, \"has_textrel\": {}, \"has_fortify_symbols\": {}}}",
         json_str(&normalized_uri),
         json_str(path_label),
         json_str(&analysis.elf_type),
@@ -1538,6 +1602,7 @@ fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
         json_str(analysis.hardening.nx.as_str()),
         analysis.hardening.stack_canary,
         analysis.has_dt_relr,
+        analysis.has_textrel,
         analysis.has_fortify_symbols()
     );
     out.push_str("    }\n");
@@ -1546,22 +1611,35 @@ fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
     out
 }
 
-fn render_check_sarif(path_label: &str, eval: &PolicyEvaluation) -> String {
-    let items: Vec<(&'static str, String)> =
-        eval.violations.iter().map(violation_summary).collect();
-    render_sarif_envelope(path_label, CHECK_SARIF_RULES, &items)
+fn render_check_sarif_with_limit(
+    path_label: &str,
+    eval: &PolicyEvaluation,
+    symbol_limit: usize,
+) -> String {
+    let items: Vec<(&'static str, String)> = eval
+        .violations
+        .iter()
+        .map(|v| violation_summary_with_limit(v, symbol_limit))
+        .collect();
+    render_sarif_envelope(path_label, CHECK_SARIF_RULES, &items, None)
 }
 
-fn render_diff_sarif(_baseline_label: &str, candidate_label: &str, diff: &BinaryDiff) -> String {
+fn render_diff_sarif(baseline_label: &str, candidate_label: &str, diff: &BinaryDiff) -> String {
     let items: Vec<(&'static str, String)> =
         diff.regressions.iter().map(regression_summary).collect();
-    render_sarif_envelope(candidate_label, DIFF_SARIF_RULES, &items)
+    render_sarif_envelope(
+        candidate_label,
+        DIFF_SARIF_RULES,
+        &items,
+        Some(baseline_label),
+    )
 }
 
 fn render_sarif_envelope(
     artifact_uri: &str,
     rules: &[SarifRule],
     results: &[(&'static str, String)],
+    baseline_label: Option<&str>,
 ) -> String {
     let normalized_uri = normalize_sarif_uri(artifact_uri);
     let mut out = String::new();
@@ -1571,9 +1649,11 @@ fn render_sarif_envelope(
     out.push_str("  \"runs\": [\n");
     out.push_str("    {\n");
     push_sarif_tool(&mut out, 6, rules);
+    out.push_str("      \"invocations\": [{\"executionSuccessful\": true}],\n");
+    let results_comma = if baseline_label.is_some() { "," } else { "" };
     out.push_str("      \"results\": [");
     if results.is_empty() {
-        out.push_str("]\n");
+        let _ = writeln!(out, "]{results_comma}");
     } else {
         out.push('\n');
         for (i, (rule_id, msg)) in results.iter().enumerate() {
@@ -1590,7 +1670,17 @@ fn render_sarif_envelope(
                 json_str(&normalized_uri)
             );
         }
-        out.push_str("      ]\n");
+        let _ = writeln!(out, "      ]{results_comma}");
+    }
+    if let Some(baseline) = baseline_label {
+        let baseline_uri = normalize_sarif_uri(baseline);
+        let _ = writeln!(
+            out,
+            "      \"properties\": {{\"command\": \"diff\", \"baseline\": {}, \"baselineUri\": {}, \"candidate\": {}}}",
+            json_str(baseline),
+            json_str(&baseline_uri),
+            json_str(artifact_uri)
+        );
     }
     out.push_str("    }\n");
     out.push_str("  ]\n");
@@ -1618,7 +1708,7 @@ fn render_scan_github(path_label: &str, analysis: &BinaryAnalysis) -> String {
             .join(", ")
     };
     let summary = format!(
-        "{} ({}, {}); PIE={}, RELRO={}, NX={}, canary={}, fortify={}; max-versions={}; distros={}/{} compatible",
+        "{} ({}, {}); PIE={}, RELRO={}, NX={}, canary={}, fortify={}{}; max-versions={}; distros={}/{} compatible",
         analysis.elf_type,
         analysis.machine,
         if analysis.is_dynamic {
@@ -1635,6 +1725,11 @@ fn render_scan_github(path_label: &str, analysis: &BinaryAnalysis) -> String {
         } else {
             "none"
         },
+        if analysis.has_textrel {
+            ", textrel=present"
+        } else {
+            ""
+        },
         max_vers,
         ok_count,
         matrix.len()
@@ -1646,6 +1741,14 @@ fn render_scan_github(path_label: &str, analysis: &BinaryAnalysis) -> String {
         github_escape_property("bincompat scan"),
         github_escape_data(&summary)
     );
+    if analysis.has_textrel {
+        let _ = writeln!(
+            out,
+            "::warning file={file_prop},title={}::{}",
+            github_escape_property("bincompat text relocations"),
+            github_escape_data("binary contains text relocations (DT_TEXTREL/DF_TEXTREL)")
+        );
+    }
     if !incompat.is_empty() {
         let _ = writeln!(
             out,
@@ -1657,7 +1760,11 @@ fn render_scan_github(path_label: &str, analysis: &BinaryAnalysis) -> String {
     out
 }
 
-fn render_check_github(path_label: &str, eval: &PolicyEvaluation) -> String {
+fn render_check_github_with_limit(
+    path_label: &str,
+    eval: &PolicyEvaluation,
+    symbol_limit: usize,
+) -> String {
     let mut out = String::new();
     let file_prop = github_escape_property(path_label);
     if eval.passed {
@@ -1670,7 +1777,7 @@ fn render_check_github(path_label: &str, eval: &PolicyEvaluation) -> String {
         return out;
     }
     for violation in &eval.violations {
-        let (rule_id, msg) = violation_summary(violation);
+        let (rule_id, msg) = violation_summary_with_limit(violation, symbol_limit);
         let _ = writeln!(
             out,
             "::error file={file_prop},title={}::{}",
@@ -1735,7 +1842,10 @@ fn push_sarif_tool(out: &mut String, indent: usize, rules: &[SarifRule]) {
     let _ = writeln!(out, "{pad}}},");
 }
 
-fn violation_summary(violation: &Violation) -> (&'static str, String) {
+fn violation_summary_with_limit(
+    violation: &Violation,
+    symbol_limit: usize,
+) -> (&'static str, String) {
     match violation {
         Violation::VersionExceeded {
             library,
@@ -1745,7 +1855,7 @@ fn violation_summary(violation: &Violation) -> (&'static str, String) {
             max_allowed,
             symbols,
         } => {
-            let preview = format_symbol_preview(symbols, SAMPLE_SYMBOL_LIMIT);
+            let preview = format_symbol_preview(symbols, symbol_limit);
             (
                 "BC001",
                 format!(
@@ -1758,7 +1868,7 @@ fn violation_summary(violation: &Violation) -> (&'static str, String) {
             tag,
             symbols,
         } => {
-            let preview = format_symbol_preview(symbols, SAMPLE_SYMBOL_LIMIT);
+            let preview = format_symbol_preview(symbols, symbol_limit);
             (
                 "BC002",
                 format!("forbidden ABI tag {tag} required by {library} ({preview})"),
@@ -1814,6 +1924,10 @@ fn violation_summary(violation: &Violation) -> (&'static str, String) {
         Violation::MissingFortify => (
             "BC011",
             "_FORTIFY_SOURCE required, no __*_chk dynamic symbol found (compile with -O2 -D_FORTIFY_SOURCE=2)".to_string(),
+        ),
+        Violation::ForbiddenTextrel => (
+            "BC012",
+            "text relocations forbidden, found DT_TEXTREL/DF_TEXTREL (recompile objects with -fPIC/-fPIE)".to_string(),
         ),
     }
 }
@@ -1889,6 +2003,9 @@ fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     }
     if policy.forbid_rpath {
         rules.push("forbid-rpath".to_string());
+    }
+    if policy.forbid_textrel {
+        rules.push("forbid-textrel".to_string());
     }
     if policy.require_pie {
         rules.push("require-pie".to_string());
@@ -2220,8 +2337,9 @@ mod tests {
                 .iter()
                 .map(|rule| (rule.id, format!("msg for {}", rule.id)))
                 .collect();
-            let sarif = render_sarif_envelope("./build/my app.elf", rules, &items);
+            let sarif = render_sarif_envelope("./build/my app.elf", rules, &items, None);
             assert!(sarif.contains("\"uri\": \"build/my%20app.elf\""));
+            assert!(sarif.contains("\"invocations\": [{\"executionSuccessful\": true}]"));
             for (idx, rule) in rules.iter().enumerate() {
                 let expected = format!("\"ruleId\": \"{}\", \"ruleIndex\": {idx}", rule.id);
                 assert!(

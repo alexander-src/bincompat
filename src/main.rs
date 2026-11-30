@@ -6,7 +6,7 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bincompat::{
-    analyze_file, diff_analyses, render_check, render_diff, render_scan_with_options,
+    analyze_file, diff_analyses, render_check_with_options, render_diff, render_scan_with_options,
     render_targets, BincompatError, OutputFormat, Policy, Result, Version,
 };
 
@@ -44,12 +44,14 @@ CHECK OPTIONS:
   --forbid-needed <SONAME>     Fail if DT_NEEDED matches SONAME or .so prefix (repeatable)
   --allow-needed <SONAME>      Fail if any DT_NEEDED is outside allowed SONAMEs (repeatable)
   --forbid-rpath               Fail if DT_RPATH or DT_RUNPATH is present
+  --forbid-textrel             Fail if DT_TEXTREL or DF_TEXTREL text relocations are present
   --require-pie                Fail if binary is not position-independent (PIE/DSO)
   --require-relro <LEVEL>      Fail if RELRO is below LEVEL (partial or full)
   --require-nx                 Fail if PT_GNU_STACK is missing or executable
   --require-canary             Fail if no stack canary symbol reference is found
   --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  --all-symbols                Show all versioned and fortified symbols without truncation
   -q, --quiet                  Suppress stdout report when check passes (exit 0)
 
 DIFF OPTIONS:
@@ -94,12 +96,14 @@ OPTIONS:
   --forbid-needed <SONAME>     Fail if DT_NEEDED matches SONAME or .so prefix (repeatable)
   --allow-needed <SONAME>      Fail if any DT_NEEDED is outside allowed SONAMEs (repeatable)
   --forbid-rpath               Fail if DT_RPATH or DT_RUNPATH is present
+  --forbid-textrel             Fail if DT_TEXTREL or DF_TEXTREL text relocations are present
   --require-pie                Fail if binary is not position-independent (PIE/DSO)
   --require-relro <LEVEL>      Fail if RELRO is below LEVEL (partial or full)
   --require-nx                 Fail if PT_GNU_STACK is missing or executable
   --require-canary             Fail if no stack canary symbol reference is found
   --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  --all-symbols                Show all versioned and fortified symbols without truncation
   --format <FMT>               Output format: text (default), json, markdown, sarif, github
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when policy check passes (exit 0)
@@ -180,6 +184,7 @@ enum Command {
         format: OutputFormat,
         out: Option<PathBuf>,
         quiet: bool,
+        all_symbols: bool,
     },
     Diff {
         baseline: PathBuf,
@@ -247,12 +252,20 @@ fn run(args: &[String]) -> Result<u8> {
             format,
             out,
             quiet,
+            all_symbols,
         } => {
             let analysis = analyze_file(&path)?;
             let eval = policy.evaluate(&analysis);
             if !(quiet && eval.passed && out.is_none()) {
                 let label = path.display().to_string();
-                let rendered = render_check(format, &label, &analysis, &policy, &eval);
+                let rendered = render_check_with_options(
+                    format,
+                    &label,
+                    &analysis,
+                    &policy,
+                    &eval,
+                    all_symbols,
+                );
                 emit_output(&rendered, out.as_deref())?;
             }
             Ok(if eval.passed { 0 } else { 1 })
@@ -612,6 +625,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     let mut format = OutputFormat::Text;
     let mut out: Option<PathBuf> = None;
     let mut quiet = false;
+    let mut all_symbols = false;
     let mut after_sentinel = false;
     let mut idx = 0usize;
 
@@ -650,6 +664,10 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             "-q" | "--quiet" => {
                 reject_inline_value(flag, inline)?;
                 quiet = true;
+            }
+            "--all-symbols" => {
+                reject_inline_value(flag, inline)?;
+                all_symbols = true;
             }
             "--target" => {
                 let raw = take_value(args, &mut idx, "--target", inline)?;
@@ -697,6 +715,10 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             "--forbid-rpath" => {
                 reject_inline_value(flag, inline)?;
                 policy.forbid_rpath = true;
+            }
+            "--forbid-textrel" => {
+                reject_inline_value(flag, inline)?;
+                policy.forbid_textrel = true;
             }
             "--require-pie" => {
                 reject_inline_value(flag, inline)?;
@@ -757,7 +779,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     })?;
     if policy.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "check requires at least one constraint (--target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, or --require-hardening)"
+            "check requires at least one constraint (--target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, or --require-hardening)"
                 .to_string(),
         ));
     }
@@ -767,5 +789,6 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         format,
         out,
         quiet,
+        all_symbols,
     })
 }

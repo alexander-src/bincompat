@@ -1565,3 +1565,350 @@ fn resolves_extended_e_shnum_from_section_zero_sh_size() {
         assert_eq!(report.abi_tags.len(), 1);
     }
 }
+
+#[test]
+fn detects_dt_textrel_and_df_textrel_and_enforces_forbid_textrel_policy() {
+    let build_textrel_elf = |le: bool, with_dt_textrel: bool, dt_flags: u64| -> Vec<u8> {
+        let mut dynstr = StrTab::new();
+        let s_libc = dynstr.push("libc.so.6");
+
+        let mut dynamic = Vec::new();
+        put_i64(&mut dynamic, 1, le); // DT_NEEDED
+        put_u64(&mut dynamic, u64::from(s_libc), le);
+        if with_dt_textrel {
+            put_i64(&mut dynamic, 22, le); // DT_TEXTREL
+            put_u64(&mut dynamic, 0, le);
+        }
+        if dt_flags != 0 {
+            put_i64(&mut dynamic, 30, le); // DT_FLAGS
+            put_u64(&mut dynamic, dt_flags, le);
+        }
+        put_i64(&mut dynamic, 0, le); // DT_NULL
+        put_u64(&mut dynamic, 0, le);
+
+        let mut elf = vec![0u8; 64 + 56];
+        let dynstr_off = elf.len() as u64;
+        elf.extend_from_slice(&dynstr.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynamic_off = elf.len() as u64;
+        elf.extend_from_slice(&dynamic);
+
+        let shoff = elf.len() as u64;
+        push_shdr(&mut elf, le, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, le, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+        push_shdr(&mut elf, le, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, if le { 1 } else { 2 }, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3, le); // ET_DYN
+        put_u16(&mut ehdr, 62, le);
+        put_u32(&mut ehdr, 1, le);
+        put_u64(&mut ehdr, 0x1000, le);
+        put_u64(&mut ehdr, 64, le);
+        put_u64(&mut ehdr, shoff, le);
+        put_u32(&mut ehdr, 0, le);
+        put_u16(&mut ehdr, 64, le);
+        put_u16(&mut ehdr, 56, le);
+        put_u16(&mut ehdr, 1, le);
+        put_u16(&mut ehdr, 64, le);
+        put_u16(&mut ehdr, 3, le);
+        put_u16(&mut ehdr, 0, le);
+        elf[0..64].copy_from_slice(&ehdr);
+
+        // PT_GNU_RELRO
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, 0x6474_e552, le);
+        put_u32(&mut ph, 4, le);
+        put_u64(&mut ph, 0, le);
+        put_u64(&mut ph, 0, le);
+        put_u64(&mut ph, 0, le);
+        put_u64(&mut ph, 0, le);
+        put_u64(&mut ph, 0, le);
+        put_u64(&mut ph, 8, le);
+        elf[64..120].copy_from_slice(&ph);
+        elf
+    };
+
+    let policy = Policy {
+        forbid_textrel: true,
+        ..Policy::default()
+    };
+    assert!(!policy.is_empty());
+
+    for le in [true, false] {
+        let clean = analyze_bytes(&build_textrel_elf(le, false, 0)).unwrap();
+        assert!(!clean.has_textrel);
+        assert!(policy.evaluate(&clean).passed);
+
+        let via_dt_textrel = analyze_bytes(&build_textrel_elf(le, true, 0)).unwrap();
+        assert!(via_dt_textrel.has_textrel);
+        let eval_tag = policy.evaluate(&via_dt_textrel);
+        assert!(!eval_tag.passed);
+        assert_eq!(eval_tag.violations, vec![Violation::ForbiddenTextrel]);
+
+        let via_df_textrel = analyze_bytes(&build_textrel_elf(le, false, 0x4)).unwrap();
+        assert!(via_df_textrel.has_textrel);
+        assert_eq!(via_df_textrel.dt_flags, 0x4);
+        let eval_flag = policy.evaluate(&via_df_textrel);
+        assert!(!eval_flag.passed);
+        assert_eq!(eval_flag.violations, vec![Violation::ForbiddenTextrel]);
+
+        // DF_TEXTREL (0x4) | DF_BIND_NOW (0x8) preserves full RELRO detection too
+        let combined = analyze_bytes(&build_textrel_elf(le, false, 0x4 | 0x8)).unwrap();
+        assert!(combined.has_textrel);
+        assert_eq!(combined.hardening.relro, RelroStatus::Full);
+    }
+}
+
+#[test]
+fn streaming_analyze_file_matches_analyze_bytes_across_valid_corrupt_and_large_padded_elfs() {
+    let dir = std::env::temp_dir().join(format!("bincompat_stream_io_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Valid fixtures: LE, BE, static, symtab-canary (forces SHT_SYMTAB read), dynsym-canary
+    let symtab_canary = build_synthetic_hardening_elf(SyntheticHardeningOpts {
+        le: true,
+        e_type: 3,
+        has_interp: true,
+        has_gnu_relro: true,
+        gnu_stack_flags: Some(0x6),
+        dt_bind_now: true,
+        dt_flags: 0,
+        dt_flags_1: 0,
+        canary_in_dynsym: false,
+        canary_in_symtab: true,
+    });
+    let dynsym_canary = build_synthetic_hardening_elf(SyntheticHardeningOpts {
+        le: false,
+        e_type: 3,
+        has_interp: true,
+        has_gnu_relro: true,
+        gnu_stack_flags: Some(0x6),
+        dt_bind_now: false,
+        dt_flags: 0x8,
+        dt_flags_1: 0x0800_0000,
+        canary_in_dynsym: true,
+        canary_in_symtab: false,
+    });
+
+    // 2. Multi-MiB padded ELF64 where a 4 MiB SHT_PROGBITS .text payload sits untouched
+    let large_padded = {
+        let mut dynstr = StrTab::new();
+        let s_libc = dynstr.push("libc.so.6");
+        let s_tag = dynstr.push("GLIBC_2.34");
+        let s_sym = dynstr.push("pthread_create");
+
+        let mut dynamic = Vec::new();
+        put_i64(&mut dynamic, 1, true); // DT_NEEDED
+        put_u64(&mut dynamic, u64::from(s_libc), true);
+        put_i64(&mut dynamic, 0x6fff_fffb, true); // DT_FLAGS_1
+        put_u64(&mut dynamic, 0x0800_0001, true); // DF_1_PIE | DF_1_NOW
+        put_i64(&mut dynamic, 0, true);
+        put_u64(&mut dynamic, 0, true);
+
+        let mut dynsym = Vec::new();
+        let mut versym = Vec::new();
+        // Null symbol
+        dynsym.extend_from_slice(&[0u8; 24]);
+        put_u16(&mut versym, 0, true);
+        // pthread_create@GLIBC_2.34
+        put_u32(&mut dynsym, s_sym, true);
+        dynsym.push((1 << 4) | 2);
+        dynsym.push(0);
+        put_u16(&mut dynsym, 0, true);
+        put_u64(&mut dynsym, 0, true);
+        put_u64(&mut dynsym, 0, true);
+        put_u16(&mut versym, 2, true);
+
+        let mut verneed = Vec::new();
+        put_u16(&mut verneed, 1, true);
+        put_u16(&mut verneed, 1, true);
+        put_u32(&mut verneed, s_libc, true);
+        put_u32(&mut verneed, 16, true);
+        put_u32(&mut verneed, 0, true);
+        put_u32(&mut verneed, 0, true);
+        put_u16(&mut verneed, 0, true);
+        put_u16(&mut verneed, 2, true);
+        put_u32(&mut verneed, s_tag, true);
+        put_u32(&mut verneed, 0, true);
+
+        let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+        let payload_len = 4 * 1024 * 1024usize;
+        let mut elf = vec![0u8; 64 + 3 * 56];
+        let interp_off = elf.len() as u64;
+        elf.extend_from_slice(interp);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        // Huge 4 MiB .text payload (SHT_PROGBITS) that streaming I/O skips entirely
+        let text_off = elf.len() as u64;
+        elf.resize(elf.len() + payload_len, 0x90);
+
+        let dynstr_off = elf.len() as u64;
+        elf.extend_from_slice(&dynstr.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynamic_off = elf.len() as u64;
+        elf.extend_from_slice(&dynamic);
+        let dynsym_off = elf.len() as u64;
+        elf.extend_from_slice(&dynsym);
+        let versym_off = elf.len() as u64;
+        elf.extend_from_slice(&versym);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let verneed_off = elf.len() as u64;
+        elf.extend_from_slice(&verneed);
+
+        let shoff = elf.len() as u64;
+        push_shdr(&mut elf, true, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, true, 1, text_off, payload_len as u64, 0, 0); // SHT_PROGBITS .text
+        push_shdr(
+            &mut elf,
+            true,
+            3,
+            dynstr_off,
+            dynstr.bytes.len() as u64,
+            0,
+            0,
+        );
+        push_shdr(&mut elf, true, 6, dynamic_off, dynamic.len() as u64, 2, 16);
+        push_shdr(&mut elf, true, 11, dynsym_off, dynsym.len() as u64, 2, 24);
+        push_shdr(
+            &mut elf,
+            true,
+            0x6fff_ffff,
+            versym_off,
+            versym.len() as u64,
+            4,
+            2,
+        );
+        push_shdr(
+            &mut elf,
+            true,
+            0x6fff_fffe,
+            verneed_off,
+            verneed.len() as u64,
+            2,
+            0,
+        );
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3, true);
+        put_u16(&mut ehdr, 62, true);
+        put_u32(&mut ehdr, 1, true);
+        put_u64(&mut ehdr, 0x1000, true);
+        put_u64(&mut ehdr, 64, true);
+        put_u64(&mut ehdr, shoff, true);
+        put_u32(&mut ehdr, 0, true);
+        put_u16(&mut ehdr, 64, true);
+        put_u16(&mut ehdr, 56, true);
+        put_u16(&mut ehdr, 3, true);
+        put_u16(&mut ehdr, 64, true);
+        put_u16(&mut ehdr, 7, true);
+        put_u16(&mut ehdr, 0, true);
+        elf[0..64].copy_from_slice(&ehdr);
+
+        let mut write_phdr = |slot: usize, p_type: u32, p_flags: u32, off: u64, filesz: u64| {
+            let mut ph = Vec::with_capacity(56);
+            put_u32(&mut ph, p_type, true);
+            put_u32(&mut ph, p_flags, true);
+            put_u64(&mut ph, off, true);
+            put_u64(&mut ph, 0, true);
+            put_u64(&mut ph, 0, true);
+            put_u64(&mut ph, filesz, true);
+            put_u64(&mut ph, filesz, true);
+            put_u64(&mut ph, 8, true);
+            let start = 64 + slot * 56;
+            elf[start..start + 56].copy_from_slice(&ph);
+        };
+        write_phdr(0, 3, 4, interp_off, interp.len() as u64);
+        write_phdr(1, 0x6474_e552, 4, 0, 0);
+        write_phdr(2, 0x6474_e551, 6, 0, 0);
+        elf
+    };
+    assert!(large_padded.len() >= 4 * 1024 * 1024);
+
+    let valid_cases: [(&str, Vec<u8>); 5] = [
+        ("dyn_le.elf", build_synthetic_dynamic_elf(true)),
+        ("dyn_be.elf", build_synthetic_dynamic_elf(false)),
+        ("symtab_canary.elf", symtab_canary),
+        ("dynsym_canary.elf", dynsym_canary),
+        ("large_4mib.elf", large_padded),
+    ];
+    for (name, bytes) in &valid_cases {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        let from_bytes = analyze_bytes(bytes).unwrap();
+        let from_file = analyze_file(&path).unwrap();
+        assert_eq!(
+            from_file, from_bytes,
+            "analyze_file diverged from analyze_bytes on {name}"
+        );
+    }
+
+    // 3. Corrupt fixtures (including huge u64::MAX section/phdr sizes that must reject before allocating)
+    let base = build_synthetic_dynamic_elf(true);
+    let shoff = u64::from_le_bytes(base[40..48].try_into().unwrap()) as usize;
+
+    let mut huge_dyn_size = base.clone();
+    // Section 2 is SHT_DYNAMIC; set sh_size to u64::MAX - 16
+    huge_dyn_size[shoff + 2 * 64 + 32..shoff + 2 * 64 + 40]
+        .copy_from_slice(&(u64::MAX - 16).to_le_bytes());
+
+    let mut huge_shnum = base.clone();
+    huge_shnum[60..62].copy_from_slice(&0u16.to_le_bytes());
+    huge_shnum[shoff + 32..shoff + 40].copy_from_slice(&1_000_000_000u64.to_le_bytes());
+
+    let mut huge_interp = base.clone();
+    // Phdr 0 is PT_INTERP at offset 64; p_filesz is at +32
+    huge_interp[64 + 32..64 + 40].copy_from_slice(&(1u64 << 50).to_le_bytes());
+
+    let mut bad_magic = base.clone();
+    bad_magic[0] = 0;
+
+    let mut elf32 = base.clone();
+    elf32[4] = 1;
+
+    let mut bad_endian = base.clone();
+    bad_endian[5] = 9;
+
+    let mut bad_dyn_entsize = base.clone();
+    bad_dyn_entsize[shoff + 2 * 64 + 56..shoff + 2 * 64 + 64].copy_from_slice(&24u64.to_le_bytes());
+
+    let corrupt_cases: [(&str, Vec<u8>); 9] = [
+        ("empty.elf", Vec::new()),
+        ("short.elf", base[..32].to_vec()),
+        ("bad_magic.elf", bad_magic),
+        ("elf32.elf", elf32),
+        ("bad_endian.elf", bad_endian),
+        ("huge_dyn_size.elf", huge_dyn_size),
+        ("huge_shnum.elf", huge_shnum),
+        ("huge_interp.elf", huge_interp),
+        ("bad_dyn_entsize.elf", bad_dyn_entsize),
+    ];
+    for (name, bytes) in &corrupt_cases {
+        let path = dir.join(name);
+        fs::write(&path, bytes).unwrap();
+        let err_bytes = analyze_bytes(bytes).unwrap_err();
+        let err_file = analyze_file(&path).unwrap_err();
+        assert_eq!(
+            std::mem::discriminant(&err_file),
+            std::mem::discriminant(&err_bytes),
+            "error variant mismatch on {name}: file={err_file:?} vs bytes={err_bytes:?}"
+        );
+        assert_eq!(
+            err_file.to_string(),
+            err_bytes.to_string(),
+            "error message mismatch on {name}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

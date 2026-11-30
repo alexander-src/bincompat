@@ -2,8 +2,8 @@ use std::fs;
 use std::process::Command;
 
 use bincompat::{
-    analyze_bytes, diff_analyses, evaluate_distro_matrix, render_check, render_diff, render_scan,
-    DiffRegression, OutputFormat, Policy, Version, Violation,
+    analyze_bytes, diff_analyses, evaluate_distro_matrix, render_check, render_check_with_options,
+    render_diff, render_scan, DiffRegression, OutputFormat, Policy, Version, Violation,
 };
 
 struct StrTab {
@@ -2551,6 +2551,680 @@ fn cli_and_library_github_format_annotations_and_escaping() {
     let cli_targets_str = String::from_utf8(cli_targets.stdout).unwrap();
     assert!(cli_targets_str.starts_with("::notice title=bincompat targets::"));
     assert!(cli_targets_str.contains("rhel-8"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+fn build_rich_elf(
+    rpath: Option<&str>,
+    runpath: Option<&str>,
+    with_dt_relr_tag: bool,
+    with_glibc_abi_dt_relr: bool,
+    with_dt_textrel: bool,
+    with_df_textrel: bool,
+    extra_dynsyms: &[&str],
+) -> Vec<u8> {
+    let mut dynstr = StrTab::new();
+    let s_libc = dynstr.push("libc.so.6");
+    let s_rpath = rpath.map(|s| dynstr.push(s));
+    let s_runpath = runpath.map(|s| dynstr.push(s));
+    let s_glibc_tag = dynstr.push("GLIBC_2.28");
+    let s_relr_tag = with_glibc_abi_dt_relr.then(|| dynstr.push("GLIBC_ABI_DT_RELR"));
+    let s_base_sym = dynstr.push("fcntl64");
+    let s_canary = dynstr.push("__stack_chk_fail");
+    let extra_offs: Vec<u32> = extra_dynsyms.iter().map(|s| dynstr.push(s)).collect();
+
+    let mut dynamic = Vec::new();
+    put_i64(&mut dynamic, 1); // DT_NEEDED
+    put_u64(&mut dynamic, u64::from(s_libc));
+    if let Some(off) = s_rpath {
+        put_i64(&mut dynamic, 15); // DT_RPATH
+        put_u64(&mut dynamic, u64::from(off));
+    }
+    if let Some(off) = s_runpath {
+        put_i64(&mut dynamic, 29); // DT_RUNPATH
+        put_u64(&mut dynamic, u64::from(off));
+    }
+    if with_dt_textrel {
+        put_i64(&mut dynamic, 22); // DT_TEXTREL
+        put_u64(&mut dynamic, 0);
+    }
+    if with_df_textrel {
+        put_i64(&mut dynamic, 30); // DT_FLAGS
+        put_u64(&mut dynamic, 0x4); // DF_TEXTREL
+    }
+    if with_dt_relr_tag {
+        put_i64(&mut dynamic, 36); // DT_RELR
+        put_u64(&mut dynamic, 0x2000);
+        put_i64(&mut dynamic, 35); // DT_RELRSZ
+        put_u64(&mut dynamic, 16);
+    }
+    put_i64(&mut dynamic, 0x6fff_fffb); // DT_FLAGS_1
+    put_u64(&mut dynamic, 0x0800_0001); // DF_1_PIE | DF_1_NOW
+    put_i64(&mut dynamic, 0);
+    put_u64(&mut dynamic, 0);
+
+    let push_sym = |buf: &mut Vec<u8>, name: u32| {
+        put_u32(buf, name);
+        buf.push((1 << 4) | 2);
+        buf.push(0);
+        put_u16(buf, 0);
+        put_u64(buf, 0);
+        put_u64(buf, 0);
+    };
+
+    let mut dynsym = Vec::new();
+    let mut versym = Vec::new();
+    dynsym.extend_from_slice(&[0u8; 24]);
+    put_u16(&mut versym, 0);
+    push_sym(&mut dynsym, s_base_sym);
+    put_u16(&mut versym, 2);
+    push_sym(&mut dynsym, s_canary);
+    put_u16(&mut versym, 2);
+    for off in extra_offs {
+        push_sym(&mut dynsym, off);
+        put_u16(&mut versym, 2);
+    }
+
+    let mut verneed = Vec::new();
+    let vn_cnt = if s_relr_tag.is_some() { 2u16 } else { 1u16 };
+    put_u16(&mut verneed, 1);
+    put_u16(&mut verneed, vn_cnt);
+    put_u32(&mut verneed, s_libc);
+    put_u32(&mut verneed, 16);
+    put_u32(&mut verneed, 0);
+    put_u32(&mut verneed, 0);
+    put_u16(&mut verneed, 0);
+    put_u16(&mut verneed, 2);
+    put_u32(&mut verneed, s_glibc_tag);
+    put_u32(&mut verneed, if s_relr_tag.is_some() { 16 } else { 0 });
+    if let Some(relr_off) = s_relr_tag {
+        put_u32(&mut verneed, 0);
+        put_u16(&mut verneed, 0);
+        put_u16(&mut verneed, 3);
+        put_u32(&mut verneed, relr_off);
+        put_u32(&mut verneed, 0);
+    }
+
+    let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+    let mut elf = vec![0u8; 64 + 3 * 56];
+    let interp_off = elf.len() as u64;
+    elf.extend_from_slice(interp);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynstr_off = elf.len() as u64;
+    elf.extend_from_slice(&dynstr.bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynamic_off = elf.len() as u64;
+    elf.extend_from_slice(&dynamic);
+    let dynsym_off = elf.len() as u64;
+    elf.extend_from_slice(&dynsym);
+    let versym_off = elf.len() as u64;
+    elf.extend_from_slice(&versym);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let verneed_off = elf.len() as u64;
+    elf.extend_from_slice(&verneed);
+
+    let shoff = elf.len() as u64;
+    push_shdr(&mut elf, 0, 0, 0, 0, 0);
+    push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+    push_shdr(&mut elf, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+    push_shdr(&mut elf, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+    push_shdr(&mut elf, 0x6fff_ffff, versym_off, versym.len() as u64, 3, 2);
+    push_shdr(
+        &mut elf,
+        0x6fff_fffe,
+        verneed_off,
+        verneed.len() as u64,
+        1,
+        0,
+    );
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3);
+    put_u16(&mut ehdr, 62);
+    put_u32(&mut ehdr, 1);
+    put_u64(&mut ehdr, 0x1000);
+    put_u64(&mut ehdr, 64);
+    put_u64(&mut ehdr, shoff);
+    put_u32(&mut ehdr, 0);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 56);
+    put_u16(&mut ehdr, 3);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 6);
+    put_u16(&mut ehdr, 0);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    let mut write_phdr = |slot: usize, p_type: u32, p_flags: u32, off: u64, filesz: u64| {
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, p_type);
+        put_u32(&mut ph, p_flags);
+        put_u64(&mut ph, off);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, filesz);
+        put_u64(&mut ph, filesz);
+        put_u64(&mut ph, 8);
+        let start = 64 + slot * 56;
+        elf[start..start + 56].copy_from_slice(&ph);
+    };
+    write_phdr(0, 3, 4, interp_off, interp.len() as u64);
+    write_phdr(1, 0x6474_e552, 4, 0, 0);
+    write_phdr(2, 0x6474_e551, 6, 0, 0);
+    elf
+}
+
+#[test]
+fn textrel_policy_and_scan_outputs_across_all_five_formats_and_cli() {
+    let clean_bytes = build_rich_elf(None, None, false, false, false, false, &[]);
+    let textrel_bytes = build_rich_elf(None, None, false, false, true, false, &[]);
+    let df_textrel_bytes = build_rich_elf(None, None, false, false, false, true, &[]);
+
+    let clean = analyze_bytes(&clean_bytes).unwrap();
+    let textrel = analyze_bytes(&textrel_bytes).unwrap();
+    let df_textrel = analyze_bytes(&df_textrel_bytes).unwrap();
+    assert!(!clean.has_textrel);
+    assert!(textrel.has_textrel);
+    assert!(df_textrel.has_textrel);
+
+    // Scan formats surface has_textrel cleanly across all 5 formats
+    let scan_text = render_scan(OutputFormat::Text, "app.elf", &textrel);
+    assert!(scan_text.contains("textrel       : present (DT_TEXTREL/DF_TEXTREL)"));
+    assert!(!render_scan(OutputFormat::Text, "app.elf", &clean).contains("textrel"));
+
+    let scan_json = render_scan(OutputFormat::Json, "app.elf", &textrel);
+    assert_valid_json(&scan_json);
+    assert!(scan_json.contains("\"has_textrel\": true"));
+    let clean_scan_json = render_scan(OutputFormat::Json, "app.elf", &clean);
+    assert_valid_json(&clean_scan_json);
+    assert!(clean_scan_json.contains("\"has_textrel\": false"));
+
+    let scan_md = render_scan(OutputFormat::Markdown, "app.elf", &textrel);
+    assert!(scan_md.contains("| Textrel | present (`DT_TEXTREL`/`DF_TEXTREL`) |"));
+
+    let scan_sarif = render_scan(OutputFormat::Sarif, "app.elf", &textrel);
+    assert_valid_json(&scan_sarif);
+    assert!(scan_sarif.contains("\"has_textrel\": true"));
+    assert!(scan_sarif.contains("\"invocations\": [{\"executionSuccessful\": true}]"));
+
+    let scan_gh = render_scan(OutputFormat::Github, "app.elf", &textrel);
+    assert!(scan_gh.contains("textrel=present"));
+    assert!(scan_gh.contains("::warning file=app.elf,title=bincompat text relocations::"));
+
+    // Policy --forbid-textrel -> BC012 across all 5 formats
+    let policy = Policy {
+        forbid_textrel: true,
+        ..Policy::default()
+    };
+    assert!(policy.evaluate(&clean).passed);
+    let eval = policy.evaluate(&df_textrel);
+    assert!(!eval.passed);
+    assert_eq!(eval.violations, vec![Violation::ForbiddenTextrel]);
+
+    let check_text = render_check(OutputFormat::Text, "app.elf", &df_textrel, &policy, &eval);
+    assert!(check_text.contains("Policy Status: FAIL (rules: forbid-textrel, violations: 1)"));
+    assert!(check_text.contains("[HARDENING] text relocations forbidden"));
+
+    let check_json = render_check(OutputFormat::Json, "app.elf", &df_textrel, &policy, &eval);
+    assert_valid_json(&check_json);
+    assert!(check_json.contains("\"rule_id\": \"BC012\""));
+    assert!(check_json.contains("\"kind\": \"forbidden_textrel\""));
+    assert!(check_json.contains("\"has_textrel\": true"));
+
+    let check_md = render_check(
+        OutputFormat::Markdown,
+        "app.elf",
+        &df_textrel,
+        &policy,
+        &eval,
+    );
+    assert!(check_md.contains("| `BC012` |"));
+    assert!(check_md.contains("`forbid-textrel`"));
+
+    let check_sarif = render_check(OutputFormat::Sarif, "app.elf", &df_textrel, &policy, &eval);
+    assert_valid_json(&check_sarif);
+    assert!(check_sarif.contains("\"invocations\": [{\"executionSuccessful\": true}]"));
+    assert!(check_sarif.contains("\"id\": \"BC012\", \"name\": \"ForbiddenTextrel\""));
+    assert!(check_sarif.contains("\"ruleId\": \"BC012\", \"ruleIndex\": 11"));
+
+    let check_gh = render_check(OutputFormat::Github, "app.elf", &df_textrel, &policy, &eval);
+    assert!(check_gh.contains("::error file=app.elf,title=bincompat BC012::"));
+
+    // CLI end-to-end --forbid-textrel
+    let dir = std::env::temp_dir().join(format!("bincompat_textrel_cli_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let clean_path = dir.join("clean.elf");
+    let textrel_path = dir.join("textrel.elf");
+    fs::write(&clean_path, &clean_bytes).unwrap();
+    fs::write(&textrel_path, &textrel_bytes).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let cli_pass = Command::new(bin)
+        .args(["check", "--forbid-textrel"])
+        .arg(&clean_path)
+        .output()
+        .unwrap();
+    assert_eq!(cli_pass.status.code(), Some(0));
+
+    let cli_fail = Command::new(bin)
+        .args(["check", "--forbid-textrel", "--format=sarif"])
+        .arg(&textrel_path)
+        .output()
+        .unwrap();
+    assert_eq!(cli_fail.status.code(), Some(1));
+    let cli_sarif = String::from_utf8(cli_fail.stdout).unwrap();
+    assert_valid_json(&cli_sarif);
+    assert!(cli_sarif.contains("\"ruleId\": \"BC012\", \"ruleIndex\": 11"));
+
+    let check_help = Command::new(bin)
+        .args(["check", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(check_help.status.code(), Some(0));
+    let help_str = String::from_utf8(check_help.stdout).unwrap();
+    assert!(help_str.contains("--forbid-textrel"));
+    assert!(help_str.contains("--all-symbols"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn diff_detects_dt_relr_fortify_textrel_and_empty_cwd_search_paths() {
+    // 1. DT_RELR dynamic tag without GLIBC_ABI_DT_RELR (and no duplicate when both are present)
+    let base = analyze_bytes(&build_rich_elf(
+        None,
+        None,
+        false,
+        false,
+        false,
+        false,
+        &["__memcpy_chk"],
+    ))
+    .unwrap();
+    let dt_relr_only = analyze_bytes(&build_rich_elf(
+        None,
+        None,
+        true,
+        false,
+        false,
+        false,
+        &["__memcpy_chk"],
+    ))
+    .unwrap();
+    let dt_relr_and_tag = analyze_bytes(&build_rich_elf(
+        None,
+        None,
+        true,
+        true,
+        false,
+        false,
+        &["__memcpy_chk"],
+    ))
+    .unwrap();
+
+    let diff_relr_only = diff_analyses(&base, &dt_relr_only);
+    assert!(!diff_relr_only.passed);
+    assert_eq!(
+        diff_relr_only.regressions,
+        vec![DiffRegression::AddedAbiTag {
+            library: "SHT_DYNAMIC".to_string(),
+            tag: "DT_RELR".to_string(),
+            symbols: Vec::new(),
+        }]
+    );
+    let rev_relr_only = diff_analyses(&dt_relr_only, &base);
+    assert!(rev_relr_only.passed);
+    assert_eq!(
+        rev_relr_only.improvements.removed_abi_tags,
+        vec![("SHT_DYNAMIC".to_string(), "DT_RELR".to_string())]
+    );
+
+    let diff_both_relr = diff_analyses(&base, &dt_relr_and_tag);
+    assert!(!diff_both_relr.passed);
+    assert_eq!(
+        diff_both_relr.regressions.len(),
+        1,
+        "must not emit duplicate DT_RELR when GLIBC_ABI_DT_RELR is already reported: {:?}",
+        diff_both_relr.regressions
+    );
+    assert!(matches!(
+        &diff_both_relr.regressions[0],
+        DiffRegression::AddedAbiTag { tag, .. } if tag == "GLIBC_ABI_DT_RELR"
+    ));
+    let rev_both_relr = diff_analyses(&dt_relr_and_tag, &base);
+    assert!(rev_both_relr.passed);
+    assert_eq!(rev_both_relr.improvements.removed_abi_tags.len(), 1);
+    assert_eq!(
+        rev_both_relr.improvements.removed_abi_tags[0].1,
+        "GLIBC_ABI_DT_RELR"
+    );
+
+    // 2. Fortify loss and textrel addition (plus reverse improvements)
+    let regressed_hardening =
+        analyze_bytes(&build_rich_elf(None, None, false, false, true, false, &[])).unwrap();
+    let diff_hardening = diff_analyses(&base, &regressed_hardening);
+    assert!(!diff_hardening.passed);
+    assert!(diff_hardening
+        .regressions
+        .contains(&DiffRegression::HardeningRegressed {
+            control: "fortify".to_string(),
+            baseline: "present".to_string(),
+            candidate: "absent".to_string(),
+        }));
+    assert!(diff_hardening
+        .regressions
+        .contains(&DiffRegression::HardeningRegressed {
+            control: "textrel".to_string(),
+            baseline: "absent".to_string(),
+            candidate: "present".to_string(),
+        }));
+
+    let rev_hardening = diff_analyses(&regressed_hardening, &base);
+    assert!(rev_hardening.passed);
+    assert!(rev_hardening.improvements.hardening_improved.contains(&(
+        "fortify".to_string(),
+        "absent".to_string(),
+        "present".to_string()
+    )));
+    assert!(rev_hardening.improvements.hardening_improved.contains(&(
+        "textrel".to_string(),
+        "present".to_string(),
+        "absent".to_string()
+    )));
+
+    // 3. Empty-colon CWD segments and multi-entry splits in DT_RPATH / DT_RUNPATH
+    let rp_origin = analyze_bytes(&build_rich_elf(
+        None,
+        Some("$ORIGIN/lib"),
+        false,
+        false,
+        false,
+        false,
+        &[],
+    ))
+    .unwrap();
+    let rp_leading_colon = analyze_bytes(&build_rich_elf(
+        None,
+        Some(":$ORIGIN/lib"),
+        false,
+        false,
+        false,
+        false,
+        &[],
+    ))
+    .unwrap();
+    let rp_trailing_colon = analyze_bytes(&build_rich_elf(
+        None,
+        Some("$ORIGIN/lib:"),
+        false,
+        false,
+        false,
+        false,
+        &[],
+    ))
+    .unwrap();
+    let rp_double_colon = analyze_bytes(&build_rich_elf(
+        None,
+        Some("$ORIGIN/lib::/opt/lib"),
+        false,
+        false,
+        false,
+        false,
+        &[],
+    ))
+    .unwrap();
+    let rp_empty_rpath = analyze_bytes(&build_rich_elf(
+        Some(""),
+        None,
+        false,
+        false,
+        false,
+        false,
+        &[],
+    ))
+    .unwrap();
+    let rp_none =
+        analyze_bytes(&build_rich_elf(None, None, false, false, false, false, &[])).unwrap();
+    let rp_multi = analyze_bytes(&build_rich_elf(
+        None,
+        Some("/opt/a:/opt/b"),
+        false,
+        false,
+        false,
+        false,
+        &[],
+    ))
+    .unwrap();
+
+    for cand in [&rp_leading_colon, &rp_trailing_colon] {
+        let d = diff_analyses(&rp_origin, cand);
+        assert!(!d.passed);
+        assert_eq!(
+            d.regressions,
+            vec![DiffRegression::AddedRpath {
+                kind: "DT_RUNPATH".to_string(),
+                value: "(empty/CWD)".to_string(),
+            }]
+        );
+    }
+
+    let d_double = diff_analyses(&rp_origin, &rp_double_colon);
+    assert!(!d_double.passed);
+    assert_eq!(
+        d_double.regressions,
+        vec![
+            DiffRegression::AddedRpath {
+                kind: "DT_RUNPATH".to_string(),
+                value: "(empty/CWD)".to_string(),
+            },
+            DiffRegression::AddedRpath {
+                kind: "DT_RUNPATH".to_string(),
+                value: "/opt/lib".to_string(),
+            },
+        ]
+    );
+
+    let d_empty = diff_analyses(&rp_none, &rp_empty_rpath);
+    assert!(!d_empty.passed);
+    assert_eq!(
+        d_empty.regressions,
+        vec![DiffRegression::AddedRpath {
+            kind: "DT_RPATH".to_string(),
+            value: "(empty/CWD)".to_string(),
+        }]
+    );
+
+    // Removing leading colon is reported as an improvement
+    let d_removed_cwd = diff_analyses(&rp_leading_colon, &rp_origin);
+    assert!(d_removed_cwd.passed);
+    assert_eq!(
+        d_removed_cwd.improvements.removed_rpath,
+        vec![("DT_RUNPATH".to_string(), "(empty/CWD)".to_string())]
+    );
+
+    // (None, Some("/opt/a:/opt/b")) splits per entry consistently, and reverse removes both
+    let d_multi_add = diff_analyses(&rp_none, &rp_multi);
+    assert!(!d_multi_add.passed);
+    assert_eq!(
+        d_multi_add.regressions,
+        vec![
+            DiffRegression::AddedRpath {
+                kind: "DT_RUNPATH".to_string(),
+                value: "/opt/a".to_string(),
+            },
+            DiffRegression::AddedRpath {
+                kind: "DT_RUNPATH".to_string(),
+                value: "/opt/b".to_string(),
+            },
+        ]
+    );
+    let d_multi_remove = diff_analyses(&rp_multi, &rp_none);
+    assert!(d_multi_remove.passed);
+    assert_eq!(
+        d_multi_remove.improvements.removed_rpath,
+        vec![
+            ("DT_RUNPATH".to_string(), "/opt/a".to_string()),
+            ("DT_RUNPATH".to_string(), "/opt/b".to_string()),
+        ]
+    );
+}
+
+#[test]
+fn sarif_invocations_diff_baseline_property_and_check_all_symbols() {
+    let many_syms = [
+        "__fort01_chk",
+        "__fort02_chk",
+        "__fort03_chk",
+        "__fort04_chk",
+        "__fort05_chk",
+        "__fort06_chk",
+        "__fort07_chk",
+        "__fort08_chk",
+        "sym_01",
+        "sym_02",
+        "sym_03",
+        "sym_04",
+        "sym_05",
+        "sym_06",
+        "sym_07",
+        "sym_08",
+    ];
+    let many_bytes = build_many_symbols_elf("GLIBC_2.36", &many_syms);
+    let many_analysis = analyze_bytes(&many_bytes).unwrap();
+    let base_bytes = build_rich_elf(None, None, false, false, false, false, &[]);
+    let base_analysis = analyze_bytes(&base_bytes).unwrap();
+
+    // 1. SARIF invocations & diff baseline properties across pass and fail paths
+    let scan_sarif = render_scan(OutputFormat::Sarif, "./build/app.elf", &base_analysis);
+    assert_valid_json(&scan_sarif);
+    assert!(scan_sarif.contains("\"invocations\": [{\"executionSuccessful\": true}]"));
+
+    let mut rhel8 = Policy::default();
+    rhel8.apply_distro_target("rhel-8").unwrap();
+
+    let pass_eval = rhel8.evaluate(&base_analysis);
+    let check_pass_sarif = render_check(
+        OutputFormat::Sarif,
+        "./build/app.elf",
+        &base_analysis,
+        &rhel8,
+        &pass_eval,
+    );
+    assert_valid_json(&check_pass_sarif);
+    assert!(check_pass_sarif.contains("\"invocations\": [{\"executionSuccessful\": true}]"));
+    assert!(check_pass_sarif.contains("\"results\": []"));
+
+    let fail_eval = rhel8.evaluate(&many_analysis);
+    let check_fail_sarif = render_check(
+        OutputFormat::Sarif,
+        "./build/app.elf",
+        &many_analysis,
+        &rhel8,
+        &fail_eval,
+    );
+    assert_valid_json(&check_fail_sarif);
+    assert!(check_fail_sarif.contains("\"invocations\": [{\"executionSuccessful\": true}]"));
+
+    let diff_pass = diff_analyses(&base_analysis, &base_analysis);
+    let diff_pass_sarif = render_diff(
+        OutputFormat::Sarif,
+        "./releases/v1/my app.elf",
+        "./releases/v2/my app.elf",
+        &diff_pass,
+    );
+    assert_valid_json(&diff_pass_sarif);
+    assert!(diff_pass_sarif.contains("\"invocations\": [{\"executionSuccessful\": true}]"));
+    assert!(diff_pass_sarif.contains("\"command\": \"diff\""));
+    assert!(diff_pass_sarif.contains("\"baseline\": \"./releases/v1/my app.elf\""));
+    assert!(diff_pass_sarif.contains("\"baselineUri\": \"releases/v1/my%20app.elf\""));
+    assert!(diff_pass_sarif.contains("\"candidate\": \"./releases/v2/my app.elf\""));
+
+    let diff_fail = diff_analyses(&base_analysis, &many_analysis);
+    let diff_fail_sarif = render_diff(
+        OutputFormat::Sarif,
+        "./releases/v1/base.elf",
+        "./releases/v2/cand.elf",
+        &diff_fail,
+    );
+    assert_valid_json(&diff_fail_sarif);
+    assert!(diff_fail_sarif.contains("\"invocations\": [{\"executionSuccessful\": true}]"));
+    assert!(diff_fail_sarif.contains("\"baseline\": \"./releases/v1/base.elf\""));
+    assert!(diff_fail_sarif.contains("\"baselineUri\": \"releases/v1/base.elf\""));
+    assert!(diff_fail_sarif.contains("\"candidate\": \"./releases/v2/cand.elf\""));
+
+    // 2. render_check_with_options + CLI `bincompat check --all-symbols` across all 5 formats
+    for fmt in [
+        OutputFormat::Text,
+        OutputFormat::Json,
+        OutputFormat::Markdown,
+        OutputFormat::Sarif,
+        OutputFormat::Github,
+    ] {
+        let truncated =
+            render_check_with_options(fmt, "many.elf", &many_analysis, &rhel8, &fail_eval, false);
+        let full =
+            render_check_with_options(fmt, "many.elf", &many_analysis, &rhel8, &fail_eval, true);
+        if matches!(fmt, OutputFormat::Json | OutputFormat::Sarif) {
+            assert_valid_json(&truncated);
+            assert_valid_json(&full);
+        }
+        assert!(
+            truncated.contains("+10 more"),
+            "expected truncated preview in {fmt:?}:\n{truncated}"
+        );
+        assert!(
+            !full.contains(" more"),
+            "unexpected truncation with all_symbols=true in {fmt:?}:\n{full}"
+        );
+        assert!(
+            full.contains("sym_08"),
+            "missing sym_08 in {fmt:?}:\n{full}"
+        );
+        assert!(
+            full.contains("__fort08_chk"),
+            "missing __fort08_chk in {fmt:?}:\n{full}"
+        );
+    }
+
+    let dir = std::env::temp_dir().join(format!("bincompat_check_all_syms_{}", std::process::id()));
+    fs::create_dir_all(&dir).unwrap();
+    let many_path = dir.join("many.elf");
+    fs::write(&many_path, &many_bytes).unwrap();
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    let cli_default = Command::new(bin)
+        .args(["check", "--target=rhel-8", "--format=markdown"])
+        .arg(&many_path)
+        .output()
+        .unwrap();
+    assert_eq!(cli_default.status.code(), Some(1));
+    let cli_default_str = String::from_utf8(cli_default.stdout).unwrap();
+    assert!(cli_default_str.contains("+10 more"));
+    assert!(!cli_default_str.contains("sym_08"));
+
+    let cli_all = Command::new(bin)
+        .args([
+            "check",
+            "--target=rhel-8",
+            "--format=markdown",
+            "--all-symbols",
+        ])
+        .arg(&many_path)
+        .output()
+        .unwrap();
+    assert_eq!(cli_all.status.code(), Some(1));
+    let cli_all_str = String::from_utf8(cli_all.stdout).unwrap();
+    assert!(!cli_all_str.contains(" more"));
+    assert!(cli_all_str.contains("__fort08_chk"));
+    assert!(cli_all_str.contains("sym_08"));
 
     let _ = fs::remove_dir_all(&dir);
 }
