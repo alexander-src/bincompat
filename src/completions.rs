@@ -33,8 +33,9 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "scan check diff explain targets completions man help";
+const SUBCOMMANDS: &str = "scan check diff tree explain targets completions man help";
 const FORMAT_VALUES: &str = "text json markdown sarif github html";
+const TREE_FORMAT_VALUES: &str = "text json markdown html";
 const TARGETS_FORMAT_VALUES: &str = "text json markdown github html";
 const EXPLAIN_FORMAT_VALUES: &str = "text json";
 const RELRO_VALUES: &str = "partial full";
@@ -52,6 +53,9 @@ const CHECK_FLAGS: &str = "\
 -q --quiet -h --help";
 const DIFF_FLAGS: &str = "\
 -r --recursive --exclude --ignore-needed --ignore-rpath --ignore-interp --ignore-hardening \
+--format -o --out -q --quiet -h --help";
+const TREE_FLAGS: &str = "\
+--search-path --sysroot --use-env --no-default-paths --max-depth --fail-on-missing \
 --format -o --out -q --quiet -h --help";
 const EXPLAIN_FLAGS: &str = "--list --format -o --out -h --help";
 const TARGETS_FLAGS: &str = "--format -o --out -h --help";
@@ -105,6 +109,11 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
         out,
         "                COMPREPLY=( $(compgen -W \"{EXPLAIN_FORMAT_VALUES}\" -- \"$cur\") )"
     );
+    let _ = writeln!(out, "            elif [[ \"$subcmd\" == \"tree\" ]]; then");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{TREE_FORMAT_VALUES}\" -- \"$cur\") )"
+    );
     let _ = writeln!(out, "            else");
     let _ = writeln!(
         out,
@@ -136,6 +145,10 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "        -c|--config|-o|--out)");
     let _ = writeln!(out, "            COMPREPLY=( $(compgen -f -- \"$cur\") )");
+    let _ = writeln!(out, "            return 0");
+    let _ = writeln!(out, "            ;;");
+    let _ = writeln!(out, "        --search-path|--sysroot)");
+    let _ = writeln!(out, "            COMPREPLY=( $(compgen -d -- \"$cur\") )");
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "    esac");
@@ -172,6 +185,19 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                COMPREPLY=( $(compgen -W \"{DIFF_FLAGS}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            else");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -f -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            fi");
+    let _ = writeln!(out, "            ;;");
+    let _ = writeln!(out, "        tree)");
+    let _ = writeln!(out, "            if [[ \"$cur\" == -* ]]; then");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{TREE_FLAGS}\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            else");
     let _ = writeln!(
@@ -221,7 +247,7 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "        help)");
     let _ = writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"scan check diff explain targets completions man\" -- \"$cur\") )"
+        "            COMPREPLY=( $(compgen -W \"scan check diff tree explain targets completions man\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "    esac");
@@ -248,6 +274,10 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "        'diff:Compare baseline and candidate ELF64 binaries, directories, or JSON snapshots'"
+    );
+    let _ = writeln!(
+        out,
+        "        'tree:Statically resolve ELF64 DT_NEEDED dependencies without executing the binary'"
     );
     let _ = writeln!(
         out,
@@ -484,6 +514,50 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "                        '1:baseline:_files' \\");
     let _ = writeln!(out, "                        '2:candidate:_files'");
     let _ = writeln!(out, "                    ;;");
+    let _ = writeln!(out, "                tree)");
+    let _ = writeln!(out, "                    _arguments \\");
+    let _ = writeln!(
+        out,
+        "                        '*--search-path=[Extra library search directory]:dir:_files -/' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--sysroot=[Sysroot directory for absolute paths]:dir:_files -/' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--use-env[Also search LD_LIBRARY_PATH]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--no-default-paths[Skip standard system library directories]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--max-depth=[Maximum transitive resolution depth]:depth:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--fail-on-missing[Exit 1 if any dependency is unresolved]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--format=[Output format]:format:({TREE_FORMAT_VALUES})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-o --out)'{{-o,--out}}'[Write report to FILE]:file:_files' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-q --quiet)'{{-q,--quiet}}'[Suppress stdout when no dependencies are missing]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-h --help)'{{-h,--help}}'[Show help]' \\"
+    );
+    let _ = writeln!(out, "                        '1:binary:_files'");
+    let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "                explain)");
     let _ = writeln!(out, "                    _arguments \\");
     let _ = writeln!(
@@ -545,7 +619,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "                help)");
     let _ = writeln!(
         out,
-        "                    _arguments '1:subcommand:(scan check diff explain targets completions man)'"
+        "                    _arguments '1:subcommand:(scan check diff tree explain targets completions man)'"
     );
     let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "            esac");
@@ -579,6 +653,10 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_use_subcommand' -a diff -d 'Compare binaries, directories, or JSON snapshots'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_use_subcommand' -a tree -d 'Statically resolve ELF64 DT_NEEDED dependency tree'"
     );
     let _ = writeln!(
         out,
@@ -799,7 +877,49 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(out);
 
-    // targets
+    // tree
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -l search-path -r -a '(__fish_complete_directories)' -d 'Extra library search directory'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -l sysroot -r -a '(__fish_complete_directories)' -d 'Sysroot directory'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -l use-env -d 'Also search LD_LIBRARY_PATH'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -l no-default-paths -d 'Skip standard system library directories'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -l max-depth -r -d 'Maximum transitive resolution depth'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -l fail-on-missing -d 'Exit 1 if any dependency is unresolved'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -l format -r -a '{TREE_FORMAT_VALUES}' -d 'Output format'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -s o -l out -r -F -d 'Write report to FILE'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -s q -l quiet -d 'Suppress stdout when no dependencies are missing'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -s h -l help -d 'Show help'"
+    );
+    let _ = writeln!(out);
+
     // explain
     let _ = writeln!(
         out,
@@ -861,7 +981,7 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check diff explain targets completions man' -d 'Subcommand'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check diff tree explain targets completions man' -d 'Subcommand'"
     );
     out
 }
@@ -888,6 +1008,7 @@ mod tests {
             "scan",
             "check",
             "diff",
+            "tree",
             "explain",
             "targets",
             "completions",
@@ -903,6 +1024,12 @@ mod tests {
             "recursive",
             "fail-fast",
             "quiet",
+            "search-path",
+            "sysroot",
+            "use-env",
+            "no-default-paths",
+            "max-depth",
+            "fail-on-missing",
             "forbid-rpath",
             "forbid-textrel",
             "forbid-needed",

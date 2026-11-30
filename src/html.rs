@@ -10,6 +10,9 @@ use crate::report::{
     gnu_properties_label, policy_rule_labels, regression_summary, violation_summary_with_limit,
     BatchCheckEntry, BatchScanEntry,
 };
+use crate::tree::{
+    format_versions_inline, DependencyNode, DependencyStatus, DependencyTree, ResolutionSource,
+};
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 
@@ -142,6 +145,22 @@ code {
 }
 .hint { color: var(--muted); font-size: 0.84rem; }
 ul.plain { margin: 8px 0; padding-left: 20px; }
+ul.tree {
+  list-style: none;
+  margin: 4px 0;
+  padding-left: 20px;
+  border-left: 1px solid var(--border);
+}
+ul.tree-root {
+  list-style: none;
+  margin: 0;
+  padding: 12px 16px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  border-radius: 8px;
+}
+ul.tree li, ul.tree-root li { margin: 6px 0; }
+.tree-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
 footer {
   margin-top: 32px;
   padding-top: 12px;
@@ -972,6 +991,178 @@ pub(crate) fn render_targets_html() -> String {
     push_badge(&mut out, "badge-info", "static/musl");
     out.push_str("</td></tr>\n");
     out.push_str("</tbody></table></div>\n");
+    push_html_doc_end(&mut out);
+    out
+}
+
+fn push_tree_node_html(out: &mut String, node: &DependencyNode) {
+    out.push_str("<li><div class=\"tree-row\"><code>");
+    push_html_escaped(out, &node.needed);
+    out.push_str("</code>");
+    match node.status {
+        DependencyStatus::Resolved => {
+            if let Some(src) = node.source {
+                push_badge(out, "badge-ok", src.as_str());
+            }
+            if let Some(path) = &node.resolved_path {
+                out.push_str("<code>");
+                push_html_escaped(out, &path.display().to_string());
+                out.push_str("</code>");
+            }
+            let vers = format_versions_inline(&node.max_versions);
+            if !vers.is_empty() {
+                push_badge(out, "badge-info", &vers);
+            }
+        }
+        DependencyStatus::Seen => {
+            push_badge(out, "badge-info", "seen");
+            if let Some(path) = &node.resolved_path {
+                out.push_str("<span class=\"hint\"><code>");
+                push_html_escaped(out, &path.display().to_string());
+                out.push_str("</code></span>");
+            }
+        }
+        DependencyStatus::Cycle => {
+            push_badge(out, "badge-warn", "cycle");
+            if let Some(path) = &node.resolved_path {
+                out.push_str("<span class=\"hint\"><code>");
+                push_html_escaped(out, &path.display().to_string());
+                out.push_str("</code></span>");
+            }
+        }
+        DependencyStatus::DepthLimit => {
+            push_badge(out, "badge-warn", "depth-limit");
+            if let Some(src) = node.source {
+                push_badge(out, "badge-info", src.as_str());
+            }
+            if let Some(path) = &node.resolved_path {
+                out.push_str("<code>");
+                push_html_escaped(out, &path.display().to_string());
+                out.push_str("</code>");
+            }
+        }
+        DependencyStatus::Missing => {
+            push_badge(out, "badge-fail", "MISSING");
+        }
+    }
+    out.push_str("</div>");
+    if !node.children.is_empty() {
+        out.push_str("\n<ul class=\"tree\">\n");
+        for child in &node.children {
+            push_tree_node_html(out, child);
+        }
+        out.push_str("</ul>\n");
+    }
+    out.push_str("</li>\n");
+}
+
+pub(crate) fn render_tree_html(tree: &DependencyTree) -> String {
+    let compat_count = tree
+        .summary
+        .distro_matrix
+        .iter()
+        .filter(|d| d.compatible)
+        .count();
+    let merged_vers = format_versions_inline(&tree.summary.max_versions);
+    let root_label = tree.root_path.display().to_string();
+
+    let mut out = String::with_capacity(8 * 1024);
+    push_html_doc_start(
+        &mut out,
+        "bincompat dependency tree report",
+        &root_label,
+        Some(tree.summary.missing_count == 0),
+    );
+    out.push_str("<section class=\"cards\">\n");
+    push_card(
+        &mut out,
+        "ELF Format",
+        &format!(
+            "{} ({})",
+            tree.root_analysis.elf_type, tree.root_analysis.machine
+        ),
+    );
+    push_card(
+        &mut out,
+        "Unique Libraries",
+        &tree.summary.unique_resolved.to_string(),
+    );
+    push_card(&mut out, "Missing", &tree.summary.missing_count.to_string());
+    push_card(&mut out, "Cycles", &tree.summary.cycle_count.to_string());
+    push_card(
+        &mut out,
+        "Merged Max Versions",
+        if merged_vers.is_empty() {
+            "(none)"
+        } else {
+            &merged_vers
+        },
+    );
+    push_card(
+        &mut out,
+        "Transitive Distro Compat",
+        &format!(
+            "{compat_count}/{} targets",
+            tree.summary.distro_matrix.len()
+        ),
+    );
+    out.push_str("</section>\n");
+
+    out.push_str("<h2>Dependency Tree</h2>\n<ul class=\"tree-root\">\n<li><div class=\"tree-row\"><strong><code>");
+    push_html_escaped(&mut out, &root_label);
+    out.push_str("</code></strong>");
+    let root_vers = format_versions_inline(&tree.root_analysis.max_versions);
+    if !root_vers.is_empty() {
+        push_badge(&mut out, "badge-info", &root_vers);
+    }
+    out.push_str("</div>");
+    if tree.root_children.is_empty() {
+        out.push_str("<div class=\"hint\">(no DT_NEEDED dependencies)</div>");
+    } else {
+        out.push_str("\n<ul class=\"tree\">\n");
+        for child in &tree.root_children {
+            push_tree_node_html(&mut out, child);
+        }
+        out.push_str("</ul>\n");
+    }
+    out.push_str("</li>\n</ul>\n");
+
+    if !tree.summary.missing_libraries.is_empty() {
+        out.push_str("<h2>Missing Libraries</h2>\n<ul class=\"plain\">\n");
+        for lib in &tree.summary.missing_libraries {
+            out.push_str("<li>");
+            push_badge(&mut out, "badge-fail", "MISSING");
+            out.push_str(" <code>");
+            push_html_escaped(&mut out, lib);
+            out.push_str("</code></li>\n");
+        }
+        out.push_str("</ul>\n");
+    }
+
+    if !tree.resolved_libraries.is_empty() {
+        out.push_str("<h2>Resolved Libraries</h2>\n<div class=\"table-wrap\"><table>\n");
+        out.push_str("<thead><tr><th>Path</th><th>Source</th><th>SONAME</th><th>Max Versions</th></tr></thead>\n<tbody>\n");
+        for lib in &tree.resolved_libraries {
+            let src_cls = match lib.source {
+                ResolutionSource::Rpath | ResolutionSource::Runpath => "badge-info",
+                ResolutionSource::SearchPath | ResolutionSource::LdLibraryPath => "badge-warn",
+                ResolutionSource::DirectPath | ResolutionSource::DefaultPath => "badge-ok",
+            };
+            let vers = format_versions_inline(&lib.max_versions);
+            out.push_str("<tr><td><code>");
+            push_html_escaped(&mut out, &lib.path.display().to_string());
+            out.push_str("</code></td><td>");
+            push_badge(&mut out, src_cls, lib.source.as_str());
+            out.push_str("</td><td><code>");
+            push_html_escaped(&mut out, lib.soname.as_deref().unwrap_or("-"));
+            out.push_str("</code></td><td><code>");
+            push_html_escaped(&mut out, if vers.is_empty() { "-" } else { &vers });
+            out.push_str("</code></td></tr>\n");
+        }
+        out.push_str("</tbody></table></div>\n");
+    }
+
+    push_distro_matrix_section(&mut out, &tree.summary.distro_matrix);
     push_html_doc_end(&mut out);
     out
 }

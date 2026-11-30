@@ -14,10 +14,11 @@ use bincompat::{
     discover_targets, is_json_snapshot_file, load_policy_config, load_scan_snapshot, lookup_rule,
     render_batch_diff, render_check_with_options, render_completions, render_diff,
     render_explain_list, render_explain_rule, render_manpage, render_scan_with_options,
-    render_targets, try_analyze_elf64_file, write_batch_check_with_report_options,
-    write_batch_scan_with_report_options, AnalyzeOptions, BatchCheckEntry, BatchReportOptions,
-    BatchScanEntry, BinaryAnalysis, BincompatError, CandidatePath, DiffOptions, DiscoverOptions,
-    OutputFormat, Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry, Version,
+    render_targets, render_tree, resolve_dependency_tree, try_analyze_elf64_file,
+    write_batch_check_with_report_options, write_batch_scan_with_report_options, AnalyzeOptions,
+    BatchCheckEntry, BatchReportOptions, BatchScanEntry, BinaryAnalysis, BincompatError,
+    CandidatePath, DiffOptions, DiscoverOptions, OutputFormat, Policy, RelroStatus, Result,
+    ScanSnapshot, Shell, SnapshotEntry, TreeOptions, Version,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -32,6 +33,7 @@ USAGE:
   bincompat scan <path>... [options] [-- <path>...]
   bincompat check <path>... [options] [-- <path>...]
   bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
+  bincompat tree <binary> [options] [-- <binary>]
   bincompat explain <RULE_ID|--list> [--format text|json] [--out <FILE>]
   bincompat targets [--format text|json|markdown|github|html] [--out <FILE>]
   bincompat completions <bash|zsh|fish> [--out <FILE>]
@@ -39,7 +41,7 @@ USAGE:
   bincompat --help | --version
 
 GLOBAL OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, html
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show help (global or per-subcommand)
   --                           Treat all remaining arguments as positional paths
@@ -92,9 +94,18 @@ DIFF OPTIONS:
   --ignore-hardening           Ignore hardening and GNU property ISA regressions (BC105/BC107)
   -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
 
+TREE OPTIONS:
+  --search-path <DIR>          Extra library search directory (repeatable)
+  --sysroot <DIR>              Rebase absolute RPATH/RUNPATH and system library dirs under DIR
+  --use-env                    Also search LD_LIBRARY_PATH (disabled by default for CI)
+  --no-default-paths           Skip standard system library search directories
+  --max-depth <N>              Maximum transitive resolution depth (default: 32)
+  --fail-on-missing            Exit with status 1 if any dependency cannot be resolved
+  -q, --quiet                  Suppress stdout report when no dependencies are missing
+
 EXIT CODES:
-  0  Scan succeeded, policy check passed, or diff found no regressions
-  1  Policy check failed or diff detected portability/hardening regressions
+  0  Scan/tree succeeded, policy check passed, or diff found no regressions
+  1  Policy check failed, diff detected regressions, or tree --fail-on-missing found missing libs
   2  Usage, I/O, no ELF64 binaries discovered, or ELF parsing error
 ";
 
@@ -193,6 +204,31 @@ ELF64 binaries are paired by relative path; exit code 1 is returned if any match
 regressions, while added and removed binaries are listed in the report.
 ";
 
+const TREE_USAGE: &str = "\
+bincompat tree - Statically resolve ELF64 DT_NEEDED dependencies without executing the binary
+
+USAGE:
+  bincompat tree [options] [--] <binary>
+
+OPTIONS:
+  --search-path <DIR>          Extra library search directory (repeatable)
+  --sysroot <DIR>              Prefix absolute RPATH/RUNPATH and system library dirs with DIR
+  --use-env                    Also search LD_LIBRARY_PATH (disabled by default for deterministic CI)
+  --no-default-paths           Skip standard system library search directories
+  --max-depth <N>              Maximum recursion depth for transitive dependencies (default: 32)
+  --fail-on-missing            Exit with status 1 if any DT_NEEDED dependency is unresolved
+  --format <FMT>               Output format: text (default), json, markdown, html
+  -o, --out <FILE>             Write report to FILE instead of stdout
+  -q, --quiet                  Suppress stdout report when no dependencies are missing
+  -h, --help                   Show this help message
+  --                           End of options (allows paths starting with '-')
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+Search order matches ELF loader semantics: DT_RPATH (inherited when no DT_RUNPATH is set),
+--search-path, optional LD_LIBRARY_PATH (--use-env), DT_RUNPATH, and standard system directories.
+Candidate libraries are validated for matching ELF64 class, endianness, and e_machine.
+";
+
 const EXPLAIN_USAGE: &str = "\
 bincompat explain - Explain a policy check or diff rule ID (BC001..BC016, BC101..BC107)
 
@@ -255,6 +291,7 @@ enum HelpTopic {
     Scan,
     Check,
     Diff,
+    Tree,
     Explain,
     Targets,
     Completions,
@@ -268,6 +305,7 @@ impl HelpTopic {
             Self::Scan => SCAN_USAGE,
             Self::Check => CHECK_USAGE,
             Self::Diff => DIFF_USAGE,
+            Self::Tree => TREE_USAGE,
             Self::Explain => EXPLAIN_USAGE,
             Self::Targets => TARGETS_USAGE,
             Self::Completions => COMPLETIONS_USAGE,
@@ -325,6 +363,14 @@ enum Command {
         recursive: bool,
         excludes: Vec<String>,
         options: DiffOptions,
+    },
+    Tree {
+        path: PathBuf,
+        options: TreeOptions,
+        fail_on_missing: bool,
+        format: OutputFormat,
+        out: Option<PathBuf>,
+        quiet: bool,
     },
 }
 
@@ -876,6 +922,23 @@ fn run(args: &[String]) -> Result<u8> {
                 }
             }
         }
+        Command::Tree {
+            path,
+            options,
+            fail_on_missing,
+            format,
+            out,
+            quiet,
+        } => {
+            let tree = resolve_dependency_tree(&path, &options)?;
+            let missing = tree.summary.missing_count > 0;
+            let passed = !(fail_on_missing && missing);
+            if !(quiet && !missing && out.is_none()) {
+                let rendered = render_tree(format, &tree)?;
+                emit_output(&rendered, out.as_deref())?;
+            }
+            Ok(if passed { 0 } else { 1 })
+        }
     }
 }
 
@@ -926,7 +989,7 @@ fn classify_diff_input(path: &Path) -> Result<DiffInput> {
 fn parse_args(args: &[String]) -> Result<Command> {
     if args.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "missing subcommand (expected 'scan', 'check', 'diff', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
+            "missing subcommand (expected 'scan', 'check', 'diff', 'tree', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
                 .to_string(),
         ));
     }
@@ -942,8 +1005,9 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "scan" => parse_scan_args(&args[1..]),
         "check" => parse_check_args(&args[1..]),
         "diff" => parse_diff_args(&args[1..]),
+        "tree" => parse_tree_args(&args[1..]),
         other => Err(BincompatError::InvalidArgument(format!(
-            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'explain', 'targets', 'completions', or 'man')"
+            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'tree', 'explain', 'targets', 'completions', or 'man')"
         ))),
     }
 }
@@ -956,17 +1020,147 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         "scan" => HelpTopic::Scan,
         "check" => HelpTopic::Check,
         "diff" => HelpTopic::Diff,
+        "tree" => HelpTopic::Tree,
         "explain" => HelpTopic::Explain,
         "targets" => HelpTopic::Targets,
         "completions" => HelpTopic::Completions,
         "man" => HelpTopic::Man,
         other => {
             return Err(BincompatError::InvalidArgument(format!(
-                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'explain', 'targets', 'completions', or 'man')"
+                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'tree', 'explain', 'targets', 'completions', or 'man')"
             )));
         }
     };
     Ok(Command::Help(topic))
+}
+
+fn parse_tree_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Tree));
+    }
+
+    let mut path: Option<PathBuf> = None;
+    let mut options = TreeOptions::default();
+    let mut fail_on_missing = false;
+    let mut format = OutputFormat::Text;
+    let mut out: Option<PathBuf> = None;
+    let mut quiet = false;
+    let mut after_sentinel = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            if path.is_some() {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unexpected extra positional argument '{arg}' for tree"
+                )));
+            }
+            path = Some(PathBuf::from(arg));
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Tree));
+            }
+            "--search-path" => {
+                let raw = take_non_empty_value(args, &mut idx, "--search-path", inline, "dir")?;
+                options.search_paths.push(PathBuf::from(raw));
+            }
+            "--sysroot" => {
+                let raw = take_non_empty_value(args, &mut idx, "--sysroot", inline, "dir")?;
+                options.sysroot = Some(PathBuf::from(raw));
+            }
+            "--use-env" => {
+                reject_inline_value(flag, inline)?;
+                options.use_env = true;
+            }
+            "--no-default-paths" => {
+                reject_inline_value(flag, inline)?;
+                options.no_default_paths = true;
+            }
+            "--max-depth" => {
+                let raw = take_value(args, &mut idx, "--max-depth", inline)?;
+                let depth = raw.parse::<usize>().map_err(|_| {
+                    BincompatError::InvalidArgument(format!(
+                        "invalid --max-depth '{raw}' (expected a positive integer)"
+                    ))
+                })?;
+                if depth == 0 {
+                    return Err(BincompatError::InvalidArgument(
+                        "--max-depth must be at least 1".to_string(),
+                    ));
+                }
+                options.max_depth = depth;
+            }
+            "--fail-on-missing" => {
+                reject_inline_value(flag, inline)?;
+                fail_on_missing = true;
+            }
+            "--format" => {
+                let raw = take_value(args, &mut idx, "--format", inline)?;
+                format = OutputFormat::parse(raw)?;
+                if !matches!(
+                    format,
+                    OutputFormat::Text
+                        | OutputFormat::Json
+                        | OutputFormat::Markdown
+                        | OutputFormat::Html
+                ) {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "tree does not support --format {raw} (expected text, json, markdown, or html)"
+                    )));
+                }
+            }
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
+                out = Some(PathBuf::from(raw));
+            }
+            "-q" | "--quiet" => {
+                reject_inline_value(flag, inline)?;
+                quiet = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unknown option '{arg}'"
+                )));
+            }
+            positional => {
+                if path.is_some() {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "unexpected extra positional argument '{positional}' for tree"
+                    )));
+                }
+                path = Some(PathBuf::from(positional));
+            }
+        }
+        idx += 1;
+    }
+
+    let Some(path) = path else {
+        return Err(BincompatError::InvalidArgument(
+            "usage: bincompat tree <binary> [--search-path <DIR>] [--sysroot <DIR>] [--use-env] [--no-default-paths] [--max-depth <N>] [--fail-on-missing] [--format text|json|markdown|html] [--out <FILE>] [--quiet]"
+                .to_string(),
+        ));
+    };
+
+    Ok(Command::Tree {
+        path,
+        options,
+        fail_on_missing,
+        format,
+        out,
+        quiet,
+    })
 }
 
 fn parse_explain_args(args: &[String]) -> Result<Command> {
@@ -1869,6 +2063,48 @@ mod tests {
             Command::Help(HelpTopic::Explain)
         );
         assert_eq!(
+            parse_args(&strs(&["help", "tree"])).unwrap(),
+            Command::Help(HelpTopic::Tree)
+        );
+        assert_eq!(
+            parse_args(&strs(&[
+                "tree",
+                "--search-path=/opt/a",
+                "--search-path",
+                "/opt/b",
+                "--sysroot=/rootfs",
+                "--use-env",
+                "--no-default-paths",
+                "--max-depth=4",
+                "--fail-on-missing",
+                "--format=html",
+                "-o",
+                "deps.html",
+                "-q",
+                "--",
+                "-app.elf"
+            ]))
+            .unwrap(),
+            Command::Tree {
+                path: PathBuf::from("-app.elf"),
+                options: TreeOptions {
+                    search_paths: vec![PathBuf::from("/opt/a"), PathBuf::from("/opt/b")],
+                    sysroot: Some(PathBuf::from("/rootfs")),
+                    use_env: true,
+                    no_default_paths: true,
+                    max_depth: 4,
+                },
+                fail_on_missing: true,
+                format: OutputFormat::Html,
+                out: Some(PathBuf::from("deps.html")),
+                quiet: true,
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["tree", "--help"])).unwrap(),
+            Command::Help(HelpTopic::Tree)
+        );
+        assert_eq!(
             parse_args(&strs(&["explain", "BC001"])).unwrap(),
             Command::Explain {
                 rule_id: Some("BC001".to_string()),
@@ -2213,6 +2449,18 @@ mod tests {
             &["explain", "--format=html", "BC001"],
             &["explain", "--out=", "--list"],
             &["explain", "--unknown", "BC001"],
+            &["tree"],
+            &["tree", "a.elf", "b.elf"],
+            &["tree", "--search-path=", "a.elf"],
+            &["tree", "--sysroot=", "a.elf"],
+            &["tree", "--use-env=true", "a.elf"],
+            &["tree", "--no-default-paths=1", "a.elf"],
+            &["tree", "--fail-on-missing=true", "a.elf"],
+            &["tree", "--max-depth=0", "a.elf"],
+            &["tree", "--max-depth=abc", "a.elf"],
+            &["tree", "--format=sarif", "a.elf"],
+            &["tree", "--format=github", "a.elf"],
+            &["tree", "--out=", "a.elf"],
         ];
 
         for case in invalid_cases {

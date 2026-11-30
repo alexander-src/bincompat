@@ -12,6 +12,7 @@ pub mod manpage;
 pub mod policy;
 pub mod report;
 pub mod snapshot;
+pub mod tree;
 pub mod version;
 pub mod walk;
 
@@ -48,6 +49,10 @@ pub use report::{
 };
 pub use snapshot::{
     is_json_snapshot_file, load_scan_snapshot, parse_scan_snapshot, ScanSnapshot, SnapshotEntry,
+};
+pub use tree::{
+    render_tree, resolve_dependency_tree, DependencyNode, DependencyStatus, DependencyTree,
+    ResolutionSource, ResolvedLibrarySummary, TreeOptions, TreeSummary, DEFAULT_TREE_MAX_DEPTH,
 };
 pub use version::{Version, VersionTag};
 pub use walk::{
