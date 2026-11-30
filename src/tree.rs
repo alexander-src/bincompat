@@ -197,8 +197,103 @@ fn canonical_key(path: &Path) -> PathBuf {
     fs::canonicalize(path).unwrap_or_else(|_| path.to_path_buf())
 }
 
+fn strip_windows_verbatim_str(raw: &str) -> String {
+    if let Some(rest) = raw.strip_prefix("\\\\?\\UNC\\") {
+        format!("\\\\{rest}")
+    } else if let Some(rest) = raw.strip_prefix("\\\\?\\") {
+        rest.to_string()
+    } else {
+        raw.to_string()
+    }
+}
+
+fn strip_windows_verbatim_path(path: &Path) -> PathBuf {
+    let raw = path.to_string_lossy();
+    if raw.starts_with("\\\\?\\") {
+        PathBuf::from(strip_windows_verbatim_str(&raw))
+    } else {
+        path.to_path_buf()
+    }
+}
+
+fn resolve_dot_segments<'a>(segments: impl Iterator<Item = &'a str>, is_abs: bool) -> Vec<&'a str> {
+    let mut stack: Vec<&'a str> = Vec::new();
+    for seg in segments {
+        if seg.is_empty() || seg == "." {
+            continue;
+        }
+        if seg == ".." {
+            if let Some(&last) = stack.last() {
+                if last != ".." {
+                    stack.pop();
+                    continue;
+                }
+            }
+            if !is_abs {
+                stack.push("..");
+            }
+        } else {
+            stack.push(seg);
+        }
+    }
+    stack
+}
+
+fn normalize_expanded_path_str(raw: &str) -> String {
+    let stripped = strip_windows_verbatim_str(raw);
+    let bytes = stripped.as_bytes();
+
+    // Windows drive-letter path (e.g. `C:\dir\bin/../lib` or `D:/dir/bin/../lib`).
+    if bytes.len() >= 2 && bytes[0].is_ascii_alphabetic() && bytes[1] == b':' {
+        let drive = &stripped[..2];
+        let rest = &stripped[2..];
+        let is_abs = rest.starts_with('\\') || rest.starts_with('/');
+        let stack = resolve_dot_segments(rest.split(['\\', '/']), is_abs);
+        return if is_abs {
+            format!("{drive}\\{}", stack.join("\\"))
+        } else if stack.is_empty() {
+            format!("{drive}.")
+        } else {
+            format!("{drive}{}", stack.join("\\"))
+        };
+    }
+
+    // Windows UNC path (e.g. `\\server\share\bin/../lib`).
+    if let Some(after_unc) = stripped.strip_prefix("\\\\") {
+        let mut parts = after_unc.split(['\\', '/']).filter(|s| !s.is_empty());
+        if let (Some(server), Some(share)) = (parts.next(), parts.next()) {
+            let stack = resolve_dot_segments(parts, true);
+            return if stack.is_empty() {
+                format!("\\\\{server}\\{share}")
+            } else {
+                format!("\\\\{server}\\{share}\\{}", stack.join("\\"))
+            };
+        }
+    }
+
+    // POSIX or relative path.
+    let is_abs = stripped.starts_with('/') || (cfg!(windows) && stripped.starts_with('\\'));
+    let stack = if cfg!(windows) {
+        resolve_dot_segments(stripped.split(['/', '\\']), is_abs)
+    } else {
+        resolve_dot_segments(stripped.split('/'), is_abs)
+    };
+    let sep = if cfg!(windows) { "\\" } else { "/" };
+    if is_abs {
+        format!("{sep}{}", stack.join(sep))
+    } else if stack.is_empty() {
+        ".".to_string()
+    } else {
+        stack.join(sep)
+    }
+}
+
+fn normalize_expanded_path(raw: &str) -> PathBuf {
+    PathBuf::from(normalize_expanded_path_str(raw))
+}
+
 fn origin_dir_for(path: &Path) -> PathBuf {
-    let canonical = canonical_key(path);
+    let canonical = strip_windows_verbatim_path(&canonical_key(path));
     match canonical.parent() {
         Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
         _ => PathBuf::from("."),
@@ -261,12 +356,12 @@ fn default_system_dirs(machine: &str, sysroot: Option<&Path>) -> Vec<PathBuf> {
 }
 
 fn rebase_under_sysroot(sysroot: &Path, abs_posix_path: &str) -> PathBuf {
-    let trimmed = abs_posix_path.trim_start_matches('/');
-    if trimmed.is_empty() {
-        sysroot.to_path_buf()
-    } else {
-        sysroot.join(trimmed)
+    let mut out = strip_windows_verbatim_path(sysroot);
+    let segments = resolve_dot_segments(abs_posix_path.split('/'), true);
+    for seg in segments {
+        out.push(seg);
     }
+    out
 }
 
 fn expand_elf_tokens(entry: &str, origin_dir: &Path, lib_token: &str) -> String {
@@ -340,7 +435,7 @@ fn expand_search_list(
                 continue;
             }
         }
-        out.push(PathBuf::from(expanded));
+        out.push(normalize_expanded_path(&expanded));
     }
     out
 }
@@ -453,10 +548,10 @@ impl<'a> ResolverState<'a> {
             let candidate = if started_with_slash {
                 match self.options.sysroot.as_deref() {
                     Some(root) => rebase_under_sysroot(root, &expanded),
-                    None => PathBuf::from(&expanded),
+                    None => normalize_expanded_path(&expanded),
                 }
             } else {
-                PathBuf::from(&expanded)
+                normalize_expanded_path(&expanded)
             };
             if probe_elf64_arch(&candidate) == Some(self.root_arch) {
                 return (Some((candidate, ResolutionSource::DirectPath)), Vec::new());
@@ -1444,24 +1539,54 @@ mod tests {
 
     #[test]
     fn splits_colon_list_before_expanding_windows_style_origin_and_sysroot() {
-        let win_origin = Path::new("C:\\build\\bin");
+        let win_origin = Path::new("D:\\tmp\\app\\bin");
         let dirs = expand_search_list(
-            "$ORIGIN/../lib:/opt/vendor/lib:",
+            "$ORIGIN/../lib:${ORIGIN}/../${LIB}:/opt/vendor/lib:",
             win_origin,
             "lib64",
             Some(Path::new("/tmp/rootfs")),
         );
-        assert_eq!(dirs.len(), 3);
-        assert_eq!(dirs[0], PathBuf::from("C:\\build\\bin/../lib"));
-        assert_eq!(dirs[1], PathBuf::from("/tmp/rootfs").join("opt/vendor/lib"));
-        assert_eq!(dirs[2], PathBuf::from("."));
+        assert_eq!(dirs.len(), 4);
+        assert_eq!(dirs[0], PathBuf::from("D:\\tmp\\app\\lib"));
+        assert_eq!(dirs[1], PathBuf::from("D:\\tmp\\app\\lib64"));
+        assert_eq!(
+            dirs[2],
+            PathBuf::from("/tmp/rootfs")
+                .join("opt")
+                .join("vendor")
+                .join("lib")
+        );
+        assert_eq!(dirs[3], PathBuf::from("."));
+
+        // Windows verbatim canonicalize() prefixes (`\\?\D:\...` and `\\?\UNC\...`) must
+        // normalize cleanly with POSIX `../lib` suffixes so Win32 metadata lookups succeed.
+        assert_eq!(
+            normalize_expanded_path_str("\\\\?\\D:\\runner\\rootfs\\usr\\bin/../lib"),
+            "D:\\runner\\rootfs\\usr\\lib"
+        );
+        assert_eq!(
+            normalize_expanded_path_str("\\\\?\\UNC\\server\\share\\bin/../rpath_libs"),
+            "\\\\server\\share\\rpath_libs"
+        );
+        assert_eq!(
+            normalize_expanded_path_str("/opt/app/bin/../lib/./sub"),
+            if cfg!(windows) {
+                "\\opt\\app\\lib\\sub"
+            } else {
+                "/opt/app/lib/sub"
+            }
+        );
     }
 
     #[test]
     fn default_system_dirs_include_arch_multiarch_and_respect_sysroot() {
         let x86_dirs = default_system_dirs("x86-64", Some(Path::new("/rootfs")));
-        assert!(x86_dirs.contains(&PathBuf::from("/rootfs").join("lib/x86_64-linux-gnu")));
-        assert!(x86_dirs.contains(&PathBuf::from("/rootfs").join("usr/lib64")));
+        assert!(x86_dirs.contains(
+            &PathBuf::from("/rootfs")
+                .join("lib")
+                .join("x86_64-linux-gnu")
+        ));
+        assert!(x86_dirs.contains(&PathBuf::from("/rootfs").join("usr").join("lib64")));
 
         let arm_dirs = default_system_dirs("aarch64", None);
         assert!(arm_dirs.contains(&PathBuf::from("/lib/aarch64-linux-gnu")));
