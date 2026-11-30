@@ -38,9 +38,10 @@ impl Shell {
 
 const SUBCOMMANDS: &str =
     "scan check matrix diff exports tree init explain targets completions man help";
-const FORMAT_VALUES: &str = "text json markdown sarif github html junit";
+const FORMAT_VALUES: &str = "text json markdown sarif github html junit csv";
+const DIFF_FORMAT_VALUES: &str = "text json markdown sarif github html junit";
 const MATRIX_FORMAT_VALUES: &str = "text json markdown html csv";
-const EXPORTS_FORMAT_VALUES: &str = "text json html";
+const EXPORTS_FORMAT_VALUES: &str = "text json html csv markdown";
 const THEME_VALUES: &str = "auto dark light";
 const TREE_FORMAT_VALUES: &str = "text json markdown html";
 const TARGETS_FORMAT_VALUES: &str = "text json markdown github html";
@@ -70,7 +71,7 @@ const DIFF_FLAGS: &str = "\
 -r --recursive --exclude --ignore-needed --ignore-rpath --ignore-interp --ignore-hardening \
 --check-exports --ignore-exports --format -o --out -q --quiet -h --help";
 const EXPORTS_FLAGS: &str = "\
--r --recursive --exclude --filter --format --theme -o --out -h --help";
+-r --recursive --exclude --filter --summary --format --theme -o --out -h --help";
 const TREE_FLAGS: &str = "\
 -L --search-path --sysroot --use-env --no-default-paths --max-depth --fail-on-missing \
 --format -o --out -q --quiet -h --help";
@@ -148,6 +149,11 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                COMPREPLY=( $(compgen -W \"{EXPORTS_FORMAT_VALUES}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            elif [[ \"$subcmd\" == \"diff\" ]]; then");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{DIFF_FORMAT_VALUES}\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            else");
     let _ = writeln!(
@@ -758,7 +764,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "                        '--format=[Output format]:format:({FORMAT_VALUES})' \\"
+        "                        '--format=[Output format]:format:({DIFF_FORMAT_VALUES})' \\"
     );
     let _ = writeln!(
         out,
@@ -788,6 +794,10 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                        '--filter=[Filter exported symbols by wildcard glob]:glob:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--summary[Aggregate exported ABI counts by version tag, type, and binding]' \\"
     );
     let _ = writeln!(
         out,
@@ -1353,7 +1363,7 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from diff' -l format -r -a '{FORMAT_VALUES}' -d 'Output format'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from diff' -l format -r -a '{DIFF_FORMAT_VALUES}' -d 'Output format'"
     );
     let _ = writeln!(
         out,
@@ -1381,6 +1391,10 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_seen_subcommand_from exports' -l filter -r -d 'Filter exported symbols by wildcard glob'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from exports' -l summary -d 'Aggregate exported ABI counts by version tag, type, and binding'"
     );
     let _ = writeln!(
         out,
@@ -1541,6 +1555,7 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let ps_help_topics =
         ps_quote_words("scan check matrix diff exports tree init explain targets completions man");
     let ps_formats = ps_quote_words(FORMAT_VALUES);
+    let ps_diff_formats = ps_quote_words(DIFF_FORMAT_VALUES);
     let ps_matrix_formats = ps_quote_words(MATRIX_FORMAT_VALUES);
     let ps_exports_formats = ps_quote_words(EXPORTS_FORMAT_VALUES);
     let ps_tree_formats = ps_quote_words(TREE_FORMAT_VALUES);
@@ -1656,6 +1671,10 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                'exports' {{ & $emit @({ps_exports_formats}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "                'diff' {{ & $emit @({ps_diff_formats}); return }}"
     );
     let _ = writeln!(
         out,
@@ -1802,6 +1821,7 @@ mod tests {
             "fail-fast",
             "quiet",
             "filter",
+            "summary",
             "theme",
             "check-exports",
             "ignore-exports",

@@ -5,7 +5,9 @@ use std::thread;
 
 use crate::diff::{BatchDiffReport, BinaryDiff, DiffImprovements, DiffRegression};
 use crate::distro::{evaluate_distro_matrix, DistroCompatibility, DISTRO_BASELINES};
-use crate::elf::{AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties, RelroStatus};
+use crate::elf::{
+    AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties, PieStatus, RelroStatus,
+};
 use crate::error::{BincompatError, Result};
 use crate::html::{
     render_batch_check_html_with_tree, render_batch_diff_html, render_batch_scan_html,
@@ -114,7 +116,7 @@ pub fn render_scan_with_options(
         OutputFormat::Github => render_scan_github(path_label, analysis),
         OutputFormat::Html => render_scan_html(path_label, analysis, symbol_limit),
         OutputFormat::Junit => render_scan_junit(path_label, analysis),
-        OutputFormat::Csv => render_scan_text_with_limit(path_label, analysis, symbol_limit),
+        OutputFormat::Csv => render_scan_csv(path_label, analysis),
     }
 }
 
@@ -157,9 +159,7 @@ pub fn render_check_with_options(
         OutputFormat::Github => render_check_github_with_limit(path_label, eval, symbol_limit),
         OutputFormat::Html => render_check_html(path_label, analysis, policy, eval, symbol_limit),
         OutputFormat::Junit => render_check_junit_with_limit(path_label, eval, symbol_limit),
-        OutputFormat::Csv => {
-            render_check_text_with_limit(path_label, analysis, policy, eval, symbol_limit)
-        }
+        OutputFormat::Csv => render_check_csv(path_label, analysis, eval, symbol_limit),
     }
 }
 
@@ -256,12 +256,7 @@ pub fn render_batch_scan_with_report_options(
             options.all_symbols,
         ),
         OutputFormat::Junit => render_batch_scan_junit(entries),
-        OutputFormat::Csv => render_batch_scan_text(
-            entries,
-            options.skipped_non_elf,
-            options.excluded,
-            options.all_symbols,
-        ),
+        OutputFormat::Csv => render_batch_scan_csv(entries),
     }
 }
 
@@ -277,6 +272,7 @@ pub fn write_batch_scan_with_report_options<W: IoWrite + ?Sized>(
         OutputFormat::Json => {
             write_batch_scan_json(writer, entries, options.skipped_non_elf, options.excluded)
         }
+        OutputFormat::Csv => write_batch_scan_csv(writer, entries),
         _ => {
             let rendered = render_batch_scan_with_report_options(format, entries, options);
             writer.write_all(rendered.as_bytes())
@@ -351,6 +347,14 @@ fn write_batch_check_inner<W: IoWrite + ?Sized>(
                 symbol_limit,
                 tree_ctx,
             )
+        }
+        OutputFormat::Csv => {
+            let symbol_limit = if options.all_symbols {
+                usize::MAX
+            } else {
+                SAMPLE_SYMBOL_LIMIT
+            };
+            write_batch_check_csv(writer, entries, symbol_limit, tree_ctx)
         }
         _ => {
             let rendered = render_batch_check_inner(format, entries, policy, options, tree_ctx);
@@ -485,14 +489,7 @@ fn render_batch_check_inner(
             tree_ctx.fail_on_missing,
         ),
         OutputFormat::Junit => render_batch_check_junit(entries, symbol_limit, tree_ctx),
-        OutputFormat::Csv => render_batch_check_text(
-            entries,
-            policy,
-            options.skipped_non_elf,
-            options.excluded,
-            symbol_limit,
-            tree_ctx,
-        ),
+        OutputFormat::Csv => render_batch_check_csv(entries, symbol_limit, tree_ctx),
     }
 }
 
@@ -4656,7 +4653,7 @@ fn format_name_preview(names: &[String], limit: usize) -> String {
     }
 }
 
-fn md_escape(input: &str) -> String {
+pub(crate) fn md_escape(input: &str) -> String {
     let mut out = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
@@ -5266,9 +5263,290 @@ fn render_batch_diff_junit(report: &BatchDiffReport) -> String {
     out
 }
 
+/// Appends a single strict RFC 4180 CSV field to `out`, quoting with `"` and
+/// doubling interior quotes whenever `field` contains `,`, `"`, `\r`, or `\n`.
+pub(crate) fn push_csv_field(out: &mut String, field: &str) {
+    let needs_quotes = field
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b',' | b'"' | b'\r' | b'\n'));
+    if !needs_quotes {
+        out.push_str(field);
+        return;
+    }
+    out.push('"');
+    for ch in field.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+}
+
+const SCAN_CHECK_CSV_HEADER: &str =
+    "path,arch,kind,soname,max_glibc,max_glibcxx,status,errors,warnings,diagnostics\n";
+
+fn csv_binary_kind(analysis: &BinaryAnalysis) -> &str {
+    if !analysis.is_dynamic {
+        if analysis.hardening.pie == PieStatus::Pie {
+            "static-pie"
+        } else if analysis.elf_type == "ET_REL" {
+            "relocatable"
+        } else {
+            "static"
+        }
+    } else {
+        match analysis.hardening.pie {
+            PieStatus::Dso => "dso",
+            PieStatus::Pie => "pie",
+            PieStatus::NoPie => "no-pie",
+            PieStatus::NotApplicable => analysis.elf_type.as_str(),
+        }
+    }
+}
+
+fn push_scan_csv_row(out: &mut String, path_label: &str, analysis: &BinaryAnalysis) {
+    let max_glibc = analysis
+        .max_versions
+        .get("GLIBC")
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let max_glibcxx = analysis
+        .max_versions
+        .get("GLIBCXX")
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let warnings = usize::from(analysis.has_textrel) + usize::from(analysis.rpath.is_some());
+
+    let mut diag = String::with_capacity(96);
+    let _ = write!(
+        diag,
+        "pie={}; relro={}; nx={}; canary={}",
+        analysis.hardening.pie.as_str(),
+        analysis.hardening.relro.as_str(),
+        analysis.hardening.nx.as_str(),
+        if analysis.hardening.stack_canary {
+            "yes"
+        } else {
+            "no"
+        }
+    );
+    if analysis.has_dt_relr {
+        diag.push_str("; dt_relr=yes");
+    }
+    if analysis.has_textrel {
+        diag.push_str("; textrel=yes");
+    }
+    if let Some(rpath) = analysis.rpath.as_deref() {
+        diag.push_str("; rpath=");
+        diag.push_str(rpath);
+    }
+
+    push_csv_field(out, path_label);
+    out.push(',');
+    push_csv_field(out, &analysis.machine);
+    out.push(',');
+    push_csv_field(out, csv_binary_kind(analysis));
+    out.push(',');
+    push_csv_field(out, analysis.soname.as_deref().unwrap_or(""));
+    out.push(',');
+    push_csv_field(out, &max_glibc);
+    out.push(',');
+    push_csv_field(out, &max_glibcxx);
+    let _ = write!(out, ",ok,0,{warnings},");
+    push_csv_field(out, &diag);
+    out.push('\n');
+}
+
+fn render_scan_csv(path_label: &str, analysis: &BinaryAnalysis) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str(SCAN_CHECK_CSV_HEADER);
+    push_scan_csv_row(&mut out, path_label, analysis);
+    out
+}
+
+fn render_batch_scan_csv(entries: &[BatchScanEntry]) -> String {
+    let mut out = String::with_capacity(128 + entries.len().saturating_mul(160));
+    out.push_str(SCAN_CHECK_CSV_HEADER);
+    for entry in entries {
+        push_scan_csv_row(&mut out, &entry.path, &entry.analysis);
+    }
+    out
+}
+
+fn write_batch_scan_csv<W: IoWrite + ?Sized>(
+    writer: &mut W,
+    entries: &[BatchScanEntry],
+) -> std::io::Result<()> {
+    writer.write_all(SCAN_CHECK_CSV_HEADER.as_bytes())?;
+    let mut buf = String::with_capacity(4096);
+    for entry in entries {
+        push_scan_csv_row(&mut buf, &entry.path, &entry.analysis);
+        if buf.len() >= 16_384 {
+            writer.write_all(buf.as_bytes())?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        writer.write_all(buf.as_bytes())?;
+    }
+    Ok(())
+}
+
+fn push_check_csv_row(
+    out: &mut String,
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    eval: &PolicyEvaluation,
+    symbol_limit: usize,
+) {
+    let max_glibc = analysis
+        .max_versions
+        .get("GLIBC")
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let max_glibcxx = analysis
+        .max_versions
+        .get("GLIBCXX")
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let status = if eval.passed { "pass" } else { "fail" };
+    let errors = eval.violations.len();
+    let warnings = eval.suppressed_symbols.len();
+
+    let mut diag = String::new();
+    for (idx, violation) in eval.violations.iter().enumerate() {
+        if idx > 0 {
+            diag.push_str("; ");
+        }
+        let (rule_id, summary) = violation_summary_with_limit(violation, symbol_limit);
+        let _ = write!(diag, "[{rule_id}] {summary}");
+    }
+    if !eval.suppressed_symbols.is_empty() {
+        if !diag.is_empty() {
+            diag.push_str("; ");
+        }
+        diag.push_str("suppressed: ");
+        for (idx, sym) in eval.suppressed_symbols.iter().enumerate() {
+            if idx > 0 {
+                diag.push_str(", ");
+            }
+            diag.push_str(sym);
+        }
+    }
+
+    push_csv_field(out, path_label);
+    out.push(',');
+    push_csv_field(out, &analysis.machine);
+    out.push(',');
+    push_csv_field(out, csv_binary_kind(analysis));
+    out.push(',');
+    push_csv_field(out, analysis.soname.as_deref().unwrap_or(""));
+    out.push(',');
+    push_csv_field(out, &max_glibc);
+    out.push(',');
+    push_csv_field(out, &max_glibcxx);
+    let _ = write!(out, ",{status},{errors},{warnings},");
+    push_csv_field(out, &diag);
+    out.push('\n');
+}
+
+fn push_tree_missing_csv_row(out: &mut String, missing_lib: &str, fail_on_missing: bool) {
+    push_csv_field(out, missing_lib);
+    out.push_str(",,missing,");
+    push_csv_field(out, missing_lib);
+    if fail_on_missing {
+        out.push_str(",,,fail,1,0,missing transitive DT_NEEDED library\n");
+    } else {
+        out.push_str(",,,warn,0,1,missing transitive DT_NEEDED library\n");
+    }
+}
+
+fn render_check_csv(
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    eval: &PolicyEvaluation,
+    symbol_limit: usize,
+) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str(SCAN_CHECK_CSV_HEADER);
+    push_check_csv_row(&mut out, path_label, analysis, eval, symbol_limit);
+    out
+}
+
+fn render_batch_check_csv(
+    entries: &[BatchCheckEntry],
+    symbol_limit: usize,
+    tree_ctx: TreeCheckCtx<'_>,
+) -> String {
+    let mut out =
+        String::with_capacity(128 + (entries.len() + tree_ctx.missing.len()).saturating_mul(160));
+    out.push_str(SCAN_CHECK_CSV_HEADER);
+    for entry in entries {
+        push_check_csv_row(
+            &mut out,
+            &entry.path,
+            &entry.analysis,
+            &entry.evaluation,
+            symbol_limit,
+        );
+    }
+    for missing in tree_ctx.missing {
+        push_tree_missing_csv_row(&mut out, missing, tree_ctx.fail_on_missing);
+    }
+    out
+}
+
+fn write_batch_check_csv<W: IoWrite + ?Sized>(
+    writer: &mut W,
+    entries: &[BatchCheckEntry],
+    symbol_limit: usize,
+    tree_ctx: TreeCheckCtx<'_>,
+) -> std::io::Result<()> {
+    writer.write_all(SCAN_CHECK_CSV_HEADER.as_bytes())?;
+    let mut buf = String::with_capacity(4096);
+    for entry in entries {
+        push_check_csv_row(
+            &mut buf,
+            &entry.path,
+            &entry.analysis,
+            &entry.evaluation,
+            symbol_limit,
+        );
+        if buf.len() >= 16_384 {
+            writer.write_all(buf.as_bytes())?;
+            buf.clear();
+        }
+    }
+    for missing in tree_ctx.missing {
+        push_tree_missing_csv_row(&mut buf, missing, tree_ctx.fail_on_missing);
+        if buf.len() >= 16_384 {
+            writer.write_all(buf.as_bytes())?;
+            buf.clear();
+        }
+    }
+    if !buf.is_empty() {
+        writer.write_all(buf.as_bytes())?;
+    }
+    Ok(())
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn escapes_rfc4180_csv_fields_with_commas_quotes_and_newlines() {
+        let mut out = String::new();
+        push_csv_field(&mut out, "plain.so");
+        assert_eq!(out, "plain.so");
+
+        out.clear();
+        push_csv_field(&mut out, "dir, \"v1\"\nnext\r/app");
+        assert_eq!(out, "\"dir, \"\"v1\"\"\nnext\r/app\"");
+    }
 
     #[test]
     fn escapes_rfc8259_json_control_and_quote_chars() {

@@ -10,7 +10,8 @@ use crate::error::{BincompatError, Result};
 use crate::html::{render_matrix_html, HtmlTheme};
 use crate::policy::Policy;
 use crate::report::{
-    endian_label, policy_rule_labels, push_json_str, violation_summary_with_limit, OutputFormat,
+    endian_label, policy_rule_labels, push_csv_field, push_json_str, violation_summary_with_limit,
+    OutputFormat,
 };
 use crate::version::Version;
 
@@ -863,26 +864,6 @@ fn render_matrix_markdown(report: &MatrixReport) -> String {
     }
 
     out
-}
-
-fn push_csv_field(out: &mut String, field: &str) {
-    let needs_quotes = field
-        .as_bytes()
-        .iter()
-        .any(|&b| matches!(b, b',' | b'"' | b'\r' | b'\n'));
-    if !needs_quotes {
-        out.push_str(field);
-        return;
-    }
-    out.push('"');
-    for ch in field.chars() {
-        if ch == '"' {
-            out.push_str("\"\"");
-        } else {
-            out.push(ch);
-        }
-    }
-    out.push('"');
 }
 
 fn render_matrix_csv(report: &MatrixReport) -> String {
