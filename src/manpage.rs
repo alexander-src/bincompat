@@ -65,7 +65,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B bincompat");
     let _ = writeln!(
         out,
-        ".B completions\n\\fIbash|zsh|fish\\fR [\\fB\\-o\\fR \\fIFILE\\fR]"
+        ".B completions\n\\fIbash|zsh|fish|powershell\\fR [\\fB\\-o\\fR \\fIFILE\\fR]"
     );
     let _ = writeln!(out, ".br");
     let _ = writeln!(out, ".B bincompat");
@@ -281,6 +281,48 @@ pub fn render_manpage() -> String {
         "Enable PIE, full RELRO, NX stack, and stack canary checks."
     );
     let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-tree");
+    let _ = writeln!(
+        out,
+        "Resolve all transitive DT_NEEDED shared libraries statically (reusing \\fBtree\\fR resolution) and evaluate the policy against the root binary and every unique resolved library."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-L \", \" \\-\\-search\\-path \" \" \\fIDIR\\fR");
+    let _ = writeln!(
+        out,
+        "Additional library search directory for \\fB\\-\\-tree\\fR (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-sysroot \" DIR\"");
+    let _ = writeln!(
+        out,
+        "Prefix absolute DT_RPATH/DT_RUNPATH entries and standard system library dirs with \\fIDIR\\fR during \\fB\\-\\-tree\\fR."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-use\\-env");
+    let _ = writeln!(
+        out,
+        "Also search LD_LIBRARY_PATH during \\fB\\-\\-tree\\fR resolution."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-no\\-default\\-paths");
+    let _ = writeln!(
+        out,
+        "Skip standard system library search directories during \\fB\\-\\-tree\\fR resolution."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-max\\-depth \" N\"");
+    let _ = writeln!(
+        out,
+        "Maximum transitive resolution depth for \\fB\\-\\-tree\\fR (default: 32)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-fail\\-on\\-missing");
+    let _ = writeln!(
+        out,
+        "Fail a \\fB\\-\\-tree\\fR check (exit 1) if any DT_NEEDED dependency cannot be resolved."
+    );
+    let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-r \", \" \\-\\-recursive");
     let _ = writeln!(
         out,
@@ -430,7 +472,7 @@ pub fn render_manpage() -> String {
         merged transitive symbol-version and distribution compatibility summary."
     );
     let _ = writeln!(out, ".TP");
-    let _ = writeln!(out, ".BI \\-\\-search\\-path \" DIR\"");
+    let _ = writeln!(out, ".BR \\-L \", \" \\-\\-search\\-path \" \" \\fIDIR\\fR");
     let _ = writeln!(
         out,
         "Additional library search directory checked after DT_RPATH (repeatable)."
@@ -497,7 +539,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".SS completions");
     let _ = writeln!(
         out,
-        "Generate a shell completion script for \\fBbash\\fR, \\fBzsh\\fR, or \\fBfish\\fR."
+        "Generate a shell completion script for \\fBbash\\fR, \\fBzsh\\fR, \\fBfish\\fR, or \\fBpowershell\\fR (aliases: \\fBpwsh\\fR, \\fBps\\fR, \\fBps1\\fR)."
     );
 
     let _ = writeln!(out, ".SS man");
@@ -655,6 +697,10 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "bincompat diff baseline.json ./build/app \\-\\-format=html \\-o diff-report.html"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat check \\-\\-tree ./build/app \\-\\-target=rhel\\-8 \\-L ./dist/lib \\-\\-fail\\-on\\-missing"
     );
     let _ = writeln!(
         out,

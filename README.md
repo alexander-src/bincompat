@@ -20,8 +20,9 @@ bincompat scan /usr/bin/env
 bincompat scan --all-symbols /usr/bin/env
 bincompat scan -r ./dist --exclude='*.debug' --exclude='**/build/**'
 
-# Gate a release binary or directory tree with CLI flags or a bincompat.toml config file
+# Gate a release binary, directory tree, or transitive DT_NEEDED dependency tree
 bincompat check -r ./dist --config=bincompat.toml --exclude='tests/*' --fail-fast
+bincompat check --tree ./build/app --target=rhel-8 -L ./dist/lib --fail-on-missing
 bincompat check ./build/static-app --target=alpine
 bincompat check ./build/app \
   --target=rhel-8 \
@@ -77,12 +78,31 @@ bincompat check -r ./dist --target=rhel-8 --format=html -o bincompat-report.html
 # List built-in Linux distro baselines (text, json, markdown, github, or html)
 bincompat targets
 
-# Generate shell completions (bash, zsh, fish) or a Unix man(1) roff page
+# Generate shell completions (bash, zsh, fish, powershell) or a Unix man(1) roff page
 bincompat completions bash > /etc/bash_completion.d/bincompat
+bincompat completions powershell > bincompat.ps1
 bincompat man -o /usr/local/share/man/man1/bincompat.1
 ```
 
-All report commands accept `--format text|json|markdown|sarif|github|html`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan`, `check`, `diff`, and `exports` accept `-r` / `--recursive` and repeatable `--exclude <GLOB>` (`*`, `?`, `**`). `diff` accepts live ELF64 binaries, directories, or saved `scan`/`exports` `--format json` snapshots (single or batch) on either side, audits exported shared-library ABI breaks (`BC201`..`BC203`) automatically when both sides are DSOs (or with `--check-exports`, skippable via `--ignore-exports`), and supports `--ignore-needed`, `--ignore-rpath`, `--ignore-interp`, and `--ignore-hardening`. `exports` lists SONAMEs, `DT_VERDEF` parent version chains, and exported symbols (`@@VER`, `@VER`, unversioned) with optional `--filter <GLOB>`, `--format text|json|html`, and `--theme auto|dark|light`. `tree` resolves recursive `DT_NEEDED` libraries statically (expanding `$ORIGIN` and `$LIB`, inheriting `DT_RPATH`, checking `--search-path`, opt-in `--use-env` `LD_LIBRARY_PATH`, `DT_RUNPATH`, and `--sysroot` system paths while verifying matching ELF64 class and `e_machine`), supports `--no-default-paths`, `--max-depth`, `--fail-on-missing`, and `--format text|json|markdown|html`, and summarizes merged transitive ABI floors and distro compatibility. `scan` and `check` accept `--all-symbols`, and `check`, `diff`, and `tree` accept `-q` / `--quiet`. SARIF 2.1.0 and HTML findings emit rules `BC001`..`BC016` for `check` and `BC101`..`BC107` / `BC201`..`BC203` for `diff`; run `bincompat explain <RULE_ID>` or `bincompat explain --list` for ELF surface details and exact `gcc`/`clang`/`rustc`/`ld` fixes.
+### GitHub Actions
+
+Use the root composite `action.yml` to download a SHA-256-verified release binary, run `check`, `scan`, `diff`, `tree`, or `exports`, emit workflow annotations, and write optional SARIF, HTML, or JSON reports:
+
+```yaml
+- uses: alexander-src/bincompat@v0.5.0
+  with:
+    command: check
+    paths: ./dist/app
+    target: rhel-8
+    tree: 'true'
+    search-path: ./dist/lib
+    fail-on-missing: 'true'
+    require-hardening: 'true'
+    sarif-file: bincompat.sarif
+    html-file: bincompat.html
+```
+
+All report commands accept `--format text|json|markdown|sarif|github|html`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan`, `check`, `diff`, and `exports` accept `-r` / `--recursive` and repeatable `--exclude <GLOB>` (`*`, `?`, `**`). Passing `--tree` to `check` (with optional `-L` / `--search-path`, `--sysroot`, `--use-env`, `--no-default-paths`, `--max-depth`, and `--fail-on-missing`) resolves every unique transitive `DT_NEEDED` shared library and enforces the policy across the full dependency closure. `diff` accepts live ELF64 binaries, directories, or saved `scan`/`exports` `--format json` snapshots (single or batch) on either side, audits exported shared-library ABI breaks (`BC201`..`BC203`) automatically when both sides are DSOs (or with `--check-exports`, skippable via `--ignore-exports`), and supports `--ignore-needed`, `--ignore-rpath`, `--ignore-interp`, and `--ignore-hardening`. `exports` lists SONAMEs, `DT_VERDEF` parent version chains, and exported symbols (`@@VER`, `@VER`, unversioned) with optional `--filter <GLOB>`, `--format text|json|html`, and `--theme auto|dark|light`. `tree` resolves recursive `DT_NEEDED` libraries statically (expanding `$ORIGIN` and `$LIB`, inheriting `DT_RPATH`, checking `-L` / `--search-path`, opt-in `--use-env` `LD_LIBRARY_PATH`, `DT_RUNPATH`, and `--sysroot` system paths while verifying matching ELF64 class and `e_machine`), supports `--no-default-paths`, `--max-depth`, `--fail-on-missing`, and `--format text|json|markdown|html`, and summarizes merged transitive ABI floors and distro compatibility. `scan` and `check` accept `--all-symbols`, and `check`, `diff`, and `tree` accept `-q` / `--quiet`. SARIF 2.1.0 and HTML findings emit rules `BC001`..`BC016` for `check` and `BC101`..`BC107` / `BC201`..`BC203` for `diff`; run `bincompat explain <RULE_ID>` or `bincompat explain --list` for ELF surface details and exact `gcc`/`clang`/`rustc`/`ld` fixes.
 
 Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `amazon-linux-2` (`al2`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `amazon-linux-2023` (`al2023`), `ubuntu-22.04` (`manylinux_2_35`), `debian-12` (`manylinux_2_36`), `ubuntu-24.04`, `rhel-10` (`rocky-10`), `debian-13`, `fedora-42`, `ubuntu-26.04`, and `alpine` (`musl`). Pass `-c` / `--config <FILE>` on `check` to load policy rules (`target`, `max_*`, `forbid_*`, `allow_*`, `require_*`, `ignore_weak_symbols`, `allow_symbols`, `exclude`, `[max_versions]`) from a TOML file; CLI flags override config settings.
 

@@ -52,8 +52,9 @@ pub use report::{
     render_batch_diff, render_batch_scan, render_batch_scan_with_options,
     render_batch_scan_with_report_options, render_check, render_check_text,
     render_check_with_options, render_diff, render_scan, render_scan_text,
-    render_scan_with_options, render_targets, write_batch_check_with_report_options,
-    write_batch_scan_with_report_options, BatchCheckEntry, BatchReportOptions, BatchScanEntry,
+    render_scan_with_options, render_targets, render_tree_check, render_tree_check_with_options,
+    write_batch_check_with_report_options, write_batch_scan_with_report_options,
+    write_tree_check_with_report_options, BatchCheckEntry, BatchReportOptions, BatchScanEntry,
     OutputFormat,
 };
 pub use snapshot::{
@@ -61,8 +62,9 @@ pub use snapshot::{
     parse_scan_snapshot_with_kind, ScanSnapshot, SnapshotEntry, SnapshotKind,
 };
 pub use tree::{
-    render_tree, resolve_dependency_tree, DependencyNode, DependencyStatus, DependencyTree,
-    ResolutionSource, ResolvedLibrarySummary, TreeOptions, TreeSummary, DEFAULT_TREE_MAX_DEPTH,
+    check_dependency_tree, check_dependency_trees, render_tree, resolve_dependency_tree,
+    DependencyNode, DependencyStatus, DependencyTree, ResolutionSource, ResolvedLibrarySummary,
+    TreeCheckReport, TreeOptions, TreeSummary, DEFAULT_TREE_MAX_DEPTH,
 };
 pub use version::{Version, VersionTag};
 pub use walk::{

@@ -1,0 +1,482 @@
+name: 'bincompat'
+description: 'Static ELF64 Linux binary portability, hardening, dependency-tree, and ABI regression CI gate'
+author: 'alexander-src'
+
+branding:
+  icon: 'shield'
+  color: 'blue'
+
+inputs:
+  command:
+    description: 'bincompat subcommand to run (check, scan, diff, tree, or exports)'
+    required: false
+    default: 'check'
+  paths:
+    description: 'Newline-separated binary or directory paths for check, scan, tree, or exports'
+    required: false
+    default: ''
+  baseline:
+    description: 'Baseline ELF64 binary, directory, or JSON snapshot path for diff'
+    required: false
+    default: ''
+  candidate:
+    description: 'Candidate ELF64 binary, directory, or JSON snapshot path for diff'
+    required: false
+    default: ''
+  target:
+    description: 'Built-in Linux distribution target preset (for example rhel-8, ubuntu-22.04, alpine)'
+    required: false
+    default: ''
+  config:
+    description: 'Path to a bincompat.toml policy configuration file'
+    required: false
+    default: ''
+  format:
+    description: 'Primary stdout report format (text, json, markdown, sarif, github, or html)'
+    required: false
+    default: 'github'
+  tree:
+    description: 'Enable --tree transitive DT_NEEDED policy gating on check (true or false)'
+    required: false
+    default: 'false'
+  sysroot:
+    description: 'Sysroot directory for tree or check --tree resolution'
+    required: false
+    default: ''
+  search-path:
+    description: 'Newline-separated extra library search directories for tree or check --tree'
+    required: false
+    default: ''
+  max-depth:
+    description: 'Maximum transitive resolution depth for tree or check --tree'
+    required: false
+    default: ''
+  fail-on-missing:
+    description: 'Fail with exit code 1 if any DT_NEEDED dependency is unresolved (true or false)'
+    required: false
+    default: 'false'
+  recursive:
+    description: 'Enable -r / --recursive directory traversal (true or false)'
+    required: false
+    default: 'false'
+  exclude:
+    description: 'Newline-separated glob patterns passed to --exclude'
+    required: false
+    default: ''
+  require-hardening:
+    description: 'Enable --require-hardening on check (true or false)'
+    required: false
+    default: 'false'
+  extra-args:
+    description: 'Additional whitespace-separated CLI arguments (globs are not expanded)'
+    required: false
+    default: ''
+  sarif-file:
+    description: 'Optional output file path to write a SARIF 2.1.0 report (check, scan, or diff)'
+    required: false
+    default: ''
+  html-file:
+    description: 'Optional output file path to write a self-contained HTML report'
+    required: false
+    default: ''
+  json-file:
+    description: 'Optional output file path to write a JSON report'
+    required: false
+    default: ''
+  version:
+    description: 'Release tag to download (for example v0.5.0 or latest)'
+    required: false
+    default: 'latest'
+  repository:
+    description: 'GitHub repository hosting bincompat releases'
+    required: false
+    default: 'alexander-src/bincompat'
+  binary-path:
+    description: 'Optional path to a preinstalled bincompat binary (skips release download)'
+    required: false
+    default: ''
+  github-token:
+    description: 'Optional GitHub token used if API lookup is needed to resolve version=latest'
+    required: false
+    default: ${{ github.token }}
+  fail-on-error:
+    description: 'Fail the workflow step when bincompat exits non-zero (true or false)'
+    required: false
+    default: 'true'
+
+outputs:
+  exit-code:
+    description: 'Numeric exit code returned by bincompat (0, 1, or 2)'
+    value: ${{ steps.run-bincompat.outputs.exit-code }}
+  status:
+    description: 'Result summary (pass, fail, or error)'
+    value: ${{ steps.run-bincompat.outputs.status }}
+  sarif-file:
+    description: 'Path to the generated SARIF 2.1.0 report file, if requested'
+    value: ${{ steps.run-bincompat.outputs.sarif-file }}
+  html-file:
+    description: 'Path to the generated HTML report file, if requested'
+    value: ${{ steps.run-bincompat.outputs.html-file }}
+  json-file:
+    description: 'Path to the generated JSON report file, if requested'
+    value: ${{ steps.run-bincompat.outputs.json-file }}
+  binary-path:
+    description: 'Resolved path to the bincompat executable'
+    value: ${{ steps.install-bincompat.outputs.binary-path }}
+
+runs:
+  using: 'composite'
+  steps:
+    - name: Install or locate bincompat
+      id: install-bincompat
+      shell: bash
+      env:
+        INPUT_BINARY_PATH: ${{ inputs.binary-path }}
+        INPUT_VERSION: ${{ inputs.version }}
+        INPUT_REPOSITORY: ${{ inputs.repository }}
+        GH_TOKEN: ${{ inputs.github-token }}
+        RUNNER_OS_NAME: ${{ runner.os }}
+        RUNNER_ARCH_NAME: ${{ runner.arch }}
+      run: |
+        set -euo pipefail
+
+        if [ -n "${INPUT_BINARY_PATH}" ]; then
+          if [ ! -f "${INPUT_BINARY_PATH}" ]; then
+            echo "::error::binary-path does not exist: ${INPUT_BINARY_PATH}"
+            exit 2
+          fi
+          chmod +x "${INPUT_BINARY_PATH}" 2>/dev/null || true
+          printf 'binary-path=%s\n' "${INPUT_BINARY_PATH}" >> "${GITHUB_OUTPUT}"
+          exit 0
+        fi
+
+        if ! [[ "${INPUT_REPOSITORY}" =~ ^[A-Za-z0-9_.-]+/[A-Za-z0-9_.-]+$ ]]; then
+          echo "::error::invalid repository format: ${INPUT_REPOSITORY}"
+          exit 2
+        fi
+
+        case "${RUNNER_OS_NAME}:${RUNNER_ARCH_NAME}" in
+          Linux:X64)
+            target="x86_64-unknown-linux-musl"
+            ext="tar.gz"
+            bin_name="bincompat"
+            ;;
+          Linux:ARM64)
+            target="aarch64-unknown-linux-gnu"
+            ext="tar.gz"
+            bin_name="bincompat"
+            ;;
+          macOS:ARM64)
+            target="aarch64-apple-darwin"
+            ext="tar.gz"
+            bin_name="bincompat"
+            ;;
+          macOS:X64)
+            target="x86_64-apple-darwin"
+            ext="tar.gz"
+            bin_name="bincompat"
+            ;;
+          Windows:X64)
+            target="x86_64-pc-windows-msvc"
+            ext="zip"
+            bin_name="bincompat.exe"
+            ;;
+          *)
+            echo "::error::unsupported runner platform: ${RUNNER_OS_NAME}/${RUNNER_ARCH_NAME}"
+            exit 2
+            ;;
+        esac
+
+        tag="${INPUT_VERSION}"
+        if [ "${tag}" = "latest" ]; then
+          effective_url="$(curl -fsSLI -o /dev/null -w '%{url_effective}' "https://github.com/${INPUT_REPOSITORY}/releases/latest")"
+          tag="${effective_url##*/}"
+          if ! [[ "${tag}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+            auth_args=()
+            if [ -n "${GH_TOKEN}" ]; then
+              auth_args=(-H "Authorization: Bearer ${GH_TOKEN}")
+            fi
+            api_body="$(curl -fsSL "${auth_args[@]}" "https://api.github.com/repos/${INPUT_REPOSITORY}/releases/latest")"
+            tag="$(printf '%s\n' "${api_body}" | sed -n 's/.*"tag_name"[[:space:]]*:[[:space:]]*"\([^"]*\)".*/\1/p' | head -n 1)"
+          fi
+        fi
+
+        if ! [[ "${tag}" =~ ^v[0-9A-Za-z._-]+$ ]]; then
+          echo "::error::unable to resolve valid release tag (got '${tag}')"
+          exit 2
+        fi
+
+        stage_name="bincompat-${tag}-${target}"
+        archive="${stage_name}.${ext}"
+        base_url="https://github.com/${INPUT_REPOSITORY}/releases/download/${tag}"
+
+        tmp_root="${RUNNER_TEMP:-/tmp}"
+        work_dir="$(mktemp -d "${tmp_root%/}/bincompat-action.XXXXXX")"
+
+        curl -fsSL -o "${work_dir}/${archive}" "${base_url}/${archive}"
+        curl -fsSL -o "${work_dir}/SHA256SUMS.txt" "${base_url}/SHA256SUMS.txt"
+
+        expected_sha="$(awk -v file="${archive}" '$2 == file || $2 == "*" file { print $1; exit }' "${work_dir}/SHA256SUMS.txt")"
+        if [ -z "${expected_sha}" ]; then
+          echo "::error::checksum entry for ${archive} not found in SHA256SUMS.txt"
+          exit 1
+        fi
+
+        if command -v sha256sum >/dev/null 2>&1; then
+          actual_sha="$(sha256sum "${work_dir}/${archive}" | awk '{ print $1 }')"
+        elif command -v shasum >/dev/null 2>&1; then
+          actual_sha="$(shasum -a 256 "${work_dir}/${archive}" | awk '{ print $1 }')"
+        else
+          echo "::error::neither sha256sum nor shasum is available to verify release checksum"
+          exit 1
+        fi
+
+        if [ "${actual_sha}" != "${expected_sha}" ]; then
+          echo "::error::SHA-256 mismatch for ${archive}: expected ${expected_sha}, got ${actual_sha}"
+          exit 1
+        fi
+
+        extract_dir="${work_dir}/extract"
+        mkdir -p "${extract_dir}"
+        if [ "${ext}" = "tar.gz" ]; then
+          tar -xzf "${work_dir}/${archive}" -C "${extract_dir}"
+        else
+          if command -v unzip >/dev/null 2>&1; then
+            unzip -qo "${work_dir}/${archive}" -d "${extract_dir}"
+          else
+            ARCHIVE_FILE="${work_dir}/${archive}" EXTRACT_DIR="${extract_dir}" \
+              powershell.exe -NoLogo -NoProfile -NonInteractive -Command \
+              'Expand-Archive -LiteralPath $env:ARCHIVE_FILE -DestinationPath $env:EXTRACT_DIR -Force'
+          fi
+        fi
+
+        if [ -f "${extract_dir}/${stage_name}/${bin_name}" ]; then
+          bin_path="${extract_dir}/${stage_name}/${bin_name}"
+        elif [ -f "${extract_dir}/${bin_name}" ]; then
+          bin_path="${extract_dir}/${bin_name}"
+        else
+          echo "::error::extracted archive did not contain ${bin_name}"
+          exit 1
+        fi
+
+        chmod +x "${bin_path}" 2>/dev/null || true
+        printf 'binary-path=%s\n' "${bin_path}" >> "${GITHUB_OUTPUT}"
+
+    - name: Run bincompat
+      id: run-bincompat
+      shell: bash
+      env:
+        BINCOMPAT_BIN: ${{ steps.install-bincompat.outputs.binary-path }}
+        INPUT_COMMAND: ${{ inputs.command }}
+        INPUT_PATHS: ${{ inputs.paths }}
+        INPUT_BASELINE: ${{ inputs.baseline }}
+        INPUT_CANDIDATE: ${{ inputs.candidate }}
+        INPUT_TARGET: ${{ inputs.target }}
+        INPUT_CONFIG: ${{ inputs.config }}
+        INPUT_FORMAT: ${{ inputs.format }}
+        INPUT_TREE: ${{ inputs.tree }}
+        INPUT_SYSROOT: ${{ inputs.sysroot }}
+        INPUT_SEARCH_PATH: ${{ inputs.search-path }}
+        INPUT_MAX_DEPTH: ${{ inputs.max-depth }}
+        INPUT_FAIL_ON_MISSING: ${{ inputs.fail-on-missing }}
+        INPUT_RECURSIVE: ${{ inputs.recursive }}
+        INPUT_EXCLUDE: ${{ inputs.exclude }}
+        INPUT_REQUIRE_HARDENING: ${{ inputs.require-hardening }}
+        INPUT_EXTRA_ARGS: ${{ inputs.extra-args }}
+        INPUT_SARIF_FILE: ${{ inputs.sarif-file }}
+        INPUT_HTML_FILE: ${{ inputs.html-file }}
+        INPUT_JSON_FILE: ${{ inputs.json-file }}
+        INPUT_FAIL_ON_ERROR: ${{ inputs.fail-on-error }}
+      run: |
+        set -euo pipefail
+        set -f
+
+        case "${INPUT_COMMAND}" in
+          check|scan|diff|tree|exports)
+            ;;
+          *)
+            echo "::error::unsupported command '${INPUT_COMMAND}' (expected check, scan, diff, tree, or exports)"
+            exit 2
+            ;;
+        esac
+
+        trim_cr() {
+          printf '%s' "${1%$'\r'}"
+        }
+
+        is_true() {
+          case "$(printf '%s' "$1" | tr '[:upper:]' '[:lower:]')" in
+            true|1|yes) return 0 ;;
+            *) return 1 ;;
+          esac
+        }
+
+        common_args=()
+        pos_args=()
+
+        if [ "${INPUT_COMMAND}" = "check" ]; then
+          if [ -n "${INPUT_CONFIG}" ]; then
+            common_args+=(--config "${INPUT_CONFIG}")
+          fi
+          if [ -n "${INPUT_TARGET}" ]; then
+            common_args+=(--target "${INPUT_TARGET}")
+          fi
+          if is_true "${INPUT_REQUIRE_HARDENING}"; then
+            common_args+=(--require-hardening)
+          fi
+          if is_true "${INPUT_TREE}"; then
+            common_args+=(--tree)
+          fi
+        fi
+
+        if [ "${INPUT_COMMAND}" = "tree" ] || { [ "${INPUT_COMMAND}" = "check" ] && is_true "${INPUT_TREE}"; }; then
+          if [ -n "${INPUT_SYSROOT}" ]; then
+            common_args+=(--sysroot "${INPUT_SYSROOT}")
+          fi
+          if [ -n "${INPUT_SEARCH_PATH}" ]; then
+            while IFS= read -r line || [ -n "${line}" ]; do
+              line="$(trim_cr "${line}")"
+              if [ -n "${line}" ]; then
+                common_args+=(--search-path "${line}")
+              fi
+            done <<< "${INPUT_SEARCH_PATH}"
+          fi
+          if [ -n "${INPUT_MAX_DEPTH}" ]; then
+            common_args+=(--max-depth "${INPUT_MAX_DEPTH}")
+          fi
+          if is_true "${INPUT_FAIL_ON_MISSING}"; then
+            common_args+=(--fail-on-missing)
+          fi
+        fi
+
+        if [ "${INPUT_COMMAND}" != "tree" ]; then
+          if is_true "${INPUT_RECURSIVE}"; then
+            common_args+=(-r)
+          fi
+          if [ -n "${INPUT_EXCLUDE}" ]; then
+            while IFS= read -r line || [ -n "${line}" ]; do
+              line="$(trim_cr "${line}")"
+              if [ -n "${line}" ]; then
+                common_args+=(--exclude "${line}")
+              fi
+            done <<< "${INPUT_EXCLUDE}"
+          fi
+        fi
+
+        if [ -n "${INPUT_EXTRA_ARGS}" ]; then
+          while IFS= read -r line || [ -n "${line}" ]; do
+            line="$(trim_cr "${line}")"
+            if [ -n "${line}" ]; then
+              read -r -a extra_tokens <<< "${line}"
+              for tok in "${extra_tokens[@]}"; do
+                tok="$(trim_cr "${tok}")"
+                if [ -n "${tok}" ]; then
+                  common_args+=("${tok}")
+                fi
+              done
+            fi
+          done <<< "${INPUT_EXTRA_ARGS}"
+        fi
+
+        if [ "${INPUT_COMMAND}" = "diff" ]; then
+          if [ -z "${INPUT_BASELINE}" ] || [ -z "${INPUT_CANDIDATE}" ]; then
+            echo "::error::command=diff requires both 'baseline' and 'candidate' inputs"
+            exit 2
+          fi
+          pos_args+=("${INPUT_BASELINE}" "${INPUT_CANDIDATE}")
+        else
+          while IFS= read -r line || [ -n "${line}" ]; do
+            line="$(trim_cr "${line}")"
+            if [ -n "${line}" ]; then
+              pos_args+=("${line}")
+            fi
+          done <<< "${INPUT_PATHS}"
+          if [ "${#pos_args[@]}" -eq 0 ]; then
+            echo "::error::input 'paths' is required for command '${INPUT_COMMAND}'"
+            exit 2
+          fi
+        fi
+
+        primary_fmt="${INPUT_FORMAT}"
+        if [ -z "${primary_fmt}" ]; then
+          primary_fmt="text"
+        fi
+        if [ "${INPUT_COMMAND}" = "tree" ] || [ "${INPUT_COMMAND}" = "exports" ]; then
+          if [ "${primary_fmt}" = "github" ] || [ "${primary_fmt}" = "sarif" ]; then
+            primary_fmt="text"
+          fi
+        fi
+
+        set +e
+        "${BINCOMPAT_BIN}" "${INPUT_COMMAND}" "${common_args[@]}" --format "${primary_fmt}" -- "${pos_args[@]}"
+        exit_code=$?
+        set -e
+
+        sarif_out=""
+        html_out=""
+        json_out=""
+
+        if [ "${exit_code}" -ne 2 ]; then
+          if [ -n "${INPUT_SARIF_FILE}" ]; then
+            case "${INPUT_COMMAND}" in
+              check|scan|diff)
+                set +e
+                "${BINCOMPAT_BIN}" "${INPUT_COMMAND}" "${common_args[@]}" --format sarif --out "${INPUT_SARIF_FILE}" -- "${pos_args[@]}"
+                sarif_rc=$?
+                set -e
+                if [ "${sarif_rc}" -eq 2 ]; then
+                  exit_code=2
+                else
+                  sarif_out="${INPUT_SARIF_FILE}"
+                fi
+                ;;
+              *)
+                echo "::warning::sarif-file is ignored for command '${INPUT_COMMAND}'"
+                ;;
+            esac
+          fi
+
+          if [ -n "${INPUT_HTML_FILE}" ]; then
+            set +e
+            "${BINCOMPAT_BIN}" "${INPUT_COMMAND}" "${common_args[@]}" --format html --out "${INPUT_HTML_FILE}" -- "${pos_args[@]}"
+            html_rc=$?
+            set -e
+            if [ "${html_rc}" -eq 2 ]; then
+              exit_code=2
+            else
+              html_out="${INPUT_HTML_FILE}"
+            fi
+          fi
+
+          if [ -n "${INPUT_JSON_FILE}" ]; then
+            set +e
+            "${BINCOMPAT_BIN}" "${INPUT_COMMAND}" "${common_args[@]}" --format json --out "${INPUT_JSON_FILE}" -- "${pos_args[@]}"
+            json_rc=$?
+            set -e
+            if [ "${json_rc}" -eq 2 ]; then
+              exit_code=2
+            else
+              json_out="${INPUT_JSON_FILE}"
+            fi
+          fi
+        fi
+
+        if [ "${exit_code}" -eq 0 ]; then
+          status="pass"
+        elif [ "${exit_code}" -eq 1 ]; then
+          status="fail"
+        else
+          status="error"
+        fi
+
+        {
+          printf 'exit-code=%s\n' "${exit_code}"
+          printf 'status=%s\n' "${status}"
+          printf 'sarif-file=%s\n' "${sarif_out}"
+          printf 'html-file=%s\n' "${html_out}"
+          printf 'json-file=%s\n' "${json_out}"
+        } >> "${GITHUB_OUTPUT}"
+
+        if [ "${exit_code}" -ne 0 ] && is_true "${INPUT_FAIL_ON_ERROR}"; then
+          exit "${exit_code}"
+        fi

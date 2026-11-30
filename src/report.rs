@@ -8,10 +8,11 @@ use crate::distro::{evaluate_distro_matrix, DistroCompatibility, DISTRO_BASELINE
 use crate::elf::{AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties, RelroStatus};
 use crate::error::{BincompatError, Result};
 use crate::html::{
-    render_batch_check_html, render_batch_diff_html, render_batch_scan_html, render_check_html,
-    render_diff_html, render_scan_html, render_targets_html,
+    render_batch_check_html_with_tree, render_batch_diff_html, render_batch_scan_html,
+    render_check_html, render_diff_html, render_scan_html, render_targets_html,
 };
 use crate::policy::{Policy, PolicyEvaluation, Violation};
+use crate::tree::TreeCheckReport;
 
 const SAMPLE_SYMBOL_LIMIT: usize = 6;
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -249,6 +250,21 @@ pub fn write_batch_scan_with_report_options<W: IoWrite + ?Sized>(
     }
 }
 
+#[derive(Clone, Copy)]
+struct TreeCheckCtx<'a> {
+    tree_mode: bool,
+    missing: &'a [String],
+    fail_on_missing: bool,
+}
+
+impl TreeCheckCtx<'static> {
+    const NONE: Self = Self {
+        tree_mode: false,
+        missing: &[],
+        fail_on_missing: false,
+    };
+}
+
 /// Streams batch `bincompat check` output directly to `writer`, avoiding large
 /// intermediate report allocations on multi-thousand binary JSON checks.
 pub fn write_batch_check_with_report_options<W: IoWrite + ?Sized>(
@@ -257,6 +273,33 @@ pub fn write_batch_check_with_report_options<W: IoWrite + ?Sized>(
     entries: &[BatchCheckEntry],
     policy: &Policy,
     options: BatchReportOptions,
+) -> std::io::Result<()> {
+    write_batch_check_inner(writer, format, entries, policy, options, TreeCheckCtx::NONE)
+}
+
+/// Streams `bincompat check --tree` output directly to `writer` across all 6 formats.
+pub fn write_tree_check_with_report_options<W: IoWrite + ?Sized>(
+    writer: &mut W,
+    format: OutputFormat,
+    report: &TreeCheckReport,
+    policy: &Policy,
+    options: BatchReportOptions,
+) -> std::io::Result<()> {
+    let ctx = TreeCheckCtx {
+        tree_mode: true,
+        missing: &report.missing_libraries,
+        fail_on_missing: report.fail_on_missing,
+    };
+    write_batch_check_inner(writer, format, &report.entries, policy, options, ctx)
+}
+
+fn write_batch_check_inner<W: IoWrite + ?Sized>(
+    writer: &mut W,
+    format: OutputFormat,
+    entries: &[BatchCheckEntry],
+    policy: &Policy,
+    options: BatchReportOptions,
+    tree_ctx: TreeCheckCtx<'_>,
 ) -> std::io::Result<()> {
     match format {
         OutputFormat::Json => {
@@ -272,13 +315,38 @@ pub fn write_batch_check_with_report_options<W: IoWrite + ?Sized>(
                 options.skipped_non_elf,
                 options.excluded,
                 symbol_limit,
+                tree_ctx,
             )
         }
         _ => {
-            let rendered = render_batch_check_with_report_options(format, entries, policy, options);
+            let rendered = render_batch_check_inner(format, entries, policy, options, tree_ctx);
             writer.write_all(rendered.as_bytes())
         }
     }
+}
+
+/// Renders `bincompat check --tree` output in the requested format.
+pub fn render_tree_check(
+    format: OutputFormat,
+    report: &TreeCheckReport,
+    policy: &Policy,
+) -> String {
+    render_tree_check_with_options(format, report, policy, BatchReportOptions::default())
+}
+
+/// Renders `bincompat check --tree` output with full discovery and formatting options.
+pub fn render_tree_check_with_options(
+    format: OutputFormat,
+    report: &TreeCheckReport,
+    policy: &Policy,
+    options: BatchReportOptions,
+) -> String {
+    let ctx = TreeCheckCtx {
+        tree_mode: true,
+        missing: &report.missing_libraries,
+        fail_on_missing: report.fail_on_missing,
+    };
+    render_batch_check_inner(format, &report.entries, policy, options, ctx)
 }
 
 /// Renders batch `bincompat check` output across multiple ELF64 binaries.
@@ -318,6 +386,16 @@ pub fn render_batch_check_with_report_options(
     policy: &Policy,
     options: BatchReportOptions,
 ) -> String {
+    render_batch_check_inner(format, entries, policy, options, TreeCheckCtx::NONE)
+}
+
+fn render_batch_check_inner(
+    format: OutputFormat,
+    entries: &[BatchCheckEntry],
+    policy: &Policy,
+    options: BatchReportOptions,
+    tree_ctx: TreeCheckCtx<'_>,
+) -> String {
     let symbol_limit = if options.all_symbols {
         usize::MAX
     } else {
@@ -330,6 +408,7 @@ pub fn render_batch_check_with_report_options(
             options.skipped_non_elf,
             options.excluded,
             symbol_limit,
+            tree_ctx,
         ),
         OutputFormat::Json => render_batch_check_json(
             entries,
@@ -337,6 +416,7 @@ pub fn render_batch_check_with_report_options(
             options.skipped_non_elf,
             options.excluded,
             symbol_limit,
+            tree_ctx,
         ),
         OutputFormat::Markdown => render_batch_check_markdown(
             entries,
@@ -344,25 +424,31 @@ pub fn render_batch_check_with_report_options(
             options.skipped_non_elf,
             options.excluded,
             symbol_limit,
+            tree_ctx,
         ),
         OutputFormat::Sarif => render_batch_check_sarif(
             entries,
             options.skipped_non_elf,
             options.excluded,
             symbol_limit,
+            tree_ctx,
         ),
         OutputFormat::Github => render_batch_check_github(
             entries,
             options.skipped_non_elf,
             options.excluded,
             symbol_limit,
+            tree_ctx,
         ),
-        OutputFormat::Html => render_batch_check_html(
+        OutputFormat::Html => render_batch_check_html_with_tree(
             entries,
             policy,
             options.skipped_non_elf,
             options.excluded,
             symbol_limit,
+            tree_ctx.tree_mode,
+            tree_ctx.missing,
+            tree_ctx.fail_on_missing,
         ),
     }
 }
@@ -2723,10 +2809,12 @@ fn render_batch_check_text(
     skipped_non_elf: usize,
     excluded: usize,
     symbol_limit: usize,
+    tree_ctx: TreeCheckCtx<'_>,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
     let failed = scanned - passed;
+    let overall_passed = failed == 0 && !(tree_ctx.fail_on_missing && !tree_ctx.missing.is_empty());
     let total_suppressed: usize = entries
         .iter()
         .map(|e| e.evaluation.suppressed_symbols.len())
@@ -2739,9 +2827,10 @@ fn render_batch_check_text(
     };
 
     let mut out = String::new();
+    let mode_label = if tree_ctx.tree_mode { "tree" } else { "batch" };
     let _ = writeln!(
         out,
-        "bincompat check (batch: {scanned} binary/binaries, rules: {rules_str})"
+        "bincompat check ({mode_label}: {scanned} binary/binaries, rules: {rules_str})"
     );
 
     let path_width = entries
@@ -2818,8 +2907,25 @@ fn render_batch_check_text(
         }
     }
 
+    if !tree_ctx.missing.is_empty() {
+        let _ = writeln!(out);
+        let note = if tree_ctx.fail_on_missing {
+            " (failing due to --fail-on-missing)"
+        } else {
+            ""
+        };
+        let _ = writeln!(
+            out,
+            "Missing Dependencies ({}){note}:",
+            tree_ctx.missing.len()
+        );
+        for lib in tree_ctx.missing {
+            let _ = writeln!(out, "  - {lib}");
+        }
+    }
+
     let _ = writeln!(out);
-    let overall = if failed == 0 { "PASS" } else { "FAIL" };
+    let overall = if overall_passed { "PASS" } else { "FAIL" };
     let excl_part = if excluded > 0 {
         format!(", excluded: {excluded}")
     } else {
@@ -2830,9 +2936,14 @@ fn render_batch_check_text(
     } else {
         String::new()
     };
+    let miss_part = if tree_ctx.tree_mode && !tree_ctx.missing.is_empty() {
+        format!(", missing: {}", tree_ctx.missing.len())
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "Policy Status: {overall} (scanned: {scanned}, passed: {passed}, failed: {failed}, skipped: {skipped_non_elf}{excl_part}{supp_part})"
+        "Policy Status: {overall} (scanned: {scanned}, passed: {passed}, failed: {failed}, skipped: {skipped_non_elf}{excl_part}{supp_part}{miss_part})"
     );
     out
 }
@@ -3006,10 +3117,12 @@ fn write_batch_check_json<W: IoWrite + ?Sized>(
     skipped_non_elf: usize,
     excluded: usize,
     symbol_limit: usize,
+    tree_ctx: TreeCheckCtx<'_>,
 ) -> std::io::Result<()> {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
     let failed = scanned - passed;
+    let overall_passed = failed == 0 && !(tree_ctx.fail_on_missing && !tree_ctx.missing.is_empty());
     let total_suppressed: usize = entries
         .iter()
         .map(|e| e.evaluation.suppressed_symbols.len())
@@ -3021,14 +3134,26 @@ fn write_batch_check_json<W: IoWrite + ?Sized>(
     push_json_kv_str(&mut buf, 2, "schema_version", "1", true);
     push_json_kv_str(&mut buf, 2, "tool_version", VERSION_STR, true);
     push_json_kv_str(&mut buf, 2, "command", "check", true);
+    if tree_ctx.tree_mode {
+        buf.push_str("  \"tree\": true,\n");
+    }
     buf.push_str("  \"passed\": ");
-    push_json_bool(&mut buf, failed == 0);
+    push_json_bool(&mut buf, overall_passed);
     buf.push_str(",\n");
     push_json_str_array_field(&mut buf, 2, "rules", &rules, true);
-    let _ = writeln!(
-        buf,
-        "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}}},"
-    );
+    if tree_ctx.tree_mode {
+        push_json_str_array_field(&mut buf, 2, "missing_dependencies", tree_ctx.missing, true);
+        let _ = writeln!(
+            buf,
+            "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"missing_dependencies\": {}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}}},",
+            tree_ctx.missing.len()
+        );
+    } else {
+        let _ = writeln!(
+            buf,
+            "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}}},"
+        );
+    }
     buf.push_str("  \"results\": [");
     if entries.is_empty() {
         buf.push_str("]\n}\n");
@@ -3090,41 +3215,20 @@ fn render_batch_check_json(
     skipped_non_elf: usize,
     excluded: usize,
     symbol_limit: usize,
+    tree_ctx: TreeCheckCtx<'_>,
 ) -> String {
-    let scanned = entries.len();
-    let passed = entries.iter().filter(|e| e.evaluation.passed).count();
-    let failed = scanned - passed;
-    let total_suppressed: usize = entries
-        .iter()
-        .map(|e| e.evaluation.suppressed_symbols.len())
-        .sum();
-    let rules = policy_rule_labels(policy);
-
-    let mut out = String::with_capacity(entries.len().saturating_mul(2048) + 256);
-    out.push_str("{\n");
-    push_json_kv_str(&mut out, 2, "schema_version", "1", true);
-    push_json_kv_str(&mut out, 2, "tool_version", VERSION_STR, true);
-    push_json_kv_str(&mut out, 2, "command", "check", true);
-    out.push_str("  \"passed\": ");
-    push_json_bool(&mut out, failed == 0);
-    out.push_str(",\n");
-    push_json_str_array_field(&mut out, 2, "rules", &rules, true);
-    let _ = writeln!(
-        out,
-        "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}}},"
-    );
-    out.push_str("  \"results\": [");
-    if entries.is_empty() {
-        out.push_str("]\n");
-    } else {
-        out.push('\n');
-        for (i, entry) in entries.iter().enumerate() {
-            push_batch_check_json_entry(&mut out, entry, symbol_limit, i + 1 < entries.len());
-        }
-        out.push_str("  ]\n");
-    }
-    out.push_str("}\n");
-    out
+    let mut bytes = Vec::with_capacity(entries.len().saturating_mul(2048) + 256);
+    write_batch_check_json(
+        &mut bytes,
+        entries,
+        policy,
+        skipped_non_elf,
+        excluded,
+        symbol_limit,
+        tree_ctx,
+    )
+    .expect("in-memory write cannot fail");
+    String::from_utf8(bytes).expect("JSON output is valid UTF-8")
 }
 
 fn render_batch_scan_markdown(
@@ -3208,15 +3312,17 @@ fn render_batch_check_markdown(
     skipped_non_elf: usize,
     excluded: usize,
     symbol_limit: usize,
+    tree_ctx: TreeCheckCtx<'_>,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
     let failed = scanned - passed;
+    let overall_passed = failed == 0 && !(tree_ctx.fail_on_missing && !tree_ctx.missing.is_empty());
     let total_suppressed: usize = entries
         .iter()
         .map(|e| e.evaluation.suppressed_symbols.len())
         .sum();
-    let status_word = if failed == 0 { "PASS" } else { "FAIL" };
+    let status_word = if overall_passed { "PASS" } else { "FAIL" };
     let rules = policy_rule_labels(policy);
     let rules_str = if rules.is_empty() {
         "(none)".to_string()
@@ -3229,9 +3335,14 @@ fn render_batch_check_markdown(
     };
 
     let mut out = String::new();
+    let heading = if tree_ctx.tree_mode {
+        "bincompat check --tree"
+    } else {
+        "bincompat check"
+    };
     let _ = writeln!(
         out,
-        "## bincompat check: {status_word} ({passed}/{scanned} passed)"
+        "## {heading}: {status_word} ({passed}/{scanned} passed)"
     );
     let _ = writeln!(out);
     let _ = writeln!(out, "Rules: {rules_str}");
@@ -3293,6 +3404,15 @@ fn render_batch_check_markdown(
         }
     }
 
+    if !tree_ctx.missing.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "### Missing Dependencies");
+        let _ = writeln!(out);
+        for lib in tree_ctx.missing {
+            let _ = writeln!(out, "- {}", md_code(lib));
+        }
+    }
+
     let _ = writeln!(out);
     let excl_part = if excluded > 0 {
         format!(", {excluded} excluded")
@@ -3304,9 +3424,17 @@ fn render_batch_check_markdown(
     } else {
         String::new()
     };
+    let miss_part = if tree_ctx.tree_mode && !tree_ctx.missing.is_empty() {
+        format!(
+            ", {} missing dependency/dependencies",
+            tree_ctx.missing.len()
+        )
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "Summary: {scanned} scanned, {passed} passed, {failed} failed, {skipped_non_elf} skipped non-ELF{excl_part}{supp_part}."
+        "Summary: {scanned} scanned, {passed} passed, {failed} failed, {skipped_non_elf} skipped non-ELF{excl_part}{supp_part}{miss_part}."
     );
     out
 }
@@ -3388,10 +3516,12 @@ fn render_batch_check_sarif(
     skipped_non_elf: usize,
     excluded: usize,
     symbol_limit: usize,
+    tree_ctx: TreeCheckCtx<'_>,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
     let failed = scanned - passed;
+    let execution_ok = !(tree_ctx.fail_on_missing && !tree_ctx.missing.is_empty());
     let total_suppressed: usize = entries
         .iter()
         .map(|e| e.evaluation.suppressed_symbols.len())
@@ -3416,7 +3546,35 @@ fn render_batch_check_sarif(
     out.push_str("  \"runs\": [\n");
     out.push_str("    {\n");
     push_sarif_tool(&mut out, 6, CHECK_SARIF_RULES);
-    out.push_str("      \"invocations\": [{\"executionSuccessful\": true}],\n");
+    if tree_ctx.missing.is_empty() {
+        let _ = writeln!(
+            out,
+            "      \"invocations\": [{{\"executionSuccessful\": {execution_ok}}}],"
+        );
+    } else {
+        let level = if tree_ctx.fail_on_missing {
+            "error"
+        } else {
+            "warning"
+        };
+        out.push_str("      \"invocations\": [{\n");
+        let _ = writeln!(out, "        \"executionSuccessful\": {execution_ok},");
+        out.push_str("        \"toolExecutionNotifications\": [\n");
+        for (i, lib) in tree_ctx.missing.iter().enumerate() {
+            let comma = if i + 1 < tree_ctx.missing.len() {
+                ","
+            } else {
+                ""
+            };
+            let _ = writeln!(
+                out,
+                "          {{\"level\": \"{level}\", \"message\": {{\"text\": {}}}}}{comma}",
+                json_str(&format!("unresolved DT_NEEDED dependency: {lib}"))
+            );
+        }
+        out.push_str("        ]\n");
+        out.push_str("      }],\n");
+    }
     push_sarif_artifacts(&mut out, &uris);
     out.push_str("      \"results\": [");
     if items.is_empty() {
@@ -3439,10 +3597,18 @@ fn render_batch_check_sarif(
         }
         out.push_str("      ],\n");
     }
-    let _ = writeln!(
-        out,
-        "      \"properties\": {{\"command\": \"check\", \"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skippedNonElf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressedSymbols\": {total_suppressed}}}"
-    );
+    if tree_ctx.tree_mode {
+        let _ = writeln!(
+            out,
+            "      \"properties\": {{\"command\": \"check\", \"tree\": true, \"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"missingDependencies\": {}, \"skippedNonElf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressedSymbols\": {total_suppressed}}}",
+            tree_ctx.missing.len()
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "      \"properties\": {{\"command\": \"check\", \"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skippedNonElf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressedSymbols\": {total_suppressed}}}"
+        );
+    }
     out.push_str("    }\n");
     out.push_str("  ]\n");
     out.push_str("}\n");
@@ -3462,15 +3628,18 @@ fn render_batch_check_github(
     skipped_non_elf: usize,
     excluded: usize,
     symbol_limit: usize,
+    tree_ctx: TreeCheckCtx<'_>,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
+    let overall_passed =
+        passed == scanned && !(tree_ctx.fail_on_missing && !tree_ctx.missing.is_empty());
     let total_suppressed: usize = entries
         .iter()
         .map(|e| e.evaluation.suppressed_symbols.len())
         .sum();
     let mut out = String::new();
-    if passed == scanned {
+    if overall_passed {
         let excl_part = if excluded > 0 {
             format!(", excluded {excluded}")
         } else {
@@ -3489,6 +3658,14 @@ fn render_batch_check_github(
                 "PASS: {passed}/{scanned} binaries passed policy checks (skipped {skipped_non_elf} non-ELF{excl_part}{supp_part})"
             ))
         );
+        for lib in tree_ctx.missing {
+            let _ = writeln!(
+                out,
+                "::warning title={}::{}",
+                github_escape_property("bincompat missing dependency"),
+                github_escape_data(&format!("unresolved DT_NEEDED library: {lib}"))
+            );
+        }
         return out;
     }
     for entry in entries {
@@ -3505,6 +3682,19 @@ fn render_batch_check_github(
                 github_escape_data(&msg)
             );
         }
+    }
+    for lib in tree_ctx.missing {
+        let level = if tree_ctx.fail_on_missing {
+            "error"
+        } else {
+            "warning"
+        };
+        let _ = writeln!(
+            out,
+            "::{level} title={}::{}",
+            github_escape_property("bincompat missing dependency"),
+            github_escape_data(&format!("unresolved DT_NEEDED library: {lib}"))
+        );
     }
     out
 }

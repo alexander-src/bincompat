@@ -714,16 +714,21 @@ pub(crate) fn render_check_html(
     out
 }
 
-pub(crate) fn render_batch_check_html(
+#[allow(clippy::too_many_arguments)]
+pub(crate) fn render_batch_check_html_with_tree(
     entries: &[BatchCheckEntry],
     policy: &Policy,
     skipped_non_elf: usize,
     excluded: usize,
     symbol_limit: usize,
+    tree_mode: bool,
+    missing_deps: &[String],
+    fail_on_missing: bool,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
     let failed = scanned - passed;
+    let overall_passed = failed == 0 && !(fail_on_missing && !missing_deps.is_empty());
     let total_violations: usize = entries.iter().map(|e| e.evaluation.violations.len()).sum();
     let total_suppressed: usize = entries
         .iter()
@@ -731,18 +736,26 @@ pub(crate) fn render_batch_check_html(
         .sum();
     let rules = policy_rule_labels(policy);
 
+    let title = if tree_mode {
+        "bincompat dependency-tree policy check report"
+    } else {
+        "bincompat batch policy check report"
+    };
     let mut out = String::with_capacity(entries.len().saturating_mul(400) + 4096);
     push_html_doc_start(
         &mut out,
-        "bincompat batch policy check report",
+        title,
         &format!("{scanned} binary/binaries evaluated"),
-        Some(failed == 0),
+        Some(overall_passed),
     );
     out.push_str("<section class=\"cards\">\n");
     push_card(&mut out, "Scanned", &scanned.to_string());
     push_card(&mut out, "Passed", &passed.to_string());
     push_card(&mut out, "Failed", &failed.to_string());
     push_card(&mut out, "Violations", &total_violations.to_string());
+    if tree_mode {
+        push_card(&mut out, "Missing Deps", &missing_deps.len().to_string());
+    }
     push_card(&mut out, "Skipped Non-ELF", &skipped_non_elf.to_string());
     push_card(&mut out, "Excluded", &excluded.to_string());
     out.push_str("</section>\n");
@@ -781,6 +794,26 @@ pub(crate) fn render_batch_check_html(
             for v in &entry.evaluation.violations {
                 push_violation_row(&mut out, Some(&entry.path), v, symbol_limit);
             }
+        }
+        out.push_str("</tbody></table></div>\n");
+    }
+
+    if !missing_deps.is_empty() {
+        let severity_badge = if fail_on_missing {
+            ("badge-fail", "ERROR")
+        } else {
+            ("badge-warn", "WARN")
+        };
+        out.push_str("<h2>Missing Dependencies</h2>\n<div class=\"table-wrap\"><table>\n");
+        out.push_str(
+            "<thead><tr><th>Severity</th><th>Unresolved DT_NEEDED</th></tr></thead>\n<tbody>\n",
+        );
+        for lib in missing_deps {
+            out.push_str("<tr><td>");
+            push_badge(&mut out, severity_badge.0, severity_badge.1);
+            out.push_str("</td><td><code>");
+            push_html_escaped(&mut out, lib);
+            out.push_str("</code></td></tr>\n");
         }
         out.push_str("</tbody></table></div>\n");
     }
