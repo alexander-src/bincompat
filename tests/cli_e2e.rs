@@ -987,9 +987,35 @@ fn cli_symbol_suppressions_toml_config_and_exclude_end_to_end() {
             .unwrap();
         assert_eq!(comp.status.code(), Some(0));
         let script = String::from_utf8(comp.stdout).unwrap();
-        for flag in ["allow-symbol", "ignore-weak-symbols", "exclude"] {
+        for flag in [
+            "allow-symbol",
+            "ignore-weak-symbols",
+            "ignore-needed",
+            "ignore-rpath",
+            "ignore-interp",
+            "ignore-hardening",
+            "exclude",
+        ] {
             assert!(script.contains(flag), "{shell} completion missing {flag}");
         }
+    }
+
+    // diff --help documents all directory diff and ignore options
+    let diff_help = Command::new(bin).args(["diff", "--help"]).output().unwrap();
+    assert_eq!(diff_help.status.code(), Some(0));
+    let diff_help_str = String::from_utf8(diff_help.stdout).unwrap();
+    for flag in [
+        "--recursive",
+        "--exclude",
+        "--ignore-needed",
+        "--ignore-rpath",
+        "--ignore-interp",
+        "--ignore-hardening",
+    ] {
+        assert!(
+            diff_help_str.contains(flag),
+            "diff --help missing {flag}:\n{diff_help_str}"
+        );
     }
 
     let _ = fs::remove_dir_all(&dir);

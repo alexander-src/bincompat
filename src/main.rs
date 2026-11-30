@@ -6,11 +6,12 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bincompat::{
-    analyze_file, diff_analyses, discover_targets, load_policy_config,
-    render_batch_check_with_report_options, render_batch_scan_with_report_options,
-    render_check_with_options, render_completions, render_diff, render_scan_with_options,
-    render_targets, BatchCheckEntry, BatchReportOptions, BatchScanEntry, BincompatError,
-    DiscoverOptions, OutputFormat, Policy, RelroStatus, Result, Shell, Version,
+    analyze_file, diff_analyses_with_options, diff_directories, discover_targets,
+    load_policy_config, render_batch_check_with_report_options, render_batch_diff,
+    render_batch_scan_with_report_options, render_check_with_options, render_completions,
+    render_diff, render_scan_with_options, render_targets, BatchCheckEntry, BatchReportOptions,
+    BatchScanEntry, BincompatError, DiffOptions, DiscoverOptions, OutputFormat, Policy,
+    RelroStatus, Result, Shell, Version,
 };
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -72,6 +73,12 @@ CHECK OPTIONS:
   -q, --quiet                  Suppress stdout report when check passes (exit 0)
 
 DIFF OPTIONS:
+  -r, --recursive              Descend recursively when diffing two directories
+  --exclude <GLOB>             Exclude matching files/dirs during directory diffs (repeatable)
+  --ignore-needed              Ignore DT_NEEDED library additions and removals (BC101)
+  --ignore-rpath               Ignore DT_RPATH and DT_RUNPATH changes (BC104)
+  --ignore-interp              Ignore PT_INTERP dynamic linker changes (BC106)
+  --ignore-hardening           Ignore hardening and GNU property ISA regressions (BC105/BC107)
   -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
 
 EXIT CODES:
@@ -149,12 +156,19 @@ Passing a directory skips non-ELF and ELF32 files automatically; explicit single
 ";
 
 const DIFF_USAGE: &str = "\
-bincompat diff - Compare baseline and candidate ELF64 binaries for regressions
+bincompat diff - Compare baseline and candidate ELF64 binaries or directories for regressions
 
 USAGE:
   bincompat diff [options] [--] <baseline> <candidate>
 
 OPTIONS:
+  -r, --recursive              Descend recursively into subdirectories when diffing directories
+                               (default compares top-level entries; never follows symlinks)
+  --exclude <GLOB>             Exclude matching files/dirs during directory diffs (repeatable)
+  --ignore-needed              Ignore DT_NEEDED library additions and removals (BC101)
+  --ignore-rpath               Ignore DT_RPATH and DT_RUNPATH changes (BC104)
+  --ignore-interp              Ignore PT_INTERP dynamic linker changes (BC106)
+  --ignore-hardening           Ignore hardening and GNU property ISA regressions (BC105/BC107)
   --format <FMT>               Output format: text (default), json, markdown, sarif, github
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
@@ -162,6 +176,8 @@ OPTIONS:
   --                           End of options (allows paths starting with '-')
 
 All value-taking long options accept both `--flag value` and `--flag=value`.
+When both arguments are directories, ELF64 binaries are paired by relative path; exit code 1 is
+returned if any matched binary has regressions, while added and removed binaries are listed in the report.
 ";
 
 const TARGETS_USAGE: &str = "\
@@ -251,6 +267,9 @@ enum Command {
         format: OutputFormat,
         out: Option<PathBuf>,
         quiet: bool,
+        recursive: bool,
+        excludes: Vec<String>,
+        options: DiffOptions,
     },
 }
 
@@ -456,10 +475,46 @@ fn run(args: &[String]) -> Result<u8> {
             format,
             out,
             quiet,
+            recursive,
+            excludes,
+            options,
         } => {
+            let base_meta = fs::metadata(&baseline).map_err(|source| BincompatError::Io {
+                path: baseline.clone(),
+                source,
+            })?;
+            let cand_meta = fs::metadata(&candidate).map_err(|source| BincompatError::Io {
+                path: candidate.clone(),
+                source,
+            })?;
+            let base_is_dir = base_meta.is_dir();
+            let cand_is_dir = cand_meta.is_dir();
+            if base_is_dir != cand_is_dir {
+                return Err(BincompatError::InvalidArgument(
+                    "cannot diff a directory against a single file (pass two files or two directories)"
+                        .to_string(),
+                ));
+            }
+            if base_is_dir && cand_is_dir {
+                let report = diff_directories(
+                    &baseline,
+                    &candidate,
+                    DiscoverOptions {
+                        recursive,
+                        excludes,
+                    },
+                    options,
+                )?;
+                if !(quiet && report.passed && out.is_none()) {
+                    let rendered = render_batch_diff(format, &report);
+                    emit_output(&rendered, out.as_deref())?;
+                }
+                return Ok(if report.passed { 0 } else { 1 });
+            }
+
             let base_analysis = analyze_file(&baseline)?;
             let cand_analysis = analyze_file(&candidate)?;
-            let diff = diff_analyses(&base_analysis, &cand_analysis);
+            let diff = diff_analyses_with_options(&base_analysis, &cand_analysis, options);
             if !(quiet && diff.passed && out.is_none()) {
                 let base_label = baseline.display().to_string();
                 let cand_label = candidate.display().to_string();
@@ -784,6 +839,9 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
     let mut format = OutputFormat::Text;
     let mut out: Option<PathBuf> = None;
     let mut quiet = false;
+    let mut recursive = false;
+    let mut excludes: Vec<String> = Vec::new();
+    let mut options = DiffOptions::default();
     let mut after_sentinel = false;
     let mut idx = 0usize;
 
@@ -826,6 +884,31 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 quiet = true;
             }
+            "-r" | "--recursive" => {
+                reject_inline_value(flag, inline)?;
+                recursive = true;
+            }
+            "--exclude" => {
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--exclude", inline, "glob pattern")?;
+                excludes.push(raw.to_string());
+            }
+            "--ignore-needed" => {
+                reject_inline_value(flag, inline)?;
+                options.ignore_needed = true;
+            }
+            "--ignore-rpath" => {
+                reject_inline_value(flag, inline)?;
+                options.ignore_rpath = true;
+            }
+            "--ignore-interp" => {
+                reject_inline_value(flag, inline)?;
+                options.ignore_interp = true;
+            }
+            "--ignore-hardening" => {
+                reject_inline_value(flag, inline)?;
+                options.ignore_hardening = true;
+            }
             other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
                     "unknown option '{arg}'"
@@ -848,7 +931,7 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
 
     let (Some(baseline), Some(candidate)) = (baseline, candidate) else {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat diff <baseline> <candidate> [--format text|json|markdown|sarif|github] [--out <FILE>] [--quiet]"
+            "usage: bincompat diff <baseline> <candidate> [-r|--recursive] [--exclude <GLOB>] [--ignore-needed] [--ignore-rpath] [--ignore-interp] [--ignore-hardening] [--format text|json|markdown|sarif|github] [--out <FILE>] [--quiet]"
                 .to_string(),
         ));
     };
@@ -858,6 +941,9 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
         format,
         out,
         quiet,
+        recursive,
+        excludes,
+        options,
     })
 }
 
@@ -1396,6 +1482,14 @@ mod tests {
     fn parses_diff_targets_and_completions_commands() {
         let diff_cmd = parse_args(&strs(&[
             "diff",
+            "-r",
+            "--exclude=*.debug",
+            "--exclude",
+            "tests/*",
+            "--ignore-needed",
+            "--ignore-rpath",
+            "--ignore-interp",
+            "--ignore-hardening",
             "--format=github",
             "-q",
             "--out=diff.txt",
@@ -1412,6 +1506,14 @@ mod tests {
                 format: OutputFormat::Github,
                 out: Some(PathBuf::from("diff.txt")),
                 quiet: true,
+                recursive: true,
+                excludes: vec!["*.debug".to_string(), "tests/*".to_string()],
+                options: DiffOptions {
+                    ignore_needed: true,
+                    ignore_rpath: true,
+                    ignore_interp: true,
+                    ignore_hardening: true,
+                },
             }
         );
 
@@ -1482,6 +1584,12 @@ mod tests {
             &["check", "--exclude=", "--target=rhel-8", "app"],
             &["diff", "only-one.elf"],
             &["diff", "a.elf", "b.elf", "c.elf"],
+            &["diff", "--recursive=true", "a", "b"],
+            &["diff", "--exclude=", "a", "b"],
+            &["diff", "--ignore-needed=1", "a", "b"],
+            &["diff", "--ignore-rpath=true", "a", "b"],
+            &["diff", "--ignore-interp=1", "a", "b"],
+            &["diff", "--ignore-hardening=true", "a", "b"],
             &["targets", "--format=sarif"],
             &["targets", "unexpected-arg"],
             &["completions"],

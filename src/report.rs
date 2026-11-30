@@ -1,6 +1,6 @@
 use std::fmt::Write;
 
-use crate::diff::{BinaryDiff, DiffRegression};
+use crate::diff::{BatchDiffReport, BinaryDiff, DiffImprovements, DiffRegression};
 use crate::distro::{evaluate_distro_matrix, DistroCompatibility, DISTRO_BASELINES};
 use crate::elf::{AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties, RelroStatus};
 use crate::error::{BincompatError, Result};
@@ -141,6 +141,17 @@ pub fn render_diff(
         OutputFormat::Markdown => render_diff_markdown(baseline_label, candidate_label, diff),
         OutputFormat::Sarif => render_diff_sarif(baseline_label, candidate_label, diff),
         OutputFormat::Github => render_diff_github(baseline_label, candidate_label, diff),
+    }
+}
+
+/// Renders directory-to-directory `bincompat diff` output across all 5 formats.
+pub fn render_batch_diff(format: OutputFormat, report: &BatchDiffReport) -> String {
+    match format {
+        OutputFormat::Text => render_batch_diff_text(report),
+        OutputFormat::Json => render_batch_diff_json(report),
+        OutputFormat::Markdown => render_batch_diff_markdown(report),
+        OutputFormat::Sarif => render_batch_diff_sarif(report),
+        OutputFormat::Github => render_batch_diff_github(report),
     }
 }
 
@@ -773,6 +784,126 @@ fn write_violation_text_with_limit(out: &mut String, violation: &Violation, symb
     }
 }
 
+fn write_diff_regression_text(out: &mut String, indent: &str, reg: &DiffRegression) {
+    match reg {
+        DiffRegression::AddedNeeded { library } => {
+            let _ = writeln!(out, "{indent}[NEEDED] added DT_NEEDED library: {library}");
+        }
+        DiffRegression::VersionBumped {
+            family,
+            baseline_max,
+            candidate_max,
+            library,
+            raw_tag,
+            symbols,
+        } => {
+            let prev = baseline_max
+                .as_ref()
+                .map_or_else(|| "none".to_string(), ToString::to_string);
+            let _ = writeln!(
+                out,
+                "{indent}[VERSION] {family} floor increased ({prev} -> {candidate_max}): {raw_tag} ({library}, {} symbol(s)):",
+                symbols.len()
+            );
+            if symbols.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "{indent}  - (referenced in .gnu.version_r with no undefined .dynsym symbols)"
+                );
+            } else {
+                for sym in symbols {
+                    let _ = writeln!(out, "{indent}  - {}", format_symbol_entry(sym, raw_tag));
+                }
+            }
+        }
+        DiffRegression::AddedAbiTag {
+            library,
+            tag,
+            symbols,
+        } => {
+            let _ = writeln!(
+                out,
+                "{indent}[ABI-TAG] added ABI tag {tag} ({library}, {} symbol(s))",
+                symbols.len()
+            );
+            for sym in symbols {
+                let _ = writeln!(out, "{indent}  - {}", format_symbol_entry(sym, tag));
+            }
+        }
+        DiffRegression::AddedRpath { kind, value } => {
+            let _ = writeln!(out, "{indent}[RPATH] added {kind}: {value}");
+        }
+        DiffRegression::HardeningRegressed {
+            control,
+            baseline,
+            candidate,
+        } => {
+            let _ = writeln!(
+                out,
+                "{indent}[HARDENING] {control} regressed ({baseline} -> {candidate})"
+            );
+        }
+        DiffRegression::InterpreterChanged {
+            baseline,
+            candidate,
+        } => {
+            let prev = baseline.as_deref().unwrap_or("none");
+            let next = candidate.as_deref().unwrap_or("none");
+            let _ = writeln!(out, "{indent}[INTERP] PT_INTERP changed ({prev} -> {next})");
+        }
+        DiffRegression::X86IsaNoteBumped { before, after } => {
+            let prev = before.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
+            let _ = writeln!(
+                out,
+                "{indent}[ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level increased ({prev} -> x86-64-v{after})"
+            );
+        }
+    }
+}
+
+fn write_diff_improvements_text(out: &mut String, indent: &str, imp: &DiffImprovements) {
+    for lib in &imp.removed_needed {
+        let _ = writeln!(out, "{indent}[NEEDED] removed DT_NEEDED library: {lib}");
+    }
+    for (family, old_v, new_v) in &imp.lowered_versions {
+        let next = new_v
+            .as_ref()
+            .map_or_else(|| "none".to_string(), ToString::to_string);
+        let _ = writeln!(
+            out,
+            "{indent}[VERSION] {family} floor lowered ({old_v} -> {next})"
+        );
+    }
+    for (library, tag) in &imp.removed_abi_tags {
+        let _ = writeln!(out, "{indent}[ABI-TAG] removed ABI tag {tag} ({library})");
+    }
+    for (kind, value) in &imp.removed_rpath {
+        let _ = writeln!(out, "{indent}[RPATH] removed {kind}: {value}");
+    }
+    for (control, before, after) in &imp.hardening_improved {
+        let _ = writeln!(
+            out,
+            "{indent}[HARDENING] {control} improved ({before} -> {after})"
+        );
+    }
+    if let Some((before, after)) = imp.lowered_x86_isa_note {
+        let next = after.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
+        let _ = writeln!(
+            out,
+            "{indent}[ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level lowered (x86-64-v{before} -> {next})"
+        );
+    }
+}
+
+fn diff_improvement_count(imp: &DiffImprovements) -> usize {
+    imp.removed_needed.len()
+        + imp.lowered_versions.len()
+        + imp.removed_abi_tags.len()
+        + imp.removed_rpath.len()
+        + imp.hardening_improved.len()
+        + usize::from(imp.lowered_x86_isa_note.is_some())
+}
+
 fn render_diff_text(baseline_label: &str, candidate_label: &str, diff: &BinaryDiff) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "bincompat diff: {baseline_label} -> {candidate_label}");
@@ -788,118 +919,14 @@ fn render_diff_text(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
         let _ = writeln!(out);
         let _ = writeln!(out, "Regressions:");
         for reg in &diff.regressions {
-            match reg {
-                DiffRegression::AddedNeeded { library } => {
-                    let _ = writeln!(out, "  [NEEDED] added DT_NEEDED library: {library}");
-                }
-                DiffRegression::VersionBumped {
-                    family,
-                    baseline_max,
-                    candidate_max,
-                    library,
-                    raw_tag,
-                    symbols,
-                } => {
-                    let prev = baseline_max
-                        .as_ref()
-                        .map_or_else(|| "none".to_string(), ToString::to_string);
-                    let _ = writeln!(
-                        out,
-                        "  [VERSION] {family} floor increased ({prev} -> {candidate_max}): {raw_tag} ({library}, {} symbol(s)):",
-                        symbols.len()
-                    );
-                    if symbols.is_empty() {
-                        let _ = writeln!(
-                            out,
-                            "    - (referenced in .gnu.version_r with no undefined .dynsym symbols)"
-                        );
-                    } else {
-                        for sym in symbols {
-                            let _ = writeln!(out, "    - {}", format_symbol_entry(sym, raw_tag));
-                        }
-                    }
-                }
-                DiffRegression::AddedAbiTag {
-                    library,
-                    tag,
-                    symbols,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "  [ABI-TAG] added ABI tag {tag} ({library}, {} symbol(s))",
-                        symbols.len()
-                    );
-                    for sym in symbols {
-                        let _ = writeln!(out, "    - {}", format_symbol_entry(sym, tag));
-                    }
-                }
-                DiffRegression::AddedRpath { kind, value } => {
-                    let _ = writeln!(out, "  [RPATH] added {kind}: {value}");
-                }
-                DiffRegression::HardeningRegressed {
-                    control,
-                    baseline,
-                    candidate,
-                } => {
-                    let _ = writeln!(
-                        out,
-                        "  [HARDENING] {control} regressed ({baseline} -> {candidate})"
-                    );
-                }
-                DiffRegression::InterpreterChanged {
-                    baseline,
-                    candidate,
-                } => {
-                    let prev = baseline.as_deref().unwrap_or("none");
-                    let next = candidate.as_deref().unwrap_or("none");
-                    let _ = writeln!(out, "  [INTERP] PT_INTERP changed ({prev} -> {next})");
-                }
-                DiffRegression::X86IsaNoteBumped { before, after } => {
-                    let prev =
-                        before.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
-                    let _ = writeln!(
-                        out,
-                        "  [ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level increased ({prev} -> x86-64-v{after})"
-                    );
-                }
-            }
+            write_diff_regression_text(&mut out, "  ", reg);
         }
     }
 
     if !diff.improvements.is_empty() {
         let _ = writeln!(out);
         let _ = writeln!(out, "Improvements:");
-        for lib in &diff.improvements.removed_needed {
-            let _ = writeln!(out, "  [NEEDED] removed DT_NEEDED library: {lib}");
-        }
-        for (family, old_v, new_v) in &diff.improvements.lowered_versions {
-            let next = new_v
-                .as_ref()
-                .map_or_else(|| "none".to_string(), ToString::to_string);
-            let _ = writeln!(
-                out,
-                "  [VERSION] {family} floor lowered ({old_v} -> {next})"
-            );
-        }
-        for (library, tag) in &diff.improvements.removed_abi_tags {
-            let _ = writeln!(out, "  [ABI-TAG] removed ABI tag {tag} ({library})");
-        }
-        for (kind, value) in &diff.improvements.removed_rpath {
-            let _ = writeln!(out, "  [RPATH] removed {kind}: {value}");
-        }
-        for (control, before, after) in &diff.improvements.hardening_improved {
-            let _ = writeln!(
-                out,
-                "  [HARDENING] {control} improved ({before} -> {after})"
-            );
-        }
-        if let Some((before, after)) = diff.improvements.lowered_x86_isa_note {
-            let next = after.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
-            let _ = writeln!(
-                out,
-                "  [ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level lowered (x86-64-v{before} -> {next})"
-            );
-        }
+        write_diff_improvements_text(&mut out, "  ", &diff.improvements);
     }
 
     out
@@ -1269,22 +1296,25 @@ fn render_diff_json(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
         out.push_str("  ],\n");
     }
 
-    out.push_str("  \"improvements\": {\n");
-    push_json_str_array_field(
-        &mut out,
-        4,
-        "removed_needed",
-        &diff.improvements.removed_needed,
-        true,
-    );
+    push_json_diff_improvements(&mut out, 2, &diff.improvements);
+    out.push_str("}\n");
+    out
+}
 
-    out.push_str("    \"lowered_versions\": [");
-    if diff.improvements.lowered_versions.is_empty() {
+fn push_json_diff_improvements(out: &mut String, indent: usize, imp: &DiffImprovements) {
+    let pad = " ".repeat(indent);
+    let inner = " ".repeat(indent + 2);
+    let item_pad = " ".repeat(indent + 4);
+    let _ = writeln!(out, "{pad}\"improvements\": {{");
+    push_json_str_array_field(out, indent + 2, "removed_needed", &imp.removed_needed, true);
+
+    let _ = write!(out, "{inner}\"lowered_versions\": [");
+    if imp.lowered_versions.is_empty() {
         out.push_str("],\n");
     } else {
         out.push('\n');
-        for (i, (fam, old_v, new_v)) in diff.improvements.lowered_versions.iter().enumerate() {
-            let comma = if i + 1 < diff.improvements.lowered_versions.len() {
+        for (i, (fam, old_v, new_v)) in imp.lowered_versions.iter().enumerate() {
+            let comma = if i + 1 < imp.lowered_versions.len() {
                 ","
             } else {
                 ""
@@ -1294,95 +1324,93 @@ fn render_diff_json(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
                 .map_or_else(|| "null".to_string(), |v| json_str(&v.to_string()));
             let _ = writeln!(
                 out,
-                "      {{\"family\": {}, \"baseline\": {}, \"candidate\": {}}}{comma}",
+                "{item_pad}{{\"family\": {}, \"baseline\": {}, \"candidate\": {}}}{comma}",
                 json_str(fam),
                 json_str(&old_v.to_string()),
                 next
             );
         }
-        out.push_str("    ],\n");
+        let _ = writeln!(out, "{inner}],");
     }
 
-    out.push_str("    \"removed_abi_tags\": [");
-    if diff.improvements.removed_abi_tags.is_empty() {
+    let _ = write!(out, "{inner}\"removed_abi_tags\": [");
+    if imp.removed_abi_tags.is_empty() {
         out.push_str("],\n");
     } else {
         out.push('\n');
-        for (i, (lib, tag)) in diff.improvements.removed_abi_tags.iter().enumerate() {
-            let comma = if i + 1 < diff.improvements.removed_abi_tags.len() {
+        for (i, (lib, tag)) in imp.removed_abi_tags.iter().enumerate() {
+            let comma = if i + 1 < imp.removed_abi_tags.len() {
                 ","
             } else {
                 ""
             };
             let _ = writeln!(
                 out,
-                "      {{\"library\": {}, \"tag\": {}}}{comma}",
+                "{item_pad}{{\"library\": {}, \"tag\": {}}}{comma}",
                 json_str(lib),
                 json_str(tag)
             );
         }
-        out.push_str("    ],\n");
+        let _ = writeln!(out, "{inner}],");
     }
 
-    out.push_str("    \"removed_rpath\": [");
-    if diff.improvements.removed_rpath.is_empty() {
+    let _ = write!(out, "{inner}\"removed_rpath\": [");
+    if imp.removed_rpath.is_empty() {
         out.push_str("],\n");
     } else {
         out.push('\n');
-        for (i, (kind, val)) in diff.improvements.removed_rpath.iter().enumerate() {
-            let comma = if i + 1 < diff.improvements.removed_rpath.len() {
+        for (i, (kind, val)) in imp.removed_rpath.iter().enumerate() {
+            let comma = if i + 1 < imp.removed_rpath.len() {
                 ","
             } else {
                 ""
             };
             let _ = writeln!(
                 out,
-                "      {{\"kind\": {}, \"value\": {}}}{comma}",
+                "{item_pad}{{\"kind\": {}, \"value\": {}}}{comma}",
                 json_str(kind),
                 json_str(val)
             );
         }
-        out.push_str("    ],\n");
+        let _ = writeln!(out, "{inner}],");
     }
 
-    out.push_str("    \"hardening_improved\": [");
-    if diff.improvements.hardening_improved.is_empty() {
+    let _ = write!(out, "{inner}\"hardening_improved\": [");
+    if imp.hardening_improved.is_empty() {
         out.push_str("],\n");
     } else {
         out.push('\n');
-        for (i, (ctrl, before, after)) in diff.improvements.hardening_improved.iter().enumerate() {
-            let comma = if i + 1 < diff.improvements.hardening_improved.len() {
+        for (i, (ctrl, before, after)) in imp.hardening_improved.iter().enumerate() {
+            let comma = if i + 1 < imp.hardening_improved.len() {
                 ","
             } else {
                 ""
             };
             let _ = writeln!(
                 out,
-                "      {{\"control\": {}, \"baseline\": {}, \"candidate\": {}}}{comma}",
+                "{item_pad}{{\"control\": {}, \"baseline\": {}, \"candidate\": {}}}{comma}",
                 json_str(ctrl),
                 json_str(before),
                 json_str(after)
             );
         }
-        out.push_str("    ],\n");
+        let _ = writeln!(out, "{inner}],");
     }
 
-    match diff.improvements.lowered_x86_isa_note {
+    match imp.lowered_x86_isa_note {
         Some((before, after)) => {
             let next = after.map_or_else(|| "null".to_string(), |v| v.to_string());
             let _ = writeln!(
                 out,
-                "    \"lowered_x86_isa_note\": {{\"baseline\": {before}, \"candidate\": {next}}}"
+                "{inner}\"lowered_x86_isa_note\": {{\"baseline\": {before}, \"candidate\": {next}}}"
             );
         }
         None => {
-            out.push_str("    \"lowered_x86_isa_note\": null\n");
+            let _ = writeln!(out, "{inner}\"lowered_x86_isa_note\": null");
         }
     }
 
-    out.push_str("  }\n");
-    out.push_str("}\n");
-    out
+    let _ = writeln!(out, "{pad}}}");
 }
 
 fn push_json_analysis_fields(
@@ -2989,6 +3017,484 @@ fn render_batch_check_github(
             );
         }
     }
+    out
+}
+
+fn render_batch_diff_text(report: &BatchDiffReport) -> String {
+    let matched = report.entries.len();
+    let passed = report.passed_count();
+    let failed = report.failed_count();
+    let total_regressions = report.total_regressions();
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "bincompat diff (batch): {} -> {}",
+        report.baseline_root, report.candidate_root
+    );
+
+    if !report.entries.is_empty() {
+        let path_width = report
+            .entries
+            .iter()
+            .map(|e| e.relative_path.len())
+            .max()
+            .unwrap_or(4)
+            .max(20);
+        let divider_width = (path_width + 38).max(78);
+
+        let _ = writeln!(
+            out,
+            "  {:<6}  {:>11}  {:>12}  PATH",
+            "STATUS", "REGRESSIONS", "IMPROVEMENTS"
+        );
+        let _ = writeln!(out, "  {}", "-".repeat(divider_width));
+        for entry in &report.entries {
+            let status = if entry.diff.passed { "PASS" } else { "FAIL" };
+            let _ = writeln!(
+                out,
+                "  {:<6}  {:>11}  {:>12}  {}",
+                status,
+                entry.diff.regressions.len(),
+                diff_improvement_count(&entry.diff.improvements),
+                entry.relative_path
+            );
+        }
+    }
+
+    if failed > 0 {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Regressions:");
+        for entry in &report.entries {
+            if entry.diff.passed {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "  {} ({} regression(s)):",
+                entry.relative_path,
+                entry.diff.regressions.len()
+            );
+            for reg in &entry.diff.regressions {
+                write_diff_regression_text(&mut out, "    ", reg);
+            }
+        }
+    }
+
+    let any_improvements = report
+        .entries
+        .iter()
+        .any(|e| !e.diff.improvements.is_empty());
+    if any_improvements {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Improvements:");
+        for entry in &report.entries {
+            if entry.diff.improvements.is_empty() {
+                continue;
+            }
+            let _ = writeln!(out, "  {}:", entry.relative_path);
+            write_diff_improvements_text(&mut out, "    ", &entry.diff.improvements);
+        }
+    }
+
+    if !report.added.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Added Binaries ({}):", report.added.len());
+        for path in &report.added {
+            let _ = writeln!(out, "  + {path}");
+        }
+    }
+
+    if !report.removed.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Removed Binaries ({}):", report.removed.len());
+        for path in &report.removed {
+            let _ = writeln!(out, "  - {path}");
+        }
+    }
+
+    let _ = writeln!(out);
+    let overall = if report.passed { "PASS" } else { "FAIL" };
+    let excl_part = if report.baseline_excluded > 0 || report.candidate_excluded > 0 {
+        format!(
+            ", excluded: {}/{}",
+            report.baseline_excluded, report.candidate_excluded
+        )
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "Diff Status: {overall} (matched: {matched}, passed: {passed}, failed: {failed}, regressions: {total_regressions}, added: {}, removed: {}, skipped: {}/{}{excl_part})",
+        report.added.len(),
+        report.removed.len(),
+        report.baseline_skipped_non_elf,
+        report.candidate_skipped_non_elf
+    );
+    out
+}
+
+fn render_batch_diff_json(report: &BatchDiffReport) -> String {
+    let matched = report.entries.len();
+    let passed = report.passed_count();
+    let failed = report.failed_count();
+    let total_regressions = report.total_regressions();
+
+    let mut out = String::new();
+    out.push_str("{\n");
+    push_json_kv_str(&mut out, 2, "schema_version", "1", true);
+    push_json_kv_str(&mut out, 2, "tool_version", VERSION_STR, true);
+    push_json_kv_str(&mut out, 2, "command", "diff", true);
+    push_json_kv_str(&mut out, 2, "baseline", &report.baseline_root, true);
+    push_json_kv_str(&mut out, 2, "candidate", &report.candidate_root, true);
+    let _ = writeln!(out, "  \"passed\": {},", report.passed);
+    let _ = writeln!(
+        out,
+        "  \"summary\": {{\"matched\": {matched}, \"passed\": {passed}, \"failed\": {failed}, \"regressions\": {total_regressions}, \"added\": {}, \"removed\": {}, \"baseline_skipped_non_elf\": {}, \"candidate_skipped_non_elf\": {}, \"baseline_excluded\": {}, \"candidate_excluded\": {}}},",
+        report.added.len(),
+        report.removed.len(),
+        report.baseline_skipped_non_elf,
+        report.candidate_skipped_non_elf,
+        report.baseline_excluded,
+        report.candidate_excluded
+    );
+    push_json_str_array_field(&mut out, 2, "added", &report.added, true);
+    push_json_str_array_field(&mut out, 2, "removed", &report.removed, true);
+
+    out.push_str("  \"results\": [");
+    if report.entries.is_empty() {
+        out.push_str("]\n");
+    } else {
+        out.push('\n');
+        for (i, entry) in report.entries.iter().enumerate() {
+            let comma = if i + 1 < report.entries.len() {
+                ","
+            } else {
+                ""
+            };
+            out.push_str("    {\n");
+            push_json_kv_str(&mut out, 6, "path", &entry.relative_path, true);
+            push_json_kv_str(&mut out, 6, "baseline_path", &entry.baseline_path, true);
+            push_json_kv_str(&mut out, 6, "candidate_path", &entry.candidate_path, true);
+            let _ = writeln!(out, "      \"passed\": {},", entry.diff.passed);
+            out.push_str("      \"regressions\": [");
+            if entry.diff.regressions.is_empty() {
+                out.push_str("],\n");
+            } else {
+                out.push('\n');
+                for (ri, reg) in entry.diff.regressions.iter().enumerate() {
+                    let r_comma = if ri + 1 < entry.diff.regressions.len() {
+                        ","
+                    } else {
+                        ""
+                    };
+                    push_json_regression(&mut out, 8, reg, r_comma);
+                }
+                out.push_str("      ],\n");
+            }
+            push_json_diff_improvements(&mut out, 6, &entry.diff.improvements);
+            let _ = writeln!(out, "    }}{comma}");
+        }
+        out.push_str("  ]\n");
+    }
+    out.push_str("}\n");
+    out
+}
+
+fn render_batch_diff_markdown(report: &BatchDiffReport) -> String {
+    let matched = report.entries.len();
+    let passed = report.passed_count();
+    let failed = report.failed_count();
+    let total_regressions = report.total_regressions();
+    let status_word = if report.passed { "PASS" } else { "FAIL" };
+
+    let mut out = String::new();
+    let _ = writeln!(
+        out,
+        "## bincompat diff: {} -> {}",
+        md_code(&report.baseline_root),
+        md_code(&report.candidate_root)
+    );
+    let _ = writeln!(out);
+    let _ = writeln!(
+        out,
+        "Status: **{status_word}** ({passed}/{matched} matched passed, {total_regressions} regression(s))"
+    );
+
+    if !report.entries.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "| Status | Binary | Regressions | Improvements |");
+        let _ = writeln!(out, "| --- | --- | ---: | ---: |");
+        for entry in &report.entries {
+            let st = if entry.diff.passed { "PASS" } else { "FAIL" };
+            let _ = writeln!(
+                out,
+                "| {st} | {} | {} | {} |",
+                md_code(&entry.relative_path),
+                entry.diff.regressions.len(),
+                diff_improvement_count(&entry.diff.improvements)
+            );
+        }
+    }
+
+    if failed > 0 {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "### Regressions");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "| Binary | Rule | Detail |");
+        let _ = writeln!(out, "| --- | --- | --- |");
+        for entry in &report.entries {
+            for reg in &entry.diff.regressions {
+                let (rule_id, msg) = regression_summary(reg);
+                let _ = writeln!(
+                    out,
+                    "| {} | `{rule_id}` | {} |",
+                    md_code(&entry.relative_path),
+                    md_escape(&msg)
+                );
+            }
+        }
+    }
+
+    if report
+        .entries
+        .iter()
+        .any(|e| !e.diff.improvements.is_empty())
+    {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "### Improvements");
+        let _ = writeln!(out);
+        for entry in &report.entries {
+            if entry.diff.improvements.is_empty() {
+                continue;
+            }
+            let prefix = md_code(&entry.relative_path);
+            for lib in &entry.diff.improvements.removed_needed {
+                let _ = writeln!(out, "- {prefix}: removed `DT_NEEDED` {}", md_code(lib));
+            }
+            for (family, old_v, new_v) in &entry.diff.improvements.lowered_versions {
+                let next = new_v
+                    .as_ref()
+                    .map_or_else(|| "none".to_string(), ToString::to_string);
+                let _ = writeln!(
+                    out,
+                    "- {prefix}: lowered {} floor `{old_v}` -> `{next}`",
+                    md_code(family)
+                );
+            }
+            for (library, tag) in &entry.diff.improvements.removed_abi_tags {
+                let _ = writeln!(
+                    out,
+                    "- {prefix}: removed ABI tag {} ({})",
+                    md_code(tag),
+                    md_code(library)
+                );
+            }
+            for (kind, value) in &entry.diff.improvements.removed_rpath {
+                let _ = writeln!(
+                    out,
+                    "- {prefix}: removed {} {}",
+                    md_code(kind),
+                    md_code(value)
+                );
+            }
+            for (control, before, after) in &entry.diff.improvements.hardening_improved {
+                let _ = writeln!(
+                    out,
+                    "- {prefix}: hardening {} improved {} -> {}",
+                    md_code(control),
+                    md_code(before),
+                    md_code(after)
+                );
+            }
+            if let Some((before, after)) = entry.diff.improvements.lowered_x86_isa_note {
+                let next = after.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
+                let _ = writeln!(
+                    out,
+                    "- {prefix}: lowered `GNU_PROPERTY_X86_ISA_1_NEEDED` `x86-64-v{before}` -> `{next}`"
+                );
+            }
+        }
+    }
+
+    if !report.added.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "### Added Binaries ({})", report.added.len());
+        let _ = writeln!(out);
+        for path in &report.added {
+            let _ = writeln!(out, "- {}", md_code(path));
+        }
+    }
+
+    if !report.removed.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "### Removed Binaries ({})", report.removed.len());
+        let _ = writeln!(out);
+        for path in &report.removed {
+            let _ = writeln!(out, "- {}", md_code(path));
+        }
+    }
+
+    let _ = writeln!(out);
+    let excl_part = if report.baseline_excluded > 0 || report.candidate_excluded > 0 {
+        format!(
+            ", {}/{} excluded",
+            report.baseline_excluded, report.candidate_excluded
+        )
+    } else {
+        String::new()
+    };
+    let _ = writeln!(
+        out,
+        "Summary: {matched} matched, {passed} passed, {failed} failed, {} added, {} removed, {}/{} skipped non-ELF{excl_part}.",
+        report.added.len(),
+        report.removed.len(),
+        report.baseline_skipped_non_elf,
+        report.candidate_skipped_non_elf
+    );
+    out
+}
+
+fn render_batch_diff_sarif(report: &BatchDiffReport) -> String {
+    let matched = report.entries.len();
+    let passed = report.passed_count();
+    let failed = report.failed_count();
+    let uris: Vec<String> = report
+        .entries
+        .iter()
+        .map(|e| normalize_sarif_uri(&e.candidate_path))
+        .collect();
+
+    let mut items: Vec<(String, &'static str, String)> = Vec::new();
+    for (entry, uri) in report.entries.iter().zip(&uris) {
+        for reg in &entry.diff.regressions {
+            let (rule_id, msg) = regression_summary(reg);
+            items.push((uri.clone(), rule_id, msg));
+        }
+    }
+
+    let mut out = String::new();
+    out.push_str("{\n");
+    push_json_kv_str(&mut out, 2, "$schema", SARIF_SCHEMA_URI, true);
+    push_json_kv_str(&mut out, 2, "version", "2.1.0", true);
+    out.push_str("  \"runs\": [\n");
+    out.push_str("    {\n");
+    push_sarif_tool(&mut out, 6, DIFF_SARIF_RULES);
+    out.push_str("      \"invocations\": [{\"executionSuccessful\": true}],\n");
+    push_sarif_artifacts(&mut out, &uris);
+    out.push_str("      \"results\": [");
+    if items.is_empty() {
+        out.push_str("],\n");
+    } else {
+        out.push('\n');
+        for (i, (uri, rule_id, msg)) in items.iter().enumerate() {
+            let rule_index = DIFF_SARIF_RULES
+                .iter()
+                .position(|r| r.id == *rule_id)
+                .expect("SARIF result ruleId must exist in tool.driver.rules");
+            let comma = if i + 1 < items.len() { "," } else { "" };
+            let _ = writeln!(
+                out,
+                "        {{\"ruleId\": {}, \"ruleIndex\": {rule_index}, \"level\": \"error\", \"message\": {{\"text\": {}}}, \"locations\": [{{\"physicalLocation\": {{\"artifactLocation\": {{\"uri\": {}}}}}}}]}}{comma}",
+                json_str(rule_id),
+                json_str(msg),
+                json_str(uri)
+            );
+        }
+        out.push_str("      ],\n");
+    }
+    let added_json = report
+        .added
+        .iter()
+        .map(|s| json_str(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let removed_json = report
+        .removed
+        .iter()
+        .map(|s| json_str(s))
+        .collect::<Vec<_>>()
+        .join(", ");
+    let baseline_uri = normalize_sarif_uri(&report.baseline_root);
+    let candidate_uri = normalize_sarif_uri(&report.candidate_root);
+    let _ = writeln!(
+        out,
+        "      \"properties\": {{\"command\": \"diff\", \"baseline\": {}, \"baselineUri\": {}, \"candidate\": {}, \"candidateUri\": {}, \"matched\": {matched}, \"passed\": {passed}, \"failed\": {failed}, \"added\": [{added_json}], \"removed\": [{removed_json}], \"baselineSkippedNonElf\": {}, \"candidateSkippedNonElf\": {}, \"baselineExcluded\": {}, \"candidateExcluded\": {}}}",
+        json_str(&report.baseline_root),
+        json_str(&baseline_uri),
+        json_str(&report.candidate_root),
+        json_str(&candidate_uri),
+        report.baseline_skipped_non_elf,
+        report.candidate_skipped_non_elf,
+        report.baseline_excluded,
+        report.candidate_excluded
+    );
+    out.push_str("    }\n");
+    out.push_str("  ]\n");
+    out.push_str("}\n");
+    out
+}
+
+fn render_batch_diff_github(report: &BatchDiffReport) -> String {
+    let matched = report.entries.len();
+    let passed = report.passed_count();
+    let mut out = String::new();
+
+    if report.passed {
+        let excl_part = if report.baseline_excluded > 0 || report.candidate_excluded > 0 {
+            format!(
+                ", excluded {}/{}",
+                report.baseline_excluded, report.candidate_excluded
+            )
+        } else {
+            String::new()
+        };
+        let _ = writeln!(
+            out,
+            "::notice title={}::{}",
+            github_escape_property("bincompat diff PASS"),
+            github_escape_data(&format!(
+                "PASS ({} -> {}): {passed}/{matched} matched binaries passed, 0 regressions (added: {}, removed: {}{excl_part})",
+                report.baseline_root,
+                report.candidate_root,
+                report.added.len(),
+                report.removed.len()
+            ))
+        );
+    } else {
+        for entry in &report.entries {
+            if entry.diff.passed {
+                continue;
+            }
+            let file_prop = github_escape_property(&entry.candidate_path);
+            for reg in &entry.diff.regressions {
+                let (rule_id, msg) = regression_summary(reg);
+                let _ = writeln!(
+                    out,
+                    "::error file={file_prop},title={}::{}",
+                    github_escape_property(&format!("bincompat {rule_id}")),
+                    github_escape_data(&msg)
+                );
+            }
+        }
+    }
+
+    if !report.added.is_empty() || !report.removed.is_empty() {
+        let mut parts = Vec::new();
+        if !report.added.is_empty() {
+            parts.push(format!("added: {}", report.added.join(", ")));
+        }
+        if !report.removed.is_empty() {
+            parts.push(format!("removed: {}", report.removed.join(", ")));
+        }
+        let _ = writeln!(
+            out,
+            "::notice title={}::{}",
+            github_escape_property("bincompat diff inventory"),
+            github_escape_data(&parts.join("; "))
+        );
+    }
+
     out
 }
 

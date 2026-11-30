@@ -2,9 +2,10 @@ use std::fs;
 use std::process::Command;
 
 use bincompat::{
-    analyze_bytes, diff_analyses, evaluate_distro_matrix, parse_policy_config, render_batch_scan,
-    render_check, render_check_with_options, render_diff, render_scan, BatchScanEntry,
-    DiffRegression, OutputFormat, Policy, Version, Violation,
+    analyze_bytes, diff_analyses, diff_analyses_with_options, evaluate_distro_matrix,
+    parse_policy_config, render_batch_scan, render_check, render_check_with_options, render_diff,
+    render_scan, BatchScanEntry, DiffOptions, DiffRegression, OutputFormat, Policy, Version,
+    Violation,
 };
 
 struct StrTab {
@@ -4224,4 +4225,401 @@ fn symbol_suppressions_weak_scoped_non_abi_and_all_five_formats() {
     assert_valid_json(&fail_sarif);
     assert!(fail_sarif.contains("\"ruleId\": \"BC001\""));
     assert!(fail_sarif.contains("\"suppressedSymbols\": [\"arc4random@GLIBC_2.36\"]"));
+}
+
+#[test]
+fn diff_options_ignore_needed_rpath_interp_and_hardening_individually_and_combined() {
+    let build_rich_elf = |e_type: u16,
+                          interp: &str,
+                          needed: &[&str],
+                          runpath: Option<&str>,
+                          glibc_tag: &str,
+                          full_relro: bool,
+                          nx_enabled: bool,
+                          has_canary: bool,
+                          cet_bits: u32,
+                          isa_bits: u32|
+     -> Vec<u8> {
+        let mut dynstr = StrTab::new();
+        let needed_offs: Vec<u32> = needed.iter().map(|n| dynstr.push(n)).collect();
+        let rp_off = runpath.map(|r| dynstr.push(r));
+        let s_libc = needed_offs[0];
+        let s_tag = dynstr.push(glibc_tag);
+        let s_sym = dynstr.push("target_sym");
+        let s_canary = has_canary.then(|| dynstr.push("__stack_chk_fail"));
+
+        let mut dynamic = Vec::new();
+        for off in &needed_offs {
+            put_i64(&mut dynamic, 1); // DT_NEEDED
+            put_u64(&mut dynamic, u64::from(*off));
+        }
+        if let Some(rp) = rp_off {
+            put_i64(&mut dynamic, 29); // DT_RUNPATH
+            put_u64(&mut dynamic, u64::from(rp));
+        }
+        let mut flags_1 = 0u64;
+        if e_type == 3 {
+            flags_1 |= 0x0800_0000; // DF_1_PIE
+        }
+        if full_relro {
+            flags_1 |= 0x1; // DF_1_NOW
+        }
+        if flags_1 != 0 {
+            put_i64(&mut dynamic, 0x6fff_fffb);
+            put_u64(&mut dynamic, flags_1);
+        }
+        put_i64(&mut dynamic, 0);
+        put_u64(&mut dynamic, 0);
+
+        let mut dynsym = Vec::new();
+        let mut versym = Vec::new();
+        dynsym.extend_from_slice(&[0u8; 24]);
+        put_u16(&mut versym, 0);
+        for name in std::iter::once(s_sym).chain(s_canary) {
+            put_u32(&mut dynsym, name);
+            dynsym.push((1 << 4) | 2);
+            dynsym.push(0);
+            put_u16(&mut dynsym, 0);
+            put_u64(&mut dynsym, 0);
+            put_u64(&mut dynsym, 0);
+            put_u16(&mut versym, 2);
+        }
+
+        let mut verneed = Vec::new();
+        put_u16(&mut verneed, 1);
+        put_u16(&mut verneed, 1);
+        put_u32(&mut verneed, s_libc);
+        put_u32(&mut verneed, 16);
+        put_u32(&mut verneed, 0);
+        put_u32(&mut verneed, 0);
+        put_u16(&mut verneed, 0);
+        put_u16(&mut verneed, 2);
+        put_u32(&mut verneed, s_tag);
+        put_u32(&mut verneed, 0);
+
+        let mut desc = Vec::new();
+        if cet_bits != 0 {
+            put_u32(&mut desc, 0xc000_0002);
+            put_u32(&mut desc, 4);
+            put_u32(&mut desc, cet_bits);
+            put_u32(&mut desc, 0);
+        }
+        if isa_bits != 0 {
+            put_u32(&mut desc, 0xc000_8002);
+            put_u32(&mut desc, 4);
+            put_u32(&mut desc, isa_bits);
+            put_u32(&mut desc, 0);
+        }
+        let mut note = Vec::new();
+        if !desc.is_empty() {
+            put_u32(&mut note, 4);
+            put_u32(&mut note, u32::try_from(desc.len()).unwrap());
+            put_u32(&mut note, 5);
+            note.extend_from_slice(b"GNU\0");
+            note.extend_from_slice(&desc);
+        }
+
+        let mut interp_bytes = interp.as_bytes().to_vec();
+        interp_bytes.push(0);
+
+        let ph_count: usize = 2 + usize::from(full_relro) + usize::from(!note.is_empty());
+        let mut elf = vec![0u8; 64 + ph_count * 56];
+
+        let interp_off = elf.len() as u64;
+        elf.extend_from_slice(&interp_bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let note_off = elf.len() as u64;
+        elf.extend_from_slice(&note);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynstr_off = elf.len() as u64;
+        elf.extend_from_slice(&dynstr.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynamic_off = elf.len() as u64;
+        elf.extend_from_slice(&dynamic);
+        let dynsym_off = elf.len() as u64;
+        elf.extend_from_slice(&dynsym);
+        let versym_off = elf.len() as u64;
+        elf.extend_from_slice(&versym);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let verneed_off = elf.len() as u64;
+        elf.extend_from_slice(&verneed);
+
+        let shoff = elf.len() as u64;
+        push_shdr(&mut elf, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+        push_shdr(&mut elf, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+        push_shdr(&mut elf, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+        push_shdr(&mut elf, 0x6fff_ffff, versym_off, versym.len() as u64, 3, 2);
+        push_shdr(
+            &mut elf,
+            0x6fff_fffe,
+            verneed_off,
+            verneed.len() as u64,
+            1,
+            0,
+        );
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, e_type);
+        put_u16(&mut ehdr, 62);
+        put_u32(&mut ehdr, 1);
+        put_u64(&mut ehdr, 0x1000);
+        put_u64(&mut ehdr, 64);
+        put_u64(&mut ehdr, shoff);
+        put_u32(&mut ehdr, 0);
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 56);
+        put_u16(&mut ehdr, u16::try_from(ph_count).unwrap());
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 6);
+        put_u16(&mut ehdr, 0);
+        elf[0..64].copy_from_slice(&ehdr);
+
+        let mut slot = 0usize;
+        let mut write_phdr = |p_type: u32, p_flags: u32, off: u64, filesz: u64| {
+            let mut ph = Vec::with_capacity(56);
+            put_u32(&mut ph, p_type);
+            put_u32(&mut ph, p_flags);
+            put_u64(&mut ph, off);
+            put_u64(&mut ph, off);
+            put_u64(&mut ph, off);
+            put_u64(&mut ph, filesz);
+            put_u64(&mut ph, filesz);
+            put_u64(&mut ph, 8);
+            let start = 64 + slot * 56;
+            elf[start..start + 56].copy_from_slice(&ph);
+            slot += 1;
+        };
+        write_phdr(3, 4, interp_off, interp_bytes.len() as u64);
+        write_phdr(0x6474_e551, if nx_enabled { 6 } else { 7 }, 0, 0);
+        if full_relro {
+            write_phdr(0x6474_e552, 4, 0, 0);
+        }
+        if !note.is_empty() {
+            write_phdr(0x6474_e553, 4, note_off, note.len() as u64);
+        }
+        elf
+    };
+
+    let base_bytes = build_rich_elf(
+        3,
+        "/lib64/ld-linux-x86-64.so.2",
+        &["libc.so.6"],
+        None,
+        "GLIBC_2.28",
+        true,
+        true,
+        true,
+        0x3,
+        0x3,
+    );
+    let cand_same_ver_bytes = build_rich_elf(
+        2,
+        "/lib/ld-musl-x86_64.so.1",
+        &["libc.so.6", "libssl.so.3"],
+        Some("/tmp/dev"),
+        "GLIBC_2.28",
+        false,
+        false,
+        false,
+        0x0,
+        0xf,
+    );
+    let cand_bumped_ver_bytes = build_rich_elf(
+        2,
+        "/lib/ld-musl-x86_64.so.1",
+        &["libc.so.6", "libssl.so.3"],
+        Some("/tmp/dev"),
+        "GLIBC_2.38",
+        false,
+        false,
+        false,
+        0x0,
+        0xf,
+    );
+
+    let base = analyze_bytes(&base_bytes).unwrap();
+    let cand_same = analyze_bytes(&cand_same_ver_bytes).unwrap();
+    let cand_bumped = analyze_bytes(&cand_bumped_ver_bytes).unwrap();
+
+    // Default diff reports all categories
+    let default_diff = diff_analyses(&base, &cand_same);
+    assert!(!default_diff.passed);
+    assert!(default_diff
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::AddedNeeded { .. })));
+    assert!(default_diff
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::AddedRpath { .. })));
+    assert!(default_diff
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::InterpreterChanged { .. })));
+    assert!(default_diff
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::HardeningRegressed { .. })));
+    assert!(default_diff
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::X86IsaNoteBumped { .. })));
+
+    // Each individual flag suppresses ONLY its category
+    let no_needed = diff_analyses_with_options(
+        &base,
+        &cand_same,
+        DiffOptions {
+            ignore_needed: true,
+            ..DiffOptions::default()
+        },
+    );
+    assert!(!no_needed.passed);
+    assert!(!no_needed
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::AddedNeeded { .. })));
+    assert!(no_needed
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::AddedRpath { .. })));
+
+    let no_rpath = diff_analyses_with_options(
+        &base,
+        &cand_same,
+        DiffOptions {
+            ignore_rpath: true,
+            ..DiffOptions::default()
+        },
+    );
+    assert!(!no_rpath.passed);
+    assert!(!no_rpath
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::AddedRpath { .. })));
+    assert!(no_rpath
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::InterpreterChanged { .. })));
+
+    let no_interp = diff_analyses_with_options(
+        &base,
+        &cand_same,
+        DiffOptions {
+            ignore_interp: true,
+            ..DiffOptions::default()
+        },
+    );
+    assert!(!no_interp.passed);
+    assert!(!no_interp
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::InterpreterChanged { .. })));
+    assert!(no_interp
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::HardeningRegressed { .. })));
+
+    let no_hardening = diff_analyses_with_options(
+        &base,
+        &cand_same,
+        DiffOptions {
+            ignore_hardening: true,
+            ..DiffOptions::default()
+        },
+    );
+    assert!(!no_hardening.passed);
+    assert!(!no_hardening
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::HardeningRegressed { .. })));
+    assert!(!no_hardening
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::X86IsaNoteBumped { .. })));
+    assert!(no_hardening
+        .regressions
+        .iter()
+        .any(|r| matches!(r, DiffRegression::AddedNeeded { .. })));
+
+    // All 4 ignore flags combined: passes when no version bump exists, still fails on GLIBC bump
+    let all_ignored = DiffOptions {
+        ignore_needed: true,
+        ignore_rpath: true,
+        ignore_interp: true,
+        ignore_hardening: true,
+    };
+    let pass_all = diff_analyses_with_options(&base, &cand_same, all_ignored);
+    assert!(pass_all.passed);
+    assert!(pass_all.regressions.is_empty());
+
+    let fail_version = diff_analyses_with_options(&base, &cand_bumped, all_ignored);
+    assert!(!fail_version.passed);
+    assert_eq!(fail_version.regressions.len(), 1);
+    assert!(matches!(
+        fail_version.regressions[0],
+        DiffRegression::VersionBumped { .. }
+    ));
+
+    // CLI single-file diff honors --ignore-* exit codes
+    let dir = std::env::temp_dir().join(format!("bincompat_diff_opts_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let p_base = dir.join("base.elf");
+    let p_same = dir.join("cand_same.elf");
+    let p_bumped = dir.join("cand_bumped.elf");
+    fs::write(&p_base, &base_bytes).unwrap();
+    fs::write(&p_same, &cand_same_ver_bytes).unwrap();
+    fs::write(&p_bumped, &cand_bumped_ver_bytes).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let cli_pass = Command::new(bin)
+        .args([
+            "diff",
+            "--ignore-needed",
+            "--ignore-rpath",
+            "--ignore-interp",
+            "--ignore-hardening",
+        ])
+        .arg(&p_base)
+        .arg(&p_same)
+        .output()
+        .unwrap();
+    assert_eq!(cli_pass.status.code(), Some(0));
+
+    let cli_fail_ver = Command::new(bin)
+        .args([
+            "diff",
+            "--ignore-needed",
+            "--ignore-rpath",
+            "--ignore-interp",
+            "--ignore-hardening",
+            "--format=sarif",
+        ])
+        .arg(&p_base)
+        .arg(&p_bumped)
+        .output()
+        .unwrap();
+    assert_eq!(cli_fail_ver.status.code(), Some(1));
+    let sarif = String::from_utf8(cli_fail_ver.stdout).unwrap();
+    assert_valid_json(&sarif);
+    assert!(sarif.contains("\"ruleId\": \"BC102\""));
+    assert!(!sarif.contains("\"ruleId\": \"BC101\""));
+    assert!(!sarif.contains("\"ruleId\": \"BC104\""));
+    assert!(!sarif.contains("\"ruleId\": \"BC105\""));
+    assert!(!sarif.contains("\"ruleId\": \"BC106\""));
+    assert!(!sarif.contains("\"ruleId\": \"BC107\""));
+
+    let _ = fs::remove_dir_all(&dir);
 }

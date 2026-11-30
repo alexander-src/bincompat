@@ -1037,3 +1037,270 @@ fn batch_walk_excludes_and_suppressions_across_all_five_formats() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn directory_diff_recursive_excludes_ignore_flags_and_all_five_formats() {
+    let root = std::env::temp_dir().join(format!("bincompat_dir_diff_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let dir_a = root.join("v1");
+    let dir_b = root.join("v2");
+    fs::create_dir_all(dir_a.join("sub")).unwrap();
+    fs::create_dir_all(dir_b.join("sub").join("build")).unwrap();
+
+    let good_228 = build_elf(FixtureOpts {
+        e_type: 3,
+        glibc_tag: "GLIBC_2.28",
+        glibc_sym: "fcntl64",
+        dt_relr: false,
+        textrel: false,
+    });
+    let bumped_238_unhardened = build_elf(FixtureOpts {
+        e_type: 2, // no-pie regression
+        glibc_tag: "GLIBC_2.38",
+        glibc_sym: "__isoc23_strtol",
+        dt_relr: false,
+        textrel: true, // textrel regression
+    });
+    let hardening_only_regressed = build_elf(FixtureOpts {
+        e_type: 2, // no-pie only, same GLIBC_2.28
+        glibc_tag: "GLIBC_2.28",
+        glibc_sym: "fcntl64",
+        dt_relr: false,
+        textrel: true,
+    });
+
+    // Baseline tree (v1):
+    // - unchanged.elf (good_228)
+    // - only_in_a.elf (removed in v2)
+    // - ignored.debug (excluded)
+    // - README.txt (non-ELF skipped)
+    // - sub/improved.elf (bumped_238_unhardened -> improved in v2)
+    // - sub/regressed.elf (good_228 -> bumped_238_unhardened in v2)
+    fs::write(dir_a.join("unchanged.elf"), &good_228).unwrap();
+    fs::write(dir_a.join("only_in_a.elf"), &good_228).unwrap();
+    fs::write(dir_a.join("ignored.debug"), &good_228).unwrap();
+    fs::write(dir_a.join("README.txt"), b"v1 notes\n").unwrap();
+    fs::write(
+        dir_a.join("sub").join("improved.elf"),
+        &bumped_238_unhardened,
+    )
+    .unwrap();
+    fs::write(dir_a.join("sub").join("regressed.elf"), &good_228).unwrap();
+
+    // Candidate tree (v2):
+    // - unchanged.elf (good_228)
+    // - ignored.debug (excluded)
+    // - README.txt (non-ELF skipped)
+    // - sub/improved.elf (good_228)
+    // - sub/regressed.elf (bumped_238_unhardened)
+    // - sub/only_in_b.elf (added in v2)
+    // - sub/build/noise.elf (pruned via **/build/**)
+    fs::write(dir_b.join("unchanged.elf"), &good_228).unwrap();
+    fs::write(dir_b.join("ignored.debug"), &bumped_238_unhardened).unwrap();
+    fs::write(dir_b.join("README.txt"), b"v2 notes\n").unwrap();
+    fs::write(dir_b.join("sub").join("improved.elf"), &good_228).unwrap();
+    fs::write(
+        dir_b.join("sub").join("regressed.elf"),
+        &bumped_238_unhardened,
+    )
+    .unwrap();
+    fs::write(dir_b.join("sub").join("only_in_b.elf"), &good_228).unwrap();
+    fs::write(
+        dir_b.join("sub").join("build").join("noise.elf"),
+        &bumped_238_unhardened,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    // 1. Recursive directory diff with --exclude across all 5 formats (exits 1)
+    for (fmt, expected_snippets) in [
+        (
+            "text",
+            &[
+                "bincompat diff (batch):",
+                "unchanged.elf",
+                "sub/improved.elf",
+                "sub/regressed.elf",
+                "Regressions:",
+                "Improvements:",
+                "Added Binaries (1):",
+                "+ sub/only_in_b.elf",
+                "Removed Binaries (1):",
+                "- only_in_a.elf",
+                "Diff Status: FAIL (matched: 3, passed: 2, failed: 1, regressions: 3, added: 1, removed: 1, skipped: 1/1, excluded: 1/2)",
+            ][..],
+        ),
+        (
+            "json",
+            &[
+                "\"command\": \"diff\"",
+                "\"passed\": false",
+                "\"summary\": {\"matched\": 3, \"passed\": 2, \"failed\": 1, \"regressions\": 3, \"added\": 1, \"removed\": 1, \"baseline_skipped_non_elf\": 1, \"candidate_skipped_non_elf\": 1, \"baseline_excluded\": 1, \"candidate_excluded\": 2}",
+                "\"added\": [\"sub/only_in_b.elf\"]",
+                "\"removed\": [\"only_in_a.elf\"]",
+                "\"path\": \"sub/regressed.elf\"",
+                "\"rule_id\": \"BC102\"",
+                "\"rule_id\": \"BC105\"",
+            ][..],
+        ),
+        (
+            "markdown",
+            &[
+                "Status: **FAIL** (2/3 matched passed, 3 regression(s))",
+                "### Regressions",
+                "| `sub/regressed.elf` | `BC102` |",
+                "| `sub/regressed.elf` | `BC105` |",
+                "### Improvements",
+                "### Added Binaries (1)",
+                "- `sub/only_in_b.elf`",
+                "### Removed Binaries (1)",
+                "- `only_in_a.elf`",
+                "Summary: 3 matched, 2 passed, 1 failed, 1 added, 1 removed, 1/1 skipped non-ELF, 1/2 excluded.",
+            ][..],
+        ),
+        (
+            "sarif",
+            &[
+                "\"invocations\": [{\"executionSuccessful\": true}]",
+                "\"ruleId\": \"BC102\", \"ruleIndex\": 1",
+                "\"ruleId\": \"BC105\", \"ruleIndex\": 4",
+                "\"matched\": 3, \"passed\": 2, \"failed\": 1",
+                "\"added\": [\"sub/only_in_b.elf\"]",
+                "\"removed\": [\"only_in_a.elf\"]",
+                "\"baselineExcluded\": 1, \"candidateExcluded\": 2",
+            ][..],
+        ),
+        (
+            "github",
+            &[
+                "title=bincompat BC102::",
+                "title=bincompat BC105::",
+                "::notice title=bincompat diff inventory::added: sub/only_in_b.elf; removed: only_in_a.elf",
+            ][..],
+        ),
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "diff",
+                "-r",
+                "--exclude=*.debug",
+                "--exclude",
+                "**/build/**",
+                &format!("--format={fmt}"),
+            ])
+            .arg(&dir_a)
+            .arg(&dir_b)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(1), "dir diff {fmt} expected exit 1");
+        let text = String::from_utf8(out.stdout).unwrap();
+        if matches!(fmt, "json" | "sarif") {
+            assert_valid_json(&text);
+        }
+        for needle in expected_snippets {
+            assert!(
+                text.contains(needle),
+                "dir diff {fmt} missing {needle:?}:\n{text}"
+            );
+        }
+        assert!(!text.contains("ignored.debug"));
+        assert!(!text.contains("noise.elf"));
+    }
+
+    // 2. Flat (non-recursive) directory diff compares only top-level entries -> passes (exit 0)
+    let flat = Command::new(bin)
+        .args(["diff", "--exclude=*.debug", "--format=json"])
+        .arg(&dir_a)
+        .arg(&dir_b)
+        .output()
+        .unwrap();
+    assert_eq!(flat.status.code(), Some(0));
+    let flat_json = String::from_utf8(flat.stdout).unwrap();
+    assert_valid_json(&flat_json);
+    assert!(flat_json.contains("\"passed\": true"));
+    assert!(flat_json.contains("\"matched\": 1, \"passed\": 1, \"failed\": 0"));
+    assert!(flat_json.contains("\"removed\": [\"only_in_a.elf\"]"));
+    assert!(!flat_json.contains("sub/regressed.elf"));
+
+    // 3. Passing directory diff with --ignore-hardening suppresses hardening-only regressions
+    //    and honors --quiet + --out across formats
+    fs::write(
+        dir_b.join("sub").join("regressed.elf"),
+        &hardening_only_regressed,
+    )
+    .unwrap();
+    let pass_gh = Command::new(bin)
+        .args([
+            "diff",
+            "-r",
+            "--ignore-hardening",
+            "--exclude=*.debug",
+            "--exclude=**/build/**",
+            "--format=github",
+        ])
+        .arg(&dir_a)
+        .arg(&dir_b)
+        .output()
+        .unwrap();
+    assert_eq!(pass_gh.status.code(), Some(0));
+    let pass_gh_str = String::from_utf8(pass_gh.stdout).unwrap();
+    assert!(pass_gh_str.contains("::notice title=bincompat diff PASS::PASS"));
+
+    let quiet_pass = Command::new(bin)
+        .args([
+            "diff",
+            "-r",
+            "--ignore-hardening",
+            "--exclude=*.debug",
+            "--exclude=**/build/**",
+            "--quiet",
+        ])
+        .arg(&dir_a)
+        .arg(&dir_b)
+        .output()
+        .unwrap();
+    assert_eq!(quiet_pass.status.code(), Some(0));
+    assert!(quiet_pass.stdout.is_empty());
+
+    // 4. Error handling: dir vs file mismatch, empty dirs, and corrupt matched ELF all exit 2
+    let mismatch = Command::new(bin)
+        .args(["diff"])
+        .arg(&dir_a)
+        .arg(dir_b.join("unchanged.elf"))
+        .output()
+        .unwrap();
+    assert_eq!(mismatch.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&mismatch.stderr)
+        .contains("cannot diff a directory against a single file"));
+
+    let empty_a = root.join("empty_a");
+    let empty_b = root.join("empty_b");
+    fs::create_dir_all(&empty_a).unwrap();
+    fs::create_dir_all(&empty_b).unwrap();
+    let empty_res = Command::new(bin)
+        .args(["diff", "-r"])
+        .arg(&empty_a)
+        .arg(&empty_b)
+        .output()
+        .unwrap();
+    assert_eq!(empty_res.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&empty_res.stderr).contains("no ELF64 binaries found"));
+
+    // Corrupt matched ELF64 (valid 5-byte magic so walk accepts it, truncated header so parse fails)
+    fs::write(
+        dir_b.join("unchanged.elf"),
+        [0x7f, b'E', b'L', b'F', 2, 1, 1, 0],
+    )
+    .unwrap();
+    let corrupt_res = Command::new(bin)
+        .args(["diff", "--exclude=*.debug"])
+        .arg(&dir_a)
+        .arg(&dir_b)
+        .output()
+        .unwrap();
+    assert_eq!(corrupt_res.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&corrupt_res.stderr).contains("invalid ELF file:"));
+
+    let _ = fs::remove_dir_all(&root);
+}
