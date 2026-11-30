@@ -10,6 +10,7 @@ pub enum Shell {
     Bash,
     Zsh,
     Fish,
+    PowerShell,
 }
 
 impl Shell {
@@ -18,8 +19,9 @@ impl Shell {
             "bash" => Ok(Self::Bash),
             "zsh" => Ok(Self::Zsh),
             "fish" => Ok(Self::Fish),
+            "powershell" | "pwsh" | "ps" | "ps1" => Ok(Self::PowerShell),
             _ => Err(BincompatError::InvalidArgument(format!(
-                "unknown shell '{spec}' (expected bash, zsh, or fish)"
+                "unknown shell '{spec}' (expected bash, zsh, fish, or powershell)"
             ))),
         }
     }
@@ -29,6 +31,7 @@ impl Shell {
             Self::Bash => "bash",
             Self::Zsh => "zsh",
             Self::Fish => "fish",
+            Self::PowerShell => "powershell",
         }
     }
 }
@@ -42,7 +45,7 @@ const TARGETS_FORMAT_VALUES: &str = "text json markdown github html";
 const EXPLAIN_FORMAT_VALUES: &str = "text json";
 const RELRO_VALUES: &str = "partial full";
 const X86_ISA_VALUES: &str = "v1 v2 v3 v4";
-const SHELL_VALUES: &str = "bash zsh fish";
+const SHELL_VALUES: &str = "bash zsh fish powershell";
 
 const SCAN_FLAGS: &str = "-r --recursive --exclude --format -o --out --all-symbols -h --help";
 const CHECK_FLAGS: &str = "\
@@ -51,15 +54,16 @@ const CHECK_FLAGS: &str = "\
 --forbid-rpath --forbid-textrel \
 --require-pie --require-relro --require-nx --require-canary --require-fortify \
 --require-cet --require-bti --require-pac --max-x86-isa \
---require-hardening -r --recursive --exclude --fail-fast --all-symbols --format -o --out \
--q --quiet -h --help";
+--require-hardening --tree -L --search-path --sysroot --use-env --no-default-paths \
+--max-depth --fail-on-missing -r --recursive --exclude --fail-fast --all-symbols \
+--format -o --out -q --quiet -h --help";
 const DIFF_FLAGS: &str = "\
 -r --recursive --exclude --ignore-needed --ignore-rpath --ignore-interp --ignore-hardening \
 --check-exports --ignore-exports --format -o --out -q --quiet -h --help";
 const EXPORTS_FLAGS: &str = "\
 -r --recursive --exclude --filter --format --theme -o --out -h --help";
 const TREE_FLAGS: &str = "\
---search-path --sysroot --use-env --no-default-paths --max-depth --fail-on-missing \
+-L --search-path --sysroot --use-env --no-default-paths --max-depth --fail-on-missing \
 --format -o --out -q --quiet -h --help";
 const EXPLAIN_FLAGS: &str = "--list --format -o --out -h --help";
 const TARGETS_FLAGS: &str = "--format -o --out -h --help";
@@ -74,6 +78,7 @@ pub fn render_completions(shell: Shell) -> String {
         Shell::Bash => render_bash(&target_ids, &rule_ids),
         Shell::Zsh => render_zsh(&target_ids, &rule_ids),
         Shell::Fish => render_fish(&target_ids, &rule_ids),
+        Shell::PowerShell => render_powershell(&target_ids, &rule_ids),
     }
 }
 
@@ -159,7 +164,7 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "            COMPREPLY=( $(compgen -f -- \"$cur\") )");
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "            ;;");
-    let _ = writeln!(out, "        --search-path|--sysroot)");
+    let _ = writeln!(out, "        -L|--search-path|--sysroot)");
     let _ = writeln!(out, "            COMPREPLY=( $(compgen -d -- \"$cur\") )");
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "            ;;");
@@ -317,7 +322,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "        'explain:Explain a policy check or diff rule ID (BC001..BC016, BC101..BC107)'"
+        "        'explain:Explain a policy check, diff, or export rule ID (BC001..BC016, BC101..BC107, BC201..BC203)'"
     );
     let _ = writeln!(
         out,
@@ -473,6 +478,34 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "                        '--tree[Also check resolved transitive DT_NEEDED shared libraries]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*'{{-L,--search-path=}}'[Extra library search directory for --tree]:dir:_files -/' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--sysroot=[Sysroot directory for --tree]:dir:_files -/' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--use-env[Also search LD_LIBRARY_PATH when resolving --tree]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--no-default-paths[Skip standard system library dirs for --tree]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--max-depth=[Maximum transitive depth for --tree]:depth:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--fail-on-missing[Fail --tree check on unresolved dependencies]' \\"
+    );
+    let _ = writeln!(
+        out,
         "                        '(-r --recursive)'{{-r,--recursive}}'[Descend recursively into subdirectories]' \\"
     );
     let _ = writeln!(
@@ -594,7 +627,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "                    _arguments \\");
     let _ = writeln!(
         out,
-        "                        '*--search-path=[Extra library search directory]:dir:_files -/' \\"
+        "                        '*'{{-L,--search-path=}}'[Extra library search directory]:dir:_files -/' \\"
     );
     let _ = writeln!(
         out,
@@ -894,6 +927,34 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l tree -d 'Also check resolved transitive DT_NEEDED shared libraries'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -s L -l search-path -r -a '(__fish_complete_directories)' -d 'Extra library search directory for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l sysroot -r -a '(__fish_complete_directories)' -d 'Sysroot directory for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l use-env -d 'Also search LD_LIBRARY_PATH for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l no-default-paths -d 'Skip standard system dirs for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l max-depth -r -d 'Maximum transitive resolution depth for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l fail-on-missing -d 'Fail --tree check if any dependency is unresolved'"
+    );
+    let _ = writeln!(
+        out,
         "complete -c bincompat -n '__fish_seen_subcommand_from check' -l all-symbols -d 'Show all symbols without truncation'"
     );
     let _ = writeln!(
@@ -999,7 +1060,7 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     // tree
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -l search-path -r -a '(__fish_complete_directories)' -d 'Extra library search directory'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from tree' -s L -l search-path -r -a '(__fish_complete_directories)' -d 'Extra library search directory'"
     );
     let _ = writeln!(
         out,
@@ -1105,6 +1166,211 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     out
 }
 
+fn ps_quote_words(words: &str) -> String {
+    words
+        .split_whitespace()
+        .map(|w| format!("'{w}'"))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
+    let ps_subcommands = ps_quote_words(SUBCOMMANDS);
+    let ps_help_topics =
+        ps_quote_words("scan check diff exports tree explain targets completions man");
+    let ps_formats = ps_quote_words(FORMAT_VALUES);
+    let ps_exports_formats = ps_quote_words(EXPORTS_FORMAT_VALUES);
+    let ps_tree_formats = ps_quote_words(TREE_FORMAT_VALUES);
+    let ps_targets_formats = ps_quote_words(TARGETS_FORMAT_VALUES);
+    let ps_explain_formats = ps_quote_words(EXPLAIN_FORMAT_VALUES);
+    let ps_themes = ps_quote_words(THEME_VALUES);
+    let ps_relro = ps_quote_words(RELRO_VALUES);
+    let ps_isa = ps_quote_words(X86_ISA_VALUES);
+    let ps_shells = ps_quote_words(SHELL_VALUES);
+    let ps_targets = ps_quote_words(target_ids);
+    let ps_rules = ps_quote_words(rule_ids);
+    let ps_scan_flags = ps_quote_words(SCAN_FLAGS);
+    let ps_check_flags = ps_quote_words(CHECK_FLAGS);
+    let ps_diff_flags = ps_quote_words(DIFF_FLAGS);
+    let ps_exports_flags = ps_quote_words(EXPORTS_FLAGS);
+    let ps_tree_flags = ps_quote_words(TREE_FLAGS);
+    let ps_explain_flags = ps_quote_words(EXPLAIN_FLAGS);
+    let ps_targets_flags = ps_quote_words(TARGETS_FLAGS);
+    let ps_completions_flags = ps_quote_words(COMPLETIONS_FLAGS);
+    let ps_man_flags = ps_quote_words(MAN_FLAGS);
+
+    let mut out = String::with_capacity(4096);
+    let _ = writeln!(out, "# PowerShell completion for bincompat");
+    let _ = writeln!(
+        out,
+        "# Load via: bincompat completions powershell | Out-String | Invoke-Expression"
+    );
+    let _ = writeln!(
+        out,
+        "Register-ArgumentCompleter -Native -CommandName @('bincompat', 'bincompat.exe') -ScriptBlock {{"
+    );
+    let _ = writeln!(
+        out,
+        "    param($wordToComplete, $commandAst, $cursorPosition)"
+    );
+    let _ = writeln!(
+        out,
+        "    $elements = @($commandAst.CommandElements | ForEach-Object {{ $_.Extent.Text }})"
+    );
+    let _ = writeln!(
+        out,
+        "    $subcmd = if ($elements.Count -ge 2) {{ $elements[1] }} else {{ '' }}"
+    );
+    let _ = writeln!(out, "    $prev = ''");
+    let _ = writeln!(out, "    if ([string]::IsNullOrEmpty($wordToComplete)) {{");
+    let _ = writeln!(
+        out,
+        "        if ($elements.Count -ge 2) {{ $prev = $elements[$elements.Count - 1] }}"
+    );
+    let _ = writeln!(out, "    }} elseif ($elements.Count -ge 3) {{");
+    let _ = writeln!(out, "        $prev = $elements[$elements.Count - 2]");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    $inlineFlag = ''");
+    let _ = writeln!(out, "    $inlinePrefix = ''");
+    let _ = writeln!(out, "    $matchWord = $wordToComplete");
+    let _ = writeln!(
+        out,
+        "    if ($wordToComplete -match '^(--[a-z0-9-]+)=(.*)$') {{"
+    );
+    let _ = writeln!(out, "        $inlineFlag = $Matches[1]");
+    let _ = writeln!(out, "        $inlinePrefix = \"$inlineFlag=\"");
+    let _ = writeln!(out, "        $matchWord = $Matches[2]");
+    let _ = writeln!(out, "        $prev = $inlineFlag");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    $emit = {{");
+    let _ = writeln!(
+        out,
+        "        param([string[]]$candidates, [string]$resultType = 'ParameterValue')"
+    );
+    let _ = writeln!(
+        out,
+        "        $candidates | Where-Object {{ $_ -like \"$matchWord*\" }} | ForEach-Object {{"
+    );
+    let _ = writeln!(
+        out,
+        "            $text = if ($inlinePrefix) {{ \"$inlinePrefix$_\" }} else {{ $_ }}"
+    );
+    let _ = writeln!(out, "            [System.Management.Automation.CompletionResult]::new($text, $_, $resultType, $_)");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    if ($elements.Count -eq 1 -or ($elements.Count -eq 2 -and -not [string]::IsNullOrEmpty($wordToComplete))) {{");
+    let _ = writeln!(
+        out,
+        "        & $emit @({ps_subcommands}, '-h', '--help', '-V', '--version') 'Command'"
+    );
+    let _ = writeln!(out, "        return");
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    switch ($prev) {{");
+    let _ = writeln!(out, "        '--format' {{");
+    let _ = writeln!(out, "            switch ($subcmd) {{");
+    let _ = writeln!(
+        out,
+        "                'targets' {{ & $emit @({ps_targets_formats}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "                'explain' {{ & $emit @({ps_explain_formats}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "                'tree' {{ & $emit @({ps_tree_formats}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "                'exports' {{ & $emit @({ps_exports_formats}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "                default {{ & $emit @({ps_formats}); return }}"
+    );
+    let _ = writeln!(out, "            }}");
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(
+        out,
+        "        '--target' {{ & $emit @({ps_targets}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "        '--require-relro' {{ & $emit @({ps_relro}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "        '--max-x86-isa' {{ & $emit @({ps_isa}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "        '--theme' {{ & $emit @({ps_themes}); return }}"
+    );
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out);
+    let _ = writeln!(out, "    $isFlag = $wordToComplete.StartsWith('-')");
+    let _ = writeln!(out, "    switch ($subcmd) {{");
+    let _ = writeln!(
+        out,
+        "        'scan' {{ if ($isFlag) {{ & $emit @({ps_scan_flags}) 'ParameterName' }} }}"
+    );
+    let _ = writeln!(
+        out,
+        "        'check' {{ if ($isFlag) {{ & $emit @({ps_check_flags}) 'ParameterName' }} }}"
+    );
+    let _ = writeln!(
+        out,
+        "        'diff' {{ if ($isFlag) {{ & $emit @({ps_diff_flags}) 'ParameterName' }} }}"
+    );
+    let _ = writeln!(
+        out,
+        "        'exports' {{ if ($isFlag) {{ & $emit @({ps_exports_flags}) 'ParameterName' }} }}"
+    );
+    let _ = writeln!(
+        out,
+        "        'tree' {{ if ($isFlag) {{ & $emit @({ps_tree_flags}) 'ParameterName' }} }}"
+    );
+    let _ = writeln!(out, "        'explain' {{");
+    let _ = writeln!(
+        out,
+        "            if ($isFlag) {{ & $emit @({ps_explain_flags}) 'ParameterName' }}"
+    );
+    let _ = writeln!(
+        out,
+        "            else {{ & $emit @({ps_rules}) 'ParameterValue' }}"
+    );
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(
+        out,
+        "        'targets' {{ & $emit @({ps_targets_flags}) 'ParameterName' }}"
+    );
+    let _ = writeln!(out, "        'completions' {{");
+    let _ = writeln!(
+        out,
+        "            if ($isFlag) {{ & $emit @({ps_completions_flags}) 'ParameterName' }}"
+    );
+    let _ = writeln!(
+        out,
+        "            else {{ & $emit @({ps_shells}) 'ParameterValue' }}"
+    );
+    let _ = writeln!(out, "        }}");
+    let _ = writeln!(
+        out,
+        "        'man' {{ & $emit @({ps_man_flags}) 'ParameterName' }}"
+    );
+    let _ = writeln!(
+        out,
+        "        'help' {{ & $emit @({ps_help_topics}) 'Command' }}"
+    );
+    let _ = writeln!(out, "    }}");
+    let _ = writeln!(out, "}}");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -1114,10 +1380,15 @@ mod tests {
         assert_eq!(Shell::parse("bash").unwrap(), Shell::Bash);
         assert_eq!(Shell::parse("ZSH").unwrap(), Shell::Zsh);
         assert_eq!(Shell::parse("Fish").unwrap(), Shell::Fish);
-        assert!(Shell::parse("powershell").is_err());
+        assert_eq!(Shell::parse("powershell").unwrap(), Shell::PowerShell);
+        assert_eq!(Shell::parse("PWSH").unwrap(), Shell::PowerShell);
+        assert_eq!(Shell::parse("ps").unwrap(), Shell::PowerShell);
+        assert_eq!(Shell::parse("ps1").unwrap(), Shell::PowerShell);
+        assert!(Shell::parse("nushell").is_err());
         assert_eq!(Shell::Bash.as_str(), "bash");
         assert_eq!(Shell::Zsh.as_str(), "zsh");
         assert_eq!(Shell::Fish.as_str(), "fish");
+        assert_eq!(Shell::PowerShell.as_str(), "powershell");
     }
 
     #[test]
@@ -1180,10 +1451,11 @@ mod tests {
             "require-pac",
             "max-x86-isa",
             "require-hardening",
+            "tree",
             "help",
         ];
 
-        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish] {
+        for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
             let script = render_completions(shell);
             for sub in required_subcommands {
                 assert!(
@@ -1194,7 +1466,7 @@ mod tests {
             for flag in required_flags {
                 let needle = match shell {
                     Shell::Fish => format!("-l {flag}"),
-                    Shell::Bash | Shell::Zsh => format!("--{flag}"),
+                    Shell::Bash | Shell::Zsh | Shell::PowerShell => format!("--{flag}"),
                 };
                 assert!(
                     script.contains(&needle),
@@ -1207,9 +1479,7 @@ mod tests {
                     "{shell:?} completion missing format value {fmt}"
                 );
             }
-            for rule_id in [
-                "BC001", "BC016", "BC101", "BC107", "BC201", "BC202", "BC203",
-            ] {
+            for rule_id in all_rule_ids() {
                 assert!(
                     script.contains(rule_id),
                     "{shell:?} completion missing rule ID {rule_id}"
@@ -1227,6 +1497,10 @@ mod tests {
                     "{shell:?} completion missing x86 ISA level {isa}"
                 );
             }
+            assert!(
+                script.contains("powershell"),
+                "{shell:?} completion missing powershell shell name"
+            );
             assert!(
                 !script.contains("none partial full"),
                 "{shell:?} completion must not advertise invalid --require-relro value 'none'"
@@ -1268,5 +1542,90 @@ mod tests {
             "bash -n failed: {}",
             String::from_utf8_lossy(&output.stderr)
         );
+    }
+
+    #[test]
+    fn powershell_completion_script_is_balanced_and_passes_pwsh_parser_when_available() {
+        let script = render_completions(Shell::PowerShell);
+        assert!(script.contains("Register-ArgumentCompleter"));
+        assert!(script.contains("[System.Management.Automation.CompletionResult]::new"));
+
+        // Static delimiter balance check (always runs on every OS)
+        let mut brace_depth = 0i32;
+        let mut paren_depth = 0i32;
+        let mut in_single = false;
+        let mut in_double = false;
+        let mut prev_backtick = false;
+        for ch in script.chars() {
+            if in_single {
+                if ch == '\'' {
+                    in_single = false;
+                }
+                continue;
+            }
+            if in_double {
+                if ch == '"' && !prev_backtick {
+                    in_double = false;
+                }
+                prev_backtick = ch == '`' && !prev_backtick;
+                continue;
+            }
+            match ch {
+                '\'' => in_single = true,
+                '"' => {
+                    in_double = true;
+                    prev_backtick = false;
+                }
+                '{' => brace_depth += 1,
+                '}' => {
+                    brace_depth -= 1;
+                    assert!(brace_depth >= 0, "unbalanced '}}' in PowerShell script");
+                }
+                '(' => paren_depth += 1,
+                ')' => {
+                    paren_depth -= 1;
+                    assert!(paren_depth >= 0, "unbalanced ')' in PowerShell script");
+                }
+                _ => {}
+            }
+        }
+        assert!(!in_single, "unclosed single quote in PowerShell script");
+        assert!(!in_double, "unclosed double quote in PowerShell script");
+        assert_eq!(brace_depth, 0, "unclosed '{{' in PowerShell script");
+        assert_eq!(paren_depth, 0, "unclosed '(' in PowerShell script");
+
+        // Live PowerShell AST syntax check whenever `pwsh` is installed (e.g. GitHub runners)
+        let parse_cmd = "\
+            $code = [Console]::In.ReadToEnd(); \
+            $tokens = $null; $errors = $null; \
+            [void][System.Management.Automation.Language.Parser]::ParseInput($code, [ref]$tokens, [ref]$errors); \
+            if ($errors.Count -gt 0) { $errors | ForEach-Object { [Console]::Error.WriteLine($_.Message) }; exit 1 }";
+        if let Ok(mut child) = std::process::Command::new("pwsh")
+            .args([
+                "-NoLogo",
+                "-NoProfile",
+                "-NonInteractive",
+                "-Command",
+                parse_cmd,
+            ])
+            .stdin(std::process::Stdio::piped())
+            .stdout(std::process::Stdio::piped())
+            .stderr(std::process::Stdio::piped())
+            .spawn()
+        {
+            use std::io::Write as _;
+            child
+                .stdin
+                .as_mut()
+                .unwrap()
+                .write_all(script.as_bytes())
+                .unwrap();
+            let output = child.wait_with_output().unwrap();
+            assert!(
+                output.status.success(),
+                "pwsh parser rejected PowerShell completion script: {}",
+                String::from_utf8_lossy(&output.stderr)
+            );
+        }
     }
 }

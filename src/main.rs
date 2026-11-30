@@ -9,18 +9,19 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use bincompat::{
-    analyze_file, analyze_file_with_options, collect_candidate_files, diff_analyses_with_options,
-    diff_directories, diff_directory_and_snapshot_with_mode, diff_exported_abi_only,
-    diff_snapshot_and_directory_with_mode, diff_snapshots_with_mode, discover_targets,
-    is_json_snapshot_file, load_policy_config, load_scan_snapshot_with_kind, lookup_rule,
-    render_batch_diff, render_batch_exports, render_check_with_options, render_completions,
-    render_diff, render_explain_list, render_explain_rule, render_exports, render_manpage,
-    render_scan_with_options, render_targets, render_tree, resolve_dependency_tree,
+    analyze_file, analyze_file_with_options, check_dependency_trees, collect_candidate_files,
+    diff_analyses_with_options, diff_directories, diff_directory_and_snapshot_with_mode,
+    diff_exported_abi_only, diff_snapshot_and_directory_with_mode, diff_snapshots_with_mode,
+    discover_targets, is_json_snapshot_file, load_policy_config, load_scan_snapshot_with_kind,
+    lookup_rule, render_batch_diff, render_batch_exports, render_check_with_options,
+    render_completions, render_diff, render_explain_list, render_explain_rule, render_exports,
+    render_manpage, render_scan_with_options, render_targets, render_tree, resolve_dependency_tree,
     try_analyze_elf64_file, write_batch_check_with_report_options,
-    write_batch_scan_with_report_options, AnalyzeOptions, BatchCheckEntry, BatchExportEntry,
-    BatchReportOptions, BatchScanEntry, BinaryAnalysis, BincompatError, CandidatePath, DiffOptions,
-    DiscoverOptions, ExportReportOptions, HtmlTheme, OutputFormat, Policy, RelroStatus, Result,
-    ScanSnapshot, Shell, SnapshotEntry, SnapshotKind, TreeOptions, Version,
+    write_batch_scan_with_report_options, write_tree_check_with_report_options, AnalyzeOptions,
+    BatchCheckEntry, BatchExportEntry, BatchReportOptions, BatchScanEntry, BinaryAnalysis,
+    BincompatError, CandidatePath, DiffOptions, DiscoverOptions, ExportReportOptions, HtmlTheme,
+    OutputFormat, Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry, SnapshotKind,
+    TreeOptions, Version,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -82,6 +83,13 @@ CHECK OPTIONS:
   --require-pac                Fail if an AArch64 binary lacks ARM64 PAC
   --max-x86-isa <LEVEL>        Fail if x86-64 ISA note exceeds LEVEL (v1, v2, v3, or v4)
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  --tree                       Also check all resolved transitive DT_NEEDED shared libraries
+  -L, --search-path <DIR>      Extra library search directory for --tree (repeatable)
+  --sysroot <DIR>              Prefix absolute RPATH/RUNPATH and system dirs under DIR (--tree)
+  --use-env                    Also search LD_LIBRARY_PATH when resolving --tree
+  --no-default-paths           Skip standard system library directories when resolving --tree
+  --max-depth <N>              Maximum transitive resolution depth for --tree (default: 32)
+  --fail-on-missing            Fail --tree check if any DT_NEEDED dependency is unresolved
   -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --fail-fast                  Stop batch policy check after the first failing binary
@@ -106,7 +114,7 @@ EXPORTS OPTIONS:
   --theme <THEME>              HTML report theme: auto (default), dark, or light
 
 TREE OPTIONS:
-  --search-path <DIR>          Extra library search directory (repeatable)
+  -L, --search-path <DIR>      Extra library search directory (repeatable)
   --sysroot <DIR>              Rebase absolute RPATH/RUNPATH and system library dirs under DIR
   --use-env                    Also search LD_LIBRARY_PATH (disabled by default for CI)
   --no-default-paths           Skip standard system library search directories
@@ -172,6 +180,13 @@ OPTIONS:
   --require-pac                Fail if an AArch64 binary lacks ARM64 PAC
   --max-x86-isa <LEVEL>        Fail if x86-64 ISA note exceeds LEVEL (v1, v2, v3, or v4)
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  --tree                       Resolve and evaluate all transitive DT_NEEDED shared libraries
+  -L, --search-path <DIR>      Extra library search directory for --tree (repeatable)
+  --sysroot <DIR>              Prefix absolute RPATH/RUNPATH and system dirs under DIR (--tree)
+  --use-env                    Also search LD_LIBRARY_PATH when resolving --tree
+  --no-default-paths           Skip standard system library directories when resolving --tree
+  --max-depth <N>              Maximum transitive resolution depth for --tree (default: 32)
+  --fail-on-missing            Fail check (exit 1) if any transitive DT_NEEDED is unresolved
   -r, --recursive              Descend recursively into subdirectories (default scans top-level
                                entries in directories; never follows symlinked directories)
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
@@ -246,7 +261,7 @@ USAGE:
   bincompat tree [options] [--] <binary>
 
 OPTIONS:
-  --search-path <DIR>          Extra library search directory (repeatable)
+  -L, --search-path <DIR>      Extra library search directory (repeatable)
   --sysroot <DIR>              Prefix absolute RPATH/RUNPATH and system library dirs with DIR
   --use-env                    Also search LD_LIBRARY_PATH (disabled by default for deterministic CI)
   --no-default-paths           Skip standard system library search directories
@@ -295,10 +310,10 @@ All value-taking long options accept both `--flag value` and `--flag=value`.
 ";
 
 const COMPLETIONS_USAGE: &str = "\
-bincompat completions - Generate shell completion scripts for bash, zsh, or fish
+bincompat completions - Generate shell completion scripts for bash, zsh, fish, or powershell
 
 USAGE:
-  bincompat completions <bash|zsh|fish> [options]
+  bincompat completions <bash|zsh|fish|powershell> [options]
 
 OPTIONS:
   -o, --out <FILE>             Write completion script to FILE instead of stdout
@@ -390,6 +405,9 @@ enum Command {
         recursive: bool,
         fail_fast: bool,
         excludes: Vec<String>,
+        tree: bool,
+        tree_options: TreeOptions,
+        fail_on_missing: bool,
     },
     Diff {
         baseline: PathBuf,
@@ -711,7 +729,61 @@ fn run(args: &[String]) -> Result<u8> {
             recursive,
             fail_fast,
             excludes,
+            tree,
+            tree_options,
+            fail_on_missing,
         } => {
+            if tree {
+                let (roots, skipped_non_elf, excluded) =
+                    if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
+                        (vec![paths[0].clone()], 0usize, 0usize)
+                    } else {
+                        let discovered = discover_targets(
+                            &paths,
+                            DiscoverOptions {
+                                recursive,
+                                excludes,
+                            },
+                        )?;
+                        if discovered.elf_files.is_empty() {
+                            return Err(no_elf_targets_error(
+                                discovered.skipped_non_elf,
+                                discovered.excluded,
+                                recursive,
+                            ));
+                        }
+                        (
+                            discovered.elf_files,
+                            discovered.skipped_non_elf,
+                            discovered.excluded,
+                        )
+                    };
+                let report = check_dependency_trees(
+                    &roots,
+                    &policy,
+                    &tree_options,
+                    fail_on_missing,
+                    fail_fast,
+                )?;
+                if !(quiet && report.passed && out.is_none()) {
+                    let report_opts = BatchReportOptions {
+                        skipped_non_elf,
+                        excluded,
+                        all_symbols,
+                    };
+                    emit_stream(out.as_deref(), |w| {
+                        write_tree_check_with_report_options(
+                            w,
+                            format,
+                            &report,
+                            &policy,
+                            report_opts,
+                        )
+                    })?;
+                }
+                return Ok(if report.passed { 0 } else { 1 });
+            }
+
             if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
                 let path = &paths[0];
                 let analysis = analyze_file(path)?;
@@ -1309,9 +1381,12 @@ fn parse_tree_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 return Ok(Command::Help(HelpTopic::Tree));
             }
-            "--search-path" => {
-                let raw = take_non_empty_value(args, &mut idx, "--search-path", inline, "dir")?;
+            "-L" | "--search-path" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "dir")?;
                 options.search_paths.push(PathBuf::from(raw));
+            }
+            other if other.starts_with("-L") && other.len() > 2 => {
+                options.search_paths.push(PathBuf::from(&other[2..]));
             }
             "--sysroot" => {
                 let raw = take_non_empty_value(args, &mut idx, "--sysroot", inline, "dir")?;
@@ -1964,6 +2039,10 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     let mut all_symbols = false;
     let mut recursive = false;
     let mut fail_fast = false;
+    let mut tree = false;
+    let mut tree_options = TreeOptions::default();
+    let mut tree_flag_used: Option<&'static str> = None;
+    let mut fail_on_missing = false;
     let mut after_sentinel = false;
     let mut idx = 0usize;
 
@@ -2124,6 +2203,68 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 cli.require_hardening = true;
             }
+            "--tree" => {
+                reject_inline_value(flag, inline)?;
+                tree = true;
+            }
+            "-L" | "--search-path" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "dir")?;
+                tree_options.search_paths.push(PathBuf::from(raw));
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--search-path");
+                }
+            }
+            other if other.starts_with("-L") && other.len() > 2 => {
+                tree_options.search_paths.push(PathBuf::from(&other[2..]));
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("-L");
+                }
+            }
+            "--sysroot" => {
+                let raw = take_non_empty_value(args, &mut idx, "--sysroot", inline, "dir")?;
+                tree_options.sysroot = Some(PathBuf::from(raw));
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--sysroot");
+                }
+            }
+            "--use-env" => {
+                reject_inline_value(flag, inline)?;
+                tree_options.use_env = true;
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--use-env");
+                }
+            }
+            "--no-default-paths" => {
+                reject_inline_value(flag, inline)?;
+                tree_options.no_default_paths = true;
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--no-default-paths");
+                }
+            }
+            "--max-depth" => {
+                let raw = take_value(args, &mut idx, "--max-depth", inline)?;
+                let depth = raw.parse::<usize>().map_err(|_| {
+                    BincompatError::InvalidArgument(format!(
+                        "invalid --max-depth '{raw}' (expected a positive integer)"
+                    ))
+                })?;
+                if depth == 0 {
+                    return Err(BincompatError::InvalidArgument(
+                        "--max-depth must be at least 1".to_string(),
+                    ));
+                }
+                tree_options.max_depth = depth;
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--max-depth");
+                }
+            }
+            "--fail-on-missing" => {
+                reject_inline_value(flag, inline)?;
+                fail_on_missing = true;
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--fail-on-missing");
+                }
+            }
             other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
                     "unknown option '{arg}'"
@@ -2232,14 +2373,21 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         policy.set_max_version(family, ver);
     }
 
+    if !tree {
+        if let Some(flag_name) = tree_flag_used {
+            return Err(BincompatError::InvalidArgument(format!(
+                "{flag_name} requires --tree on 'check'"
+            )));
+        }
+    }
     if paths.is_empty() {
         return Err(BincompatError::InvalidArgument(
             "usage: bincompat check <path>... [options]".to_string(),
         ));
     }
-    if policy.is_empty() {
+    if policy.is_empty() && !(tree && fail_on_missing) {
         return Err(BincompatError::InvalidArgument(
-            "check requires at least one constraint (--config, --target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, --require-cet, --require-bti, --require-pac, --max-x86-isa, or --require-hardening)"
+            "check requires at least one constraint (--config, --target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, --require-cet, --require-bti, --require-pac, --max-x86-isa, --require-hardening, or --tree --fail-on-missing)"
                 .to_string(),
         ));
     }
@@ -2253,6 +2401,9 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         recursive,
         fail_fast,
         excludes,
+        tree,
+        tree_options,
+        fail_on_missing,
     })
 }
 
@@ -2549,10 +2700,16 @@ mod tests {
             recursive,
             fail_fast,
             excludes,
+            tree,
+            tree_options,
+            fail_on_missing,
         } = cmd
         else {
             panic!("expected Command::Check");
         };
+        assert!(!tree);
+        assert!(!fail_on_missing);
+        assert_eq!(tree_options, TreeOptions::default());
         assert_eq!(paths, vec![PathBuf::from("-weird.elf")]);
         assert_eq!(format, OutputFormat::Sarif);
         assert_eq!(out, Some(PathBuf::from("gate.sarif")));
@@ -2660,9 +2817,60 @@ mod tests {
                 out: Some(PathBuf::from("_bincompat")),
             }
         );
+        for alias in ["powershell", "pwsh", "ps", "ps1", "PowerShell"] {
+            assert_eq!(
+                parse_args(&strs(&["completions", alias])).unwrap(),
+                Command::Completions {
+                    shell: Shell::PowerShell,
+                    out: None,
+                }
+            );
+        }
         assert_eq!(
             parse_args(&strs(&["completions", "--help"])).unwrap(),
             Command::Help(HelpTopic::Completions)
+        );
+
+        let tree_check_cmd = parse_args(&strs(&[
+            "check",
+            "--tree",
+            "--target=rhel-8",
+            "-L",
+            "/opt/a",
+            "-L/opt/b",
+            "--search-path=/opt/c",
+            "--sysroot=/rootfs",
+            "--use-env",
+            "--no-default-paths",
+            "--max-depth=5",
+            "--fail-on-missing",
+            "app",
+        ]))
+        .unwrap();
+        let Command::Check {
+            tree,
+            tree_options,
+            fail_on_missing,
+            ..
+        } = tree_check_cmd
+        else {
+            panic!("expected Command::Check");
+        };
+        assert!(tree);
+        assert!(fail_on_missing);
+        assert_eq!(
+            tree_options,
+            TreeOptions {
+                search_paths: vec![
+                    PathBuf::from("/opt/a"),
+                    PathBuf::from("/opt/b"),
+                    PathBuf::from("/opt/c"),
+                ],
+                sysroot: Some(PathBuf::from("/rootfs")),
+                use_env: true,
+                no_default_paths: true,
+                max_depth: 5,
+            }
         );
     }
 
@@ -2719,9 +2927,15 @@ mod tests {
             &["targets", "--format=sarif"],
             &["targets", "unexpected-arg"],
             &["completions"],
-            &["completions", "powershell"],
+            &["completions", "nushell"],
             &["completions", "bash", "extra"],
             &["completions", "--unknown", "bash"],
+            &["check", "--sysroot=/rootfs", "--target=rhel-8", "app"],
+            &["check", "-L", "/opt/lib", "--target=rhel-8", "app"],
+            &["check", "--fail-on-missing", "--target=rhel-8", "app"],
+            &["check", "--tree=true", "--target=rhel-8", "app"],
+            &["check", "--tree", "--max-depth=0", "--target=rhel-8", "app"],
+            &["check", "--tree", "app"],
             &["explain"],
             &["explain", "--list", "BC001"],
             &["explain", "BC001", "BC002"],

@@ -11,7 +11,8 @@ use crate::elf::{
 };
 use crate::error::{BincompatError, Result};
 use crate::html::render_tree_html;
-use crate::report::{endian_label, OutputFormat};
+use crate::policy::Policy;
+use crate::report::{endian_label, BatchCheckEntry, OutputFormat};
 use crate::version::Version;
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -151,6 +152,18 @@ pub struct DependencyTree {
     pub root_children: Vec<DependencyNode>,
     pub resolved_libraries: Vec<ResolvedLibrarySummary>,
     pub summary: TreeSummary,
+}
+
+/// Result of evaluating a portability and hardening `Policy` across one or more
+/// root ELF64 binaries and all unique resolved transitive `DT_NEEDED` libraries.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeCheckReport {
+    pub entries: Vec<BatchCheckEntry>,
+    pub missing_libraries: Vec<String>,
+    pub cycle_count: usize,
+    pub depth_limited_count: usize,
+    pub fail_on_missing: bool,
+    pub passed: bool,
 }
 
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -463,6 +476,7 @@ struct CachedLibrary {
 
 struct ResolverState<'a> {
     options: &'a TreeOptions,
+    include_attributed_symbols: bool,
     root_arch: Elf64Arch,
     lib_token: &'static str,
     env_paths: Vec<PathBuf>,
@@ -470,6 +484,7 @@ struct ResolverState<'a> {
     active_stack: Vec<PathBuf>,
     inherited_rpaths: Vec<Vec<PathBuf>>,
     cache: BTreeMap<PathBuf, CachedLibrary>,
+    resolved_order: Vec<PathBuf>,
     expanded: BTreeSet<PathBuf>,
     missing_libraries: BTreeSet<String>,
     cycle_count: usize,
@@ -664,7 +679,7 @@ impl<'a> ResolverState<'a> {
                 let analysis = analyze_file_with_options(
                     &resolved_path,
                     AnalyzeOptions {
-                        include_attributed_symbols: false,
+                        include_attributed_symbols: self.include_attributed_symbols,
                         include_exports: false,
                     },
                 )?;
@@ -677,6 +692,7 @@ impl<'a> ResolverState<'a> {
                 );
                 // Do not insert root itself into resolved shared libraries if it cycled back to root.
                 if self.active_stack.first() != Some(&key) {
+                    self.resolved_order.push(key.clone());
                     self.cache.insert(
                         key.clone(),
                         CachedLibrary {
@@ -790,10 +806,110 @@ impl<'a> ResolverState<'a> {
 /// Statically resolves the ELF64 `DT_NEEDED` dependency tree for `root_path` without
 /// executing the binary or invoking any dynamic linker.
 pub fn resolve_dependency_tree(root_path: &Path, options: &TreeOptions) -> Result<DependencyTree> {
+    resolve_dependency_tree_inner(root_path, options, false).map(|(tree, _)| tree)
+}
+
+/// Resolves `root_path` and every unique transitive `DT_NEEDED` shared library, then
+/// evaluates `policy` against the root binary and every resolved library in the closure.
+pub fn check_dependency_tree(
+    root_path: &Path,
+    policy: &Policy,
+    options: &TreeOptions,
+    fail_on_missing: bool,
+) -> Result<TreeCheckReport> {
+    check_dependency_trees(
+        &[root_path.to_path_buf()],
+        policy,
+        options,
+        fail_on_missing,
+        false,
+    )
+}
+
+/// Resolves one or more root ELF64 binaries and all unique transitive `DT_NEEDED` shared
+/// libraries, evaluating `policy` once per unique binary across the combined closure.
+pub fn check_dependency_trees(
+    roots: &[PathBuf],
+    policy: &Policy,
+    options: &TreeOptions,
+    fail_on_missing: bool,
+    fail_fast: bool,
+) -> Result<TreeCheckReport> {
+    let mut seen_keys: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut missing_set: BTreeSet<String> = BTreeSet::new();
+    let mut entries: Vec<BatchCheckEntry> = Vec::new();
+    let mut cycle_count = 0usize;
+    let mut depth_limited_count = 0usize;
+    let mut any_failed = false;
+
+    'outer: for root in roots {
+        let (tree, resolved) = resolve_dependency_tree_inner(root, options, true)?;
+        cycle_count += tree.summary.cycle_count;
+        depth_limited_count += tree.summary.depth_limited_count;
+        missing_set.extend(tree.summary.missing_libraries);
+
+        let root_key = canonical_key(root);
+        if seen_keys.insert(root_key) {
+            let evaluation = policy.evaluate(&tree.root_analysis);
+            if !evaluation.passed {
+                any_failed = true;
+            }
+            entries.push(BatchCheckEntry {
+                path: root.display().to_string(),
+                analysis: tree.root_analysis,
+                evaluation,
+            });
+            if fail_fast && any_failed {
+                break 'outer;
+            }
+        }
+
+        for (key, path, analysis) in resolved {
+            if !seen_keys.insert(key) {
+                continue;
+            }
+            let evaluation = policy.evaluate(&analysis);
+            if !evaluation.passed {
+                any_failed = true;
+            }
+            entries.push(BatchCheckEntry {
+                path: strip_windows_verbatim_path(&path).display().to_string(),
+                analysis,
+                evaluation,
+            });
+            if fail_fast && any_failed {
+                break 'outer;
+            }
+        }
+
+        if fail_fast && fail_on_missing && !missing_set.is_empty() {
+            break 'outer;
+        }
+    }
+
+    let missing_libraries: Vec<String> = missing_set.into_iter().collect();
+    let passed = !any_failed && !(fail_on_missing && !missing_libraries.is_empty());
+    Ok(TreeCheckReport {
+        entries,
+        missing_libraries,
+        cycle_count,
+        depth_limited_count,
+        fail_on_missing,
+        passed,
+    })
+}
+
+type ResolvedAnalysisList = Vec<(PathBuf, PathBuf, BinaryAnalysis)>;
+
+fn resolve_dependency_tree_inner(
+    root_path: &Path,
+    options: &TreeOptions,
+    include_attributed_symbols: bool,
+) -> Result<(DependencyTree, ResolvedAnalysisList)> {
     let root_analysis = analyze_file_with_options(
         root_path,
         AnalyzeOptions {
-            include_attributed_symbols: false,
+            include_attributed_symbols,
             include_exports: false,
         },
     )?;
@@ -830,6 +946,7 @@ pub fn resolve_dependency_tree(root_path: &Path, options: &TreeOptions) -> Resul
 
     let mut state = ResolverState {
         options,
+        include_attributed_symbols,
         root_arch,
         lib_token,
         env_paths,
@@ -837,6 +954,7 @@ pub fn resolve_dependency_tree(root_path: &Path, options: &TreeOptions) -> Resul
         active_stack: vec![root_key],
         inherited_rpaths,
         cache: BTreeMap::new(),
+        resolved_order: Vec::new(),
         expanded: BTreeSet::new(),
         missing_libraries: BTreeSet::new(),
         cycle_count: 0,
@@ -893,6 +1011,15 @@ pub fn resolve_dependency_tree(root_path: &Path, options: &TreeOptions) -> Resul
     }
     resolved_libraries.sort_by(|a, b| a.path.cmp(&b.path));
 
+    let mut resolved_analyses = Vec::with_capacity(state.resolved_order.len());
+    if include_attributed_symbols {
+        for key in state.resolved_order {
+            if let Some(cached) = state.cache.remove(&key) {
+                resolved_analyses.push((key, cached.path, cached.analysis));
+            }
+        }
+    }
+
     let abi_tags: Vec<AbiTagRequirement> = merged_abi_tags
         .into_iter()
         .map(|(library, tag)| AbiTagRequirement {
@@ -922,13 +1049,16 @@ pub fn resolve_dependency_tree(root_path: &Path, options: &TreeOptions) -> Resul
         distro_matrix,
     };
 
-    Ok(DependencyTree {
-        root_path: root_path.to_path_buf(),
-        root_analysis,
-        root_children,
-        resolved_libraries,
-        summary,
-    })
+    Ok((
+        DependencyTree {
+            root_path: root_path.to_path_buf(),
+            root_analysis,
+            root_children,
+            resolved_libraries,
+            summary,
+        },
+        resolved_analyses,
+    ))
 }
 
 /// Renders a resolved ELF64 dependency tree in `text`, `json`, `markdown`, or `html` format.
