@@ -1891,3 +1891,124 @@ fn matches_readelf_verdef_and_nm_exports_on_live_linux_dsos() {
         "expected at least one live Linux system DSO (libz.so.1 or libc.so.6) with readelf & nm available"
     );
 }
+
+#[test]
+fn parses_lld_mold_deduplicated_shared_verdaux_and_rejects_true_intra_entry_cycle() {
+    // Build a DSO whose Verdef[0] (BASE, index 1) and Verdef[1] (index 2) both
+    // reference the SAME deduplicated Elf64_Verdaux record at offset 40, matching
+    // real LLD/mold output on libraries like libgallium/libjansson/libjson-glib.
+    let base_verdefs = [
+        VerdefSpec {
+            index: 1,
+            flags: VER_FLG_BASE,
+            name: "libshared.so.1",
+            parents: &[],
+        },
+        VerdefSpec {
+            index: 2,
+            flags: 0,
+            name: "libshared.so.1",
+            parents: &[],
+        },
+    ];
+    let symbols = [SymSpec {
+        name: "shared_api_entry",
+        binding: STB_GLOBAL,
+        sym_type: STT_FUNC,
+        visibility: STV_DEFAULT,
+        shndx: 1,
+        value: 0x1000,
+        size: 32,
+        versym: 2,
+    }];
+    let mut bytes = build_synthetic_dso(&DsoSpec {
+        le: true,
+        is_pie_exec: false,
+        soname: Some("libshared.so.1"),
+        needed: &[],
+        verdefs: &base_verdefs,
+        verneeds: &[],
+        symbols: &symbols,
+        strip_sections: false,
+    });
+
+    // Locate .gnu.version_d section offset from section headers and rewrite
+    // Verdef[0] (at +0, vd_next=20, vd_aux=40) and Verdef[1] (at +20, vd_next=0, vd_aux=20)
+    // so both point to the single shared Verdaux at +40.
+    let e_shoff = u64::from_le_bytes(bytes[40..48].try_into().unwrap()) as usize;
+    let e_shnum = u16::from_le_bytes(bytes[60..62].try_into().unwrap()) as usize;
+    let mut verdef_off = None;
+    for i in 0..e_shnum {
+        let sh = e_shoff + i * 64;
+        let sh_type = u32::from_le_bytes(bytes[sh + 4..sh + 8].try_into().unwrap());
+        if sh_type == 0x6fff_fffd {
+            let off = u64::from_le_bytes(bytes[sh + 24..sh + 32].try_into().unwrap()) as usize;
+            verdef_off = Some(off);
+            break;
+        }
+    }
+    let vd_off = verdef_off.expect("SHT_GNU_VERDEF section must exist");
+    let orig_name_off = u32::from_le_bytes(bytes[vd_off + 20..vd_off + 24].try_into().unwrap());
+    let orig_hash = u32::from_le_bytes(bytes[vd_off + 8..vd_off + 12].try_into().unwrap());
+
+    // Compact layout:
+    //   +0..+20 : Verdef[0] (BASE, ndx=1, cnt=1, vd_aux=40, vd_next=20)
+    //  +20..+40 : Verdef[1] (ndx=2, cnt=1, vd_aux=20, vd_next=0)
+    //  +40..+48 : shared Verdaux (vda_name=orig_name_off, vda_next=0)
+    let mut compact = Vec::with_capacity(48);
+    // Verdef[0]
+    put_u16(&mut compact, 1, true);
+    put_u16(&mut compact, VER_FLG_BASE, true);
+    put_u16(&mut compact, 1, true);
+    put_u16(&mut compact, 1, true);
+    put_u32(&mut compact, orig_hash, true);
+    put_u32(&mut compact, 40, true); // vd_aux -> +40
+    put_u32(&mut compact, 20, true); // vd_next -> +20
+                                     // Verdef[1]
+    put_u16(&mut compact, 1, true);
+    put_u16(&mut compact, 0, true);
+    put_u16(&mut compact, 2, true);
+    put_u16(&mut compact, 1, true);
+    put_u32(&mut compact, orig_hash, true);
+    put_u32(&mut compact, 20, true); // vd_aux -> +20 + 20 = +40 (shared!)
+    put_u32(&mut compact, 0, true); // vd_next -> end
+                                    // Shared Verdaux at +40
+    put_u32(&mut compact, orig_name_off, true);
+    put_u32(&mut compact, 0, true);
+
+    bytes[vd_off..vd_off + compact.len()].copy_from_slice(&compact);
+
+    // 1. Section-based parse must accept shared Verdaux cleanly.
+    let analysis = analyze_bytes(&bytes).expect("shared Verdaux across Verdefs must parse");
+    assert_eq!(analysis.verdefs.len(), 2);
+    assert_eq!(analysis.verdefs[0].name, "libshared.so.1");
+    assert!(analysis.verdefs[0].is_base);
+    assert_eq!(analysis.verdefs[1].name, "libshared.so.1");
+    assert!(!analysis.verdefs[1].is_base);
+    assert_eq!(analysis.exported_symbols.len(), 1);
+    assert_eq!(
+        analysis.exported_symbols[0].qualified_name(),
+        "shared_api_entry@@libshared.so.1"
+    );
+
+    // 2. Stripped PT_DYNAMIC fallback must also accept shared Verdaux cleanly.
+    let mut stripped = bytes.clone();
+    stripped[40..48].fill(0);
+    stripped[58..64].fill(0);
+    let stripped_analysis =
+        analyze_bytes(&stripped).expect("stripped PT_DYNAMIC shared Verdaux must parse");
+    assert_eq!(stripped_analysis.verdefs, analysis.verdefs);
+    assert_eq!(
+        stripped_analysis.exported_symbols,
+        analysis.exported_symbols
+    );
+
+    // 3. A malformed Verdaux chain (vd_cnt=2 but vda_next=0) must still fail cleanly.
+    let mut malformed = bytes;
+    malformed[vd_off + 6..vd_off + 8].copy_from_slice(&2u16.to_le_bytes());
+    let err = analyze_bytes(&malformed).unwrap_err();
+    assert!(
+        err.to_string().contains("Elf64_Verdaux"),
+        "expected CorruptVerdef error, got: {err}"
+    );
+}

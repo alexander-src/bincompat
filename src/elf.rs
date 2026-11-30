@@ -252,6 +252,20 @@ impl SymbolType {
         }
     }
 
+    pub fn as_str_known(self) -> Option<&'static str> {
+        match self {
+            Self::Notype => Some("NOTYPE"),
+            Self::Object => Some("OBJECT"),
+            Self::Func => Some("FUNC"),
+            Self::Section => Some("SECTION"),
+            Self::File => Some("FILE"),
+            Self::Common => Some("COMMON"),
+            Self::Tls => Some("TLS"),
+            Self::Ifunc => Some("IFUNC"),
+            Self::Other(_) => None,
+        }
+    }
+
     pub fn parse(raw: &str) -> Option<Self> {
         let up = raw.trim().to_ascii_uppercase();
         match up.as_str() {
@@ -350,6 +364,16 @@ impl ExportedSymbol {
             Some(ver) if self.is_default_version => format!("{}@@{ver}", self.name),
             Some(ver) => format!("{}@{ver}", self.name),
             None => self.name.clone(),
+        }
+    }
+
+    /// Returns the byte length of [`Self::qualified_name`] without allocating.
+    #[inline]
+    pub fn qualified_name_len(&self) -> usize {
+        match &self.version {
+            Some(ver) if self.is_default_version => self.name.len() + 2 + ver.len(),
+            Some(ver) => self.name.len() + 1 + ver.len(),
+            None => self.name.len(),
         }
     }
 }
@@ -769,6 +793,34 @@ impl Default for AnalyzeOptions {
     }
 }
 
+#[derive(Debug, Clone, Copy)]
+struct InternalAnalyzeConfig {
+    include_attributed_symbols: bool,
+    include_exports: bool,
+    include_imports_and_props: bool,
+    include_hardening: bool,
+}
+
+impl InternalAnalyzeConfig {
+    fn from_options(options: AnalyzeOptions) -> Self {
+        Self {
+            include_attributed_symbols: options.include_attributed_symbols,
+            include_exports: options.include_exports,
+            include_imports_and_props: true,
+            include_hardening: true,
+        }
+    }
+
+    fn for_exports(include_hardening: bool) -> Self {
+        Self {
+            include_attributed_symbols: false,
+            include_exports: true,
+            include_imports_and_props: false,
+            include_hardening,
+        }
+    }
+}
+
 /// Reads and analyzes an ELF64 binary from disk using targeted header/section I/O.
 pub fn analyze_file(path: &Path) -> Result<BinaryAnalysis> {
     analyze_file_with_options(path, AnalyzeOptions::default())
@@ -776,6 +828,19 @@ pub fn analyze_file(path: &Path) -> Result<BinaryAnalysis> {
 
 /// Reads and analyzes an ELF64 binary from disk with caller-selected analysis options.
 pub fn analyze_file_with_options(path: &Path, options: AnalyzeOptions) -> Result<BinaryAnalysis> {
+    analyze_file_with_config(path, InternalAnalyzeConfig::from_options(options))
+}
+
+/// Reads and analyzes only the ELF64 metadata needed by `bincompat exports`
+/// (`DT_VERDEF`, `.dynsym` exports, `DT_SONAME`, and optionally hardening fields
+/// for JSON output), skipping `DT_VERNEED`, `DT_NEEDED`/`RPATH`/`RUNPATH`,
+/// `.note.gnu.property`, fortified-symbol collection, and (when `!include_hardening`)
+/// `SHT_SYMTAB` and undefined `.dynsym` scanning.
+pub fn analyze_file_for_exports(path: &Path, include_hardening: bool) -> Result<BinaryAnalysis> {
+    analyze_file_with_config(path, InternalAnalyzeConfig::for_exports(include_hardening))
+}
+
+fn analyze_file_with_config(path: &Path, config: InternalAnalyzeConfig) -> Result<BinaryAnalysis> {
     let mut file = fs::File::open(path).map_err(|source| BincompatError::Io {
         path: path.to_path_buf(),
         source,
@@ -808,7 +873,7 @@ pub fn analyze_file_with_options(path: &Path, options: AnalyzeOptions) -> Result
         file_len,
         head: &head_buf[..head_len],
     };
-    analyze_source_with_options(&source, options)
+    analyze_source_with_config(&source, config)
 }
 
 /// Opens `path` once, checks the 5-byte ELF64 magic/class header, and immediately
@@ -817,6 +882,22 @@ pub fn analyze_file_with_options(path: &Path, options: AnalyzeOptions) -> Result
 pub fn try_analyze_elf64_file(
     path: &Path,
     options: AnalyzeOptions,
+) -> Result<Option<BinaryAnalysis>> {
+    try_analyze_elf64_file_with_config(path, InternalAnalyzeConfig::from_options(options))
+}
+
+/// Opens `path` once, checks the 5-byte ELF64 magic/class header, and runs the
+/// lean export-only analysis path used by batch `bincompat exports`.
+pub fn try_analyze_elf64_file_for_exports(
+    path: &Path,
+    include_hardening: bool,
+) -> Result<Option<BinaryAnalysis>> {
+    try_analyze_elf64_file_with_config(path, InternalAnalyzeConfig::for_exports(include_hardening))
+}
+
+fn try_analyze_elf64_file_with_config(
+    path: &Path,
+    config: InternalAnalyzeConfig,
 ) -> Result<Option<BinaryAnalysis>> {
     let mut file = fs::File::open(path).map_err(|source| BincompatError::Io {
         path: path.to_path_buf(),
@@ -851,18 +932,21 @@ pub fn try_analyze_elf64_file(
         file_len,
         head: &head_buf[..head_len],
     };
-    analyze_source_with_options(&source, options).map(Some)
+    analyze_source_with_config(&source, config).map(Some)
 }
 
 /// Analyzes an ELF64 binary from an in-memory byte slice.
 pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
     let source = SliceSource(bytes);
-    analyze_source_with_options(&source, AnalyzeOptions::default())
+    analyze_source_with_config(
+        &source,
+        InternalAnalyzeConfig::from_options(AnalyzeOptions::default()),
+    )
 }
 
-fn analyze_source_with_options<S: ElfSource>(
+fn analyze_source_with_config<S: ElfSource>(
     source: &S,
-    options: AnalyzeOptions,
+    config: InternalAnalyzeConfig,
 ) -> Result<BinaryAnalysis> {
     let file_len = source.len();
     if file_len < ELF64_EHDR_SIZE as u64 {
@@ -907,7 +991,15 @@ fn analyze_source_with_options<S: ElfSource>(
     } else {
         Some(usize::from(e_shstrndx_raw))
     };
-    let phdrs = parse_program_headers(source, endian, e_phoff, e_phentsize, e_phnum, sh0_info)?;
+    let phdrs = parse_program_headers(
+        source,
+        endian,
+        e_phoff,
+        e_phentsize,
+        e_phnum,
+        sh0_info,
+        config.include_hardening,
+    )?;
 
     let mut strtab_cache: Vec<(u32, Cow<'_, [u8]>)> = Vec::with_capacity(2);
     let mut is_dynamic = false;
@@ -931,27 +1023,35 @@ fn analyze_source_with_options<S: ElfSource>(
             "SHT_DYNAMIC",
             &mut strtab_cache,
         )?;
-        dynamic_info = parse_dynamic_section(&dyn_bytes, dyn_shdr.sh_entsize, strtab, endian)?;
+        dynamic_info = parse_dynamic_section(
+            &dyn_bytes,
+            dyn_shdr.sh_entsize,
+            strtab,
+            endian,
+            config.include_imports_and_props,
+        )?;
 
-        if let Some(verneed_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERNEED) {
-            let verneed_bytes = read_section(source, verneed_shdr, "SHT_GNU_VERNEED")?;
-            let strtab = read_linked_strtab(
-                source,
-                &sections,
-                verneed_shdr.sh_link,
-                "SHT_GNU_VERNEED",
-                &mut strtab_cache,
-            )?;
-            parse_verneed_section(
-                &verneed_bytes,
-                strtab,
-                endian,
-                &mut requirements,
-                &mut idx_to_req,
-            )?;
+        if config.include_imports_and_props {
+            if let Some(verneed_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERNEED) {
+                let verneed_bytes = read_section(source, verneed_shdr, "SHT_GNU_VERNEED")?;
+                let strtab = read_linked_strtab(
+                    source,
+                    &sections,
+                    verneed_shdr.sh_link,
+                    "SHT_GNU_VERNEED",
+                    &mut strtab_cache,
+                )?;
+                parse_verneed_section(
+                    &verneed_bytes,
+                    strtab,
+                    endian,
+                    &mut requirements,
+                    &mut idx_to_req,
+                )?;
+            }
         }
 
-        if options.include_exports {
+        if config.include_exports {
             if let Some(verdef_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERDEF) {
                 let verdef_bytes = read_section(source, verdef_shdr, "SHT_GNU_VERDEF")?;
                 let strtab = read_linked_strtab(
@@ -1013,14 +1113,14 @@ fn analyze_source_with_options<S: ElfSource>(
                 &idx_to_verdef,
                 &verdefs,
                 &mut exported_symbols,
-                options,
+                config,
             )?;
             stack_canary = found_canary;
             fortified_symbols = found_fortified;
         }
     } else if let Some(dyn_seg) = phdrs.dynamic_segment {
         is_dynamic = true;
-        let fallback = parse_pt_dynamic_fallback(source, &phdrs.loads, dyn_seg, endian, options)?;
+        let fallback = parse_pt_dynamic_fallback(source, &phdrs.loads, dyn_seg, endian, config)?;
         dynamic_info = fallback.dynamic_info;
         requirements = fallback.requirements;
         verdefs = fallback.verdefs;
@@ -1029,25 +1129,27 @@ fn analyze_source_with_options<S: ElfSource>(
         stack_canary = fallback.stack_canary;
         fortified_symbols = fallback.fortified_symbols;
     } else {
-        if let Some(verneed_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERNEED) {
-            let verneed_bytes = read_section(source, verneed_shdr, "SHT_GNU_VERNEED")?;
-            let strtab = read_linked_strtab(
-                source,
-                &sections,
-                verneed_shdr.sh_link,
-                "SHT_GNU_VERNEED",
-                &mut strtab_cache,
-            )?;
-            parse_verneed_section(
-                &verneed_bytes,
-                strtab,
-                endian,
-                &mut requirements,
-                &mut idx_to_req,
-            )?;
+        if config.include_imports_and_props {
+            if let Some(verneed_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERNEED) {
+                let verneed_bytes = read_section(source, verneed_shdr, "SHT_GNU_VERNEED")?;
+                let strtab = read_linked_strtab(
+                    source,
+                    &sections,
+                    verneed_shdr.sh_link,
+                    "SHT_GNU_VERNEED",
+                    &mut strtab_cache,
+                )?;
+                parse_verneed_section(
+                    &verneed_bytes,
+                    strtab,
+                    endian,
+                    &mut requirements,
+                    &mut idx_to_req,
+                )?;
+            }
         }
 
-        if options.include_exports {
+        if config.include_exports {
             if let Some(verdef_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERDEF) {
                 let verdef_bytes = read_section(source, verdef_shdr, "SHT_GNU_VERDEF")?;
                 let strtab = read_linked_strtab(
@@ -1109,14 +1211,14 @@ fn analyze_source_with_options<S: ElfSource>(
                 &idx_to_verdef,
                 &verdefs,
                 &mut exported_symbols,
-                options,
+                config,
             )?;
             stack_canary = found_canary;
             fortified_symbols = found_fortified;
         }
     }
 
-    if !stack_canary {
+    if config.include_hardening && !stack_canary {
         if let Some(symtab_shdr) = sections.iter().find(|s| s.sh_type == SHT_SYMTAB) {
             let symtab_bytes = read_section(source, symtab_shdr, "SHT_SYMTAB")?;
             let stride = checked_sym_stride(symtab_shdr.sh_entsize, "SHT_SYMTAB")?;
@@ -1142,13 +1244,17 @@ fn analyze_source_with_options<S: ElfSource>(
     }
     drop(strtab_cache);
 
-    let gnu_properties = parse_gnu_properties(
-        source,
-        &phdrs.property_segments,
-        &sections,
-        shstrndx,
-        endian,
-    )?;
+    let gnu_properties = if config.include_imports_and_props {
+        parse_gnu_properties(
+            source,
+            &phdrs.property_segments,
+            &sections,
+            shstrndx,
+            endian,
+        )?
+    } else {
+        GnuProperties::default()
+    };
 
     let hardening = HardeningReport {
         pie: compute_pie_status(
@@ -1302,12 +1408,18 @@ fn scan_and_attribute_dynsym(
     idx_to_verdef: &VerIndexMap,
     verdefs: &[VersionDefinition],
     exported_symbols: &mut Vec<ExportedSymbol>,
-    options: AnalyzeOptions,
+    config: InternalAnalyzeConfig,
 ) -> Result<(bool, Vec<String>)> {
     let mut has_canary = false;
     let mut fortified = Vec::new();
-    let include_attributed_symbols = options.include_attributed_symbols;
-    let include_exports = options.include_exports;
+    let include_attributed_symbols = config.include_attributed_symbols;
+    let include_exports = config.include_exports;
+    let include_imports_and_props = config.include_imports_and_props;
+    let include_hardening = config.include_hardening;
+
+    if include_exports && sym_count > 1 {
+        exported_symbols.reserve((sym_count / 2).min(65536));
+    }
 
     for i in 1..sym_count {
         let sym_off = i * stride;
@@ -1338,10 +1450,6 @@ fn scan_and_attribute_dynsym(
             if st_name == 0 {
                 continue;
             }
-            let name_bytes = read_cstr_bytes(strtab, u64::from(st_name), "Elf64_Sym.st_name")?;
-            if name_bytes.is_empty() {
-                continue;
-            }
 
             let (version, is_default_version) = if let Some(vs) = versym_bytes {
                 let raw_vs = endian.read_u16(vs, i * 2).ok_or_else(|| {
@@ -1368,6 +1476,11 @@ fn scan_and_attribute_dynsym(
             } else {
                 (None, true)
             };
+
+            let name_bytes = read_cstr_bytes(strtab, u64::from(st_name), "Elf64_Sym.st_name")?;
+            if name_bytes.is_empty() {
+                continue;
+            }
 
             let st_value = endian.read_u64(dynsym_bytes, sym_off + 8).ok_or_else(|| {
                 BincompatError::CorruptSection("truncated Elf64_Sym.st_value".to_string())
@@ -1398,6 +1511,21 @@ fn scan_and_attribute_dynsym(
                 visibility,
                 size: st_size,
             });
+            continue;
+        }
+        if !include_imports_and_props && !include_attributed_symbols {
+            if !include_hardening || has_canary {
+                continue;
+            }
+            let st_name = endian.read_u32(dynsym_bytes, sym_off).ok_or_else(|| {
+                BincompatError::CorruptSection("truncated Elf64_Sym.st_name".to_string())
+            })?;
+            if st_name != 0 {
+                let name_bytes = read_cstr_bytes(strtab, u64::from(st_name), "Elf64_Sym.st_name")?;
+                if is_stack_canary_bytes(name_bytes) {
+                    has_canary = true;
+                }
+            }
             continue;
         }
         let st_name = endian.read_u32(dynsym_bytes, sym_off).ok_or_else(|| {
@@ -1558,6 +1686,7 @@ fn parse_program_headers<S: ElfSource>(
     e_phentsize: u16,
     e_phnum_raw: u16,
     sh0_info: Option<u32>,
+    read_interp: bool,
 ) -> Result<ProgramHeaderInfo> {
     let mut info = ProgramHeaderInfo::default();
     if e_phnum_raw == 0 || e_phoff == 0 {
@@ -1636,6 +1765,9 @@ fn parse_program_headers<S: ElfSource>(
                 }
             }
             PT_INTERP => {
+                if !read_interp {
+                    continue;
+                }
                 let p_offset = endian.read_u64(&phdr_bytes, base + 8).ok_or_else(|| {
                     BincompatError::InvalidElf("truncated PT_INTERP p_offset".to_string())
                 })?;
@@ -1897,6 +2029,7 @@ fn parse_dynamic_section(
     sh_entsize: u64,
     strtab: &[u8],
     endian: Endianness,
+    include_imports: bool,
 ) -> Result<DynamicInfo> {
     if sh_entsize != 0 && sh_entsize != ELF64_DYN_SIZE as u64 {
         return Err(BincompatError::CorruptDynamic(format!(
@@ -1923,17 +2056,25 @@ fn parse_dynamic_section(
         match d_tag {
             DT_NULL => break,
             DT_NEEDED => {
-                let lib = read_cstr(strtab, d_val, "DT_NEEDED")?;
-                if !info.needed.contains(&lib) {
-                    info.needed.push(lib);
+                if include_imports {
+                    let lib = read_cstr(strtab, d_val, "DT_NEEDED")?;
+                    if !info.needed.contains(&lib) {
+                        info.needed.push(lib);
+                    }
                 }
             }
             DT_SONAME => info.soname = Some(read_cstr(strtab, d_val, "DT_SONAME")?),
-            DT_RPATH => append_search_path(&mut info.rpath, read_cstr(strtab, d_val, "DT_RPATH")?),
+            DT_RPATH => {
+                if include_imports {
+                    append_search_path(&mut info.rpath, read_cstr(strtab, d_val, "DT_RPATH")?)
+                }
+            }
             DT_TEXTREL => info.has_textrel = true,
             DT_BIND_NOW => info.has_dt_bind_now = true,
             DT_RUNPATH => {
-                append_search_path(&mut info.runpath, read_cstr(strtab, d_val, "DT_RUNPATH")?)
+                if include_imports {
+                    append_search_path(&mut info.runpath, read_cstr(strtab, d_val, "DT_RUNPATH")?)
+                }
             }
             DT_FLAGS => {
                 info.dt_flags |= d_val;
@@ -2025,7 +2166,7 @@ fn parse_pt_dynamic_fallback<S: ElfSource>(
     loads: &[LoadSegment],
     dyn_seg: DynamicSegment,
     endian: Endianness,
-    options: AnalyzeOptions,
+    config: InternalAnalyzeConfig,
 ) -> Result<PtDynamicFallback> {
     let dyn_end = dyn_seg
         .p_offset
@@ -2065,34 +2206,42 @@ fn parse_pt_dynamic_fallback<S: ElfSource>(
         _ => Cow::Borrowed(&[]),
     };
 
-    let dynamic_info = parse_dynamic_section(&dyn_bytes, 0, &strtab_bytes, endian)?;
+    let dynamic_info = parse_dynamic_section(
+        &dyn_bytes,
+        0,
+        &strtab_bytes,
+        endian,
+        config.include_imports_and_props,
+    )?;
 
     let mut requirements = Vec::new();
     let mut idx_to_req = VerIndexMap::default();
-    if let (Some(vn_vaddr), Some(vn_num)) = (ptrs.verneed, ptrs.verneednum) {
-        if vn_num > 0 {
-            let (vn_off, vn_avail) = vaddr_to_file_offset(loads, vn_vaddr, source.len())
-                .ok_or_else(|| {
-                    BincompatError::CorruptVerneed(format!(
-                        "DT_VERNEED vaddr 0x{vn_vaddr:x} is not mapped by any PT_LOAD segment"
-                    ))
-                })?;
-            parse_verneed_from_source(
-                source,
-                vn_off,
-                vn_avail,
-                vn_num,
-                &strtab_bytes,
-                endian,
-                &mut requirements,
-                &mut idx_to_req,
-            )?;
+    if config.include_imports_and_props {
+        if let (Some(vn_vaddr), Some(vn_num)) = (ptrs.verneed, ptrs.verneednum) {
+            if vn_num > 0 {
+                let (vn_off, vn_avail) = vaddr_to_file_offset(loads, vn_vaddr, source.len())
+                    .ok_or_else(|| {
+                        BincompatError::CorruptVerneed(format!(
+                            "DT_VERNEED vaddr 0x{vn_vaddr:x} is not mapped by any PT_LOAD segment"
+                        ))
+                    })?;
+                parse_verneed_from_source(
+                    source,
+                    vn_off,
+                    vn_avail,
+                    vn_num,
+                    &strtab_bytes,
+                    endian,
+                    &mut requirements,
+                    &mut idx_to_req,
+                )?;
+            }
         }
     }
 
     let mut verdefs = Vec::new();
     let mut idx_to_verdef = VerIndexMap::default();
-    if options.include_exports {
+    if config.include_exports {
         if let (Some(vd_vaddr), Some(vd_num)) = (ptrs.verdef, ptrs.verdefnum) {
             if vd_num > 0 {
                 let (vd_off, vd_avail) = vaddr_to_file_offset(loads, vd_vaddr, source.len())
@@ -2200,7 +2349,7 @@ fn parse_pt_dynamic_fallback<S: ElfSource>(
                 &idx_to_verdef,
                 &verdefs,
                 &mut exported_symbols,
-                options,
+                config,
             )?;
             stack_canary = found_canary;
             fortified_symbols = found_fortified;
@@ -2617,7 +2766,6 @@ fn parse_verdef_from_source<S: ElfSource>(
     }
 
     let mut visited_verdef = SmallVisited::new();
-    let mut visited_aux = SmallVisited::new();
     let mut vd_rel = 0u64;
 
     for vd_idx in 0..verdef_num {
@@ -2662,6 +2810,9 @@ fn parse_verdef_from_source<S: ElfSource>(
         })?;
         let mut name = String::new();
         let mut parents = Vec::with_capacity(usize::from(vd_cnt.saturating_sub(1)));
+        // Track visited aux offsets per Verdef entry: linkers like LLD and mold
+        // legally deduplicate identical Elf64_Verdaux records across Verdef entries.
+        let mut visited_aux = SmallVisited::new();
 
         for aux_idx in 0..vd_cnt {
             if !visited_aux.insert(aux_rel) {
@@ -2748,7 +2899,6 @@ fn parse_verdef_section(
     }
 
     let mut visited_verdef = SmallVisited::new();
-    let mut visited_aux = SmallVisited::new();
     let mut vd_off = 0usize;
 
     loop {
@@ -2791,6 +2941,9 @@ fn parse_verdef_section(
         })?;
         let mut name = String::new();
         let mut parents = Vec::with_capacity(usize::from(vd_cnt.saturating_sub(1)));
+        // Track visited aux offsets per Verdef entry: linkers like LLD and mold
+        // legally deduplicate identical Elf64_Verdaux records across Verdef entries.
+        let mut visited_aux = SmallVisited::new();
 
         for aux_idx in 0..vd_cnt {
             if !visited_aux.insert(aux_off as u64) {

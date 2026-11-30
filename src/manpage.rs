@@ -35,6 +35,12 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B bincompat");
     let _ = writeln!(
         out,
+        ".B matrix\n[\\fIOPTIONS\\fR] [\\fB\\-\\-\\fR] \\fIPATH\\fR..."
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
         ".B diff\n[\\fIOPTIONS\\fR] [\\fB\\-\\-\\fR] \\fIBASELINE\\fR \\fICANDIDATE\\fR"
     );
     let _ = writeln!(out, ".br");
@@ -359,6 +365,83 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
     let _ = writeln!(out, "Select output format and optional output file.");
 
+    let _ = writeln!(out, ".SS matrix");
+    let _ = writeln!(
+        out,
+        "Parse each ELF64 binary (single file, \\fB\\-r\\fR directory tree, or \\fB\\-\\-tree\\fR \
+        transitive dependency closure) once and evaluate compatibility against all 15 built-in \
+        Linux distribution baselines (14 glibc distros plus \\fBalpine\\fR/musl) or a filtered \
+        subset via \\fB\\-\\-targets\\fR. Reports per-binary and overall supported targets, \
+        oldest compatible glibc target, and exact blocking rule codes (BC001\\-BC016) with \
+        offending symbol floors or missing hardening controls."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-targets \" LIST\"");
+    let _ = writeln!(
+        out,
+        "Comma-separated list of distribution target IDs or aliases to evaluate (repeatable; default: all 15 built-in targets)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-c \", \" \\-\\-config \" \" \\fIFILE\\fR");
+    let _ = writeln!(
+        out,
+        "Load shared policy modifiers (hardening rules, \\fBallow_symbols\\fR, \\fBignore_weak_symbols\\fR, \\fBexclude\\fR) applied across every evaluated matrix target."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-allow\\-symbol \" SPEC\"");
+    let _ = writeln!(
+        out,
+        "Suppress matching symbol(s) from version ceiling checks across all targets (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-ignore\\-weak\\-symbols");
+    let _ = writeln!(
+        out,
+        "Suppress weak undefined symbols (STB_WEAK) from version ceiling checks across all targets."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-require\\-hardening");
+    let _ = writeln!(
+        out,
+        "Require PIE, full RELRO, NX stack, and stack canary across all targets (individual \\fB\\-\\-require\\-*\\fR, \\fB\\-\\-forbid\\-*\\fR, \\fB\\-\\-allow\\-needed\\fR, and \\fB\\-\\-max\\-x86\\-isa\\fR flags are also supported)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-tree");
+    let _ = writeln!(
+        out,
+        "Resolve all transitive DT_NEEDED shared libraries statically (honoring \\fB\\-L\\fR/\\fB\\-\\-search\\-path\\fR, \\fB\\-\\-sysroot\\fR, \\fB\\-\\-use\\-env\\fR, \\fB\\-\\-no\\-default\\-paths\\fR, and \\fB\\-\\-max\\-depth\\fR) and evaluate the full closure."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-r \", \" \\-\\-recursive");
+    let _ = writeln!(
+        out,
+        "Descend recursively into subdirectories (never follows symlinked directories)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-exclude \" GLOB\"");
+    let _ = writeln!(
+        out,
+        "Exclude files or directories matching \\fIGLOB\\fR during directory scans (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-format \" text|json|markdown|html\"");
+    let _ = writeln!(
+        out,
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR, or \\fBhtml\\fR (zero-JS offline compatibility grid)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-theme \" auto|dark|light\"");
+    let _ = writeln!(
+        out,
+        "Color theme for \\fB\\-\\-format html\\fR: \\fBauto\\fR (default), \\fBdark\\fR, or \\fBlight\\fR."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-o \", \" \\-\\-out \" \" \\fIFILE\\fR");
+    let _ = writeln!(
+        out,
+        "Write the rendered matrix report to \\fIFILE\\fR instead of stdout."
+    );
+
     let _ = writeln!(out, ".SS diff");
     let _ = writeln!(
         out,
@@ -673,7 +756,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B 0");
     let _ = writeln!(
         out,
-        "Scan, tree, explain, targets, completions, or manpage succeeded; policy check passed; or diff found zero regressions."
+        "Scan, matrix, exports, tree, explain, targets, completions, or manpage succeeded; policy check passed; or diff found zero regressions."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".B 1");
@@ -698,6 +781,10 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "bincompat check ./app \\-\\-target=rhel\\-8 \\-\\-require\\-hardening \\-\\-require\\-cet \\-\\-max\\-x86\\-isa=v2"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat matrix \\-r ./dist \\-\\-targets=centos\\-7,rhel\\-8,ubuntu\\-22.04,alpine \\-\\-format=html \\-o matrix.html"
     );
     let _ = writeln!(
         out,
@@ -778,6 +865,7 @@ mod tests {
         for sub in [
             "scan",
             "check",
+            "matrix",
             "diff",
             "exports",
             "tree",

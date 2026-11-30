@@ -6,6 +6,7 @@ use crate::elf::{BinaryAnalysis, ExportedSymbol, NxStatus, PieStatus, RelroStatu
 use crate::error::{BincompatError, Result};
 use crate::explain::lookup_rule;
 use crate::exports::{export_symbol_matches_glob, BatchExportEntry, ExportReportOptions};
+use crate::matrix::{format_max_versions_inline, MatrixRenderOptions, MatrixReport};
 use crate::policy::{Policy, PolicyEvaluation, Violation};
 use crate::report::{
     canary_label, diff_improvement_count, endian_label, format_symbol_preview,
@@ -193,6 +194,9 @@ ul.tree-root {
 }
 ul.tree li, ul.tree-root li { margin: 6px 0; }
 .tree-row { display: flex; flex-wrap: wrap; align-items: center; gap: 6px; }
+.matrix-grid th, .matrix-grid td { text-align: center; white-space: nowrap; }
+.matrix-grid th:first-child, .matrix-grid td:first-child { text-align: left; white-space: normal; min-width: 180px; }
+.matrix-rules { display: block; font-size: 0.72rem; color: var(--muted); margin-top: 2px; }
 footer {
   margin-top: 32px;
   padding-top: 12px;
@@ -1485,6 +1489,191 @@ pub(crate) fn render_batch_exports_html(
                     .map_or(true, |pat| export_symbol_matches_glob(pat, sym))
                 {
                     push_exported_symbol_row(&mut out, Some(&entry.path), sym);
+                }
+            }
+        }
+        out.push_str("</tbody></table></div>\n");
+    }
+
+    push_html_doc_end(&mut out);
+    out
+}
+
+pub(crate) fn render_matrix_html(report: &MatrixReport, options: MatrixRenderOptions) -> String {
+    let mut out = String::with_capacity(8 * 1024 + report.entries.len() * 1024);
+    let subtitle = if report.tree_mode {
+        format!(
+            "{} binary/binaries (dependency tree) across {} target(s)",
+            report.entries.len(),
+            report.targets.len()
+        )
+    } else {
+        format!(
+            "{} binary/binaries across {} target(s)",
+            report.entries.len(),
+            report.targets.len()
+        )
+    };
+    let overall_status = if report.entries.is_empty() {
+        None
+    } else {
+        Some(!report.overall_supported_targets.is_empty())
+    };
+    push_html_doc_start_themed(
+        &mut out,
+        "bincompat compatibility matrix",
+        &subtitle,
+        overall_status,
+        options.theme,
+    );
+
+    out.push_str("<section class=\"cards\">\n");
+    push_card(&mut out, "Binaries", &report.entries.len().to_string());
+    push_card(&mut out, "Targets", &report.targets.len().to_string());
+    push_card(
+        &mut out,
+        "Oldest glibc Target",
+        report
+            .overall_oldest_glibc_target
+            .as_deref()
+            .unwrap_or("none"),
+    );
+    push_card(
+        &mut out,
+        "Supported Targets",
+        &format!(
+            "{} / {}",
+            report.overall_supported_targets.len(),
+            report.targets.len()
+        ),
+    );
+    if report.skipped_non_elf > 0 {
+        push_card(
+            &mut out,
+            "Skipped Non-ELF",
+            &report.skipped_non_elf.to_string(),
+        );
+    }
+    if report.excluded > 0 {
+        push_card(&mut out, "Excluded", &report.excluded.to_string());
+    }
+    if report.tree_mode && !report.missing_libraries.is_empty() {
+        push_card(
+            &mut out,
+            "Missing Transitive Libs",
+            &report.missing_libraries.len().to_string(),
+        );
+    }
+    out.push_str("</section>\n");
+
+    if !report.extra_policy_rules.is_empty() {
+        out.push_str("<p class=\"meta\">Active constraints: ");
+        for (i, rule) in report.extra_policy_rules.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str("<code>");
+            push_html_escaped(&mut out, rule);
+            out.push_str("</code>");
+        }
+        out.push_str("</p>\n");
+    }
+
+    if report.tree_mode && !report.missing_libraries.is_empty() {
+        out.push_str("<p class=\"meta\">Missing transitive libraries: ");
+        for (i, lib) in report.missing_libraries.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str("<code>");
+            push_html_escaped(&mut out, lib);
+            out.push_str("</code>");
+        }
+        out.push_str("</p>\n");
+    }
+
+    out.push_str(
+        "<h2>Compatibility Grid</h2>\n<div class=\"table-wrap\"><table class=\"matrix-grid\">\n",
+    );
+    out.push_str("<thead><tr><th>Binary</th><th>Oldest glibc</th><th>Floors</th>");
+    for target in &report.targets {
+        out.push_str("<th title=\"");
+        push_html_escaped(&mut out, &target.baseline_label());
+        out.push_str("\">");
+        push_html_escaped(&mut out, target.id);
+        out.push_str("</th>");
+    }
+    out.push_str("</tr></thead>\n<tbody>\n");
+    for entry in &report.entries {
+        out.push_str("<tr><td><code>");
+        push_html_escaped(&mut out, &entry.path);
+        out.push_str("</code>");
+        if let Some(soname) = &entry.soname {
+            out.push_str("<div class=\"hint\">SONAME: <code>");
+            push_html_escaped(&mut out, soname);
+            out.push_str("</code></div>");
+        }
+        out.push_str("</td><td>");
+        if let Some(oldest) = &entry.oldest_glibc_target {
+            out.push_str("<span class=\"badge badge-info\">");
+            push_html_escaped(&mut out, oldest);
+            out.push_str("</span>");
+        } else {
+            out.push_str("<span class=\"hint\">none</span>");
+        }
+        out.push_str("</td><td><code>");
+        let floors = format_max_versions_inline(&entry.max_versions);
+        push_html_escaped(&mut out, &floors);
+        if entry.has_dt_relr {
+            out.push_str(" + DT_RELR");
+        }
+        out.push_str("</code></td>");
+        for cell in &entry.results {
+            if cell.passed {
+                out.push_str("<td><span class=\"badge badge-ok\">PASS</span></td>");
+            } else {
+                let tooltip = cell.reasons.join("; ");
+                out.push_str("<td title=\"");
+                push_html_escaped(&mut out, &tooltip);
+                out.push_str("\"><span class=\"badge badge-fail\">FAIL</span>");
+                if !cell.blocking_rules.is_empty() {
+                    out.push_str("<span class=\"matrix-rules\">");
+                    push_html_escaped(&mut out, &cell.blocking_rules.join(", "));
+                    out.push_str("</span>");
+                }
+                out.push_str("</td>");
+            }
+        }
+        out.push_str("</tr>\n");
+    }
+    out.push_str("</tbody></table></div>\n");
+
+    let has_failures = report
+        .entries
+        .iter()
+        .any(|e| e.results.iter().any(|r| !r.passed));
+    if has_failures {
+        out.push_str("<h2>Blocking Details</h2>\n<div class=\"table-wrap\"><table>\n");
+        out.push_str("<thead><tr><th>Binary</th><th>Target</th><th>Rules</th><th>Reasons</th></tr></thead>\n<tbody>\n");
+        for entry in &report.entries {
+            for cell in &entry.results {
+                if !cell.passed {
+                    out.push_str("<tr><td><code>");
+                    push_html_escaped(&mut out, &entry.path);
+                    out.push_str("</code></td><td><code>");
+                    push_html_escaped(&mut out, cell.target_id);
+                    out.push_str("</code></td><td>");
+                    for (ri, rule) in cell.blocking_rules.iter().enumerate() {
+                        if ri > 0 {
+                            out.push(' ');
+                        }
+                        out.push_str("<span class=\"badge badge-fail\">");
+                        push_html_escaped(&mut out, rule);
+                        out.push_str("</span>");
+                    }
+                    out.push_str("</td><td>");
+                    push_html_escaped(&mut out, &cell.reasons.join("; "));
+                    out.push_str("</td></tr>\n");
                 }
             }
         }

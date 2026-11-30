@@ -9,19 +9,23 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use bincompat::{
-    analyze_file, analyze_file_with_options, check_dependency_trees, collect_candidate_files,
+    all_matrix_targets, analyze_file, analyze_file_for_exports, analyze_file_with_options,
+    check_dependency_trees, collect_candidate_files, collect_dependency_tree_analyses,
     diff_analyses_with_options, diff_directories, diff_directory_and_snapshot_with_mode,
     diff_exported_abi_only, diff_snapshot_and_directory_with_mode, diff_snapshots_with_mode,
-    discover_targets, is_json_snapshot_file, load_policy_config, load_scan_snapshot_with_kind,
-    lookup_rule, render_batch_diff, render_batch_exports, render_check_with_options,
-    render_completions, render_diff, render_explain_list, render_explain_rule, render_exports,
-    render_manpage, render_scan_with_options, render_targets, render_tree, resolve_dependency_tree,
-    try_analyze_elf64_file, write_batch_check_with_report_options,
-    write_batch_scan_with_report_options, write_tree_check_with_report_options, AnalyzeOptions,
+    discover_targets, evaluate_matrix, format_export_chunk, is_json_snapshot_file,
+    load_policy_config, load_scan_snapshot_with_kind, lookup_rule, parse_matrix_targets,
+    render_batch_diff, render_batch_exports, render_check_with_options, render_completions,
+    render_diff, render_explain_list, render_explain_rule, render_exports, render_manpage,
+    render_matrix, render_scan_with_options, render_targets, render_tree, resolve_dependency_tree,
+    try_analyze_elf64_file, try_analyze_elf64_file_for_exports,
+    write_batch_check_with_report_options, write_batch_scan_with_report_options,
+    write_formatted_export_chunks, write_tree_check_with_report_options, AnalyzeOptions,
     BatchCheckEntry, BatchExportEntry, BatchReportOptions, BatchScanEntry, BinaryAnalysis,
     BincompatError, CandidatePath, DiffOptions, DiscoverOptions, ExportReportOptions,
-    ExportsBaseline, HtmlTheme, OutputFormat, Policy, RelroStatus, Result, ScanSnapshot, Shell,
-    SnapshotEntry, SnapshotKind, TreeOptions, Version,
+    ExportsBaseline, HtmlTheme, MatrixMetadata, MatrixRenderOptions, MatrixTarget, OutputFormat,
+    Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry, SnapshotKind, TreeOptions,
+    Version,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -35,6 +39,7 @@ bincompat - Zero-dependency ELF64 Linux binary portability and hardening CI gate
 USAGE:
   bincompat scan <path>... [options] [-- <path>...]
   bincompat check <path>... [options] [-- <path>...]
+  bincompat matrix <path>... [options] [-- <path>...]
   bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
   bincompat exports <path>... [options] [-- <path>...]
   bincompat tree <binary> [options] [-- <binary>]
@@ -45,7 +50,7 @@ USAGE:
   bincompat --help | --version
 
 GLOBAL OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, junit
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show help (global or per-subcommand)
   --                           Treat all remaining arguments as positional paths
@@ -337,11 +342,55 @@ OPTIONS:
 All value-taking long options accept both `--flag value` and `--flag=value`.
 ";
 
+const MATRIX_USAGE: &str = "\
+bincompat matrix - Single-pass multi-distro Linux compatibility matrix for ELF64 binaries
+
+USAGE:
+  bincompat matrix <path>... [options] [-- <path>...]
+
+OPTIONS:
+  -c, --config <FILE>          Load policy modifiers (hardening, suppressions, excludes) from TOML
+  --targets <LIST>             Comma-separated distro targets to evaluate (repeatable; default: all 15)
+  --allow-symbol <SPEC>        Suppress symbol(s) from version ceiling checks: SYM or SYM@TAG (repeatable)
+  --ignore-weak-symbols        Suppress weak undefined symbols (STB_WEAK) from version ceiling checks
+  --forbid-abi-tag <TAG>       Also forbid non-numeric ABI tag across all targets (repeatable)
+  --forbid-needed <SONAME>     Also forbid matching DT_NEEDED library across all targets (repeatable)
+  --allow-needed <SONAME>      Only allow matching DT_NEEDED libraries across all targets (repeatable)
+  --forbid-rpath               Require no DT_RPATH or DT_RUNPATH across all targets
+  --forbid-textrel             Require no DT_TEXTREL or DF_TEXTREL across all targets
+  --require-pie                Require position-independent binary across all targets
+  --require-relro <LEVEL>      Require RELRO >= partial|full across all targets
+  --require-nx                 Require non-executable stack (NX) across all targets
+  --require-canary             Require stack canary protection across all targets
+  --require-fortify            Require _FORTIFY_SOURCE symbols across all targets
+  --require-cet                Require Intel CET (IBT + SHSTK) on x86-64 across all targets
+  --require-bti                Require ARM64 BTI on AArch64 across all targets
+  --require-pac                Require ARM64 PAC on AArch64 across all targets
+  --max-x86-isa <LEVEL>        Cap x86-64 microarchitecture ISA level (v1|v2|v3|v4)
+  --require-hardening          Shortcut: --require-pie --require-relro full --require-nx --require-canary
+  -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
+  --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
+  --tree                       Resolve transitive DT_NEEDED shared libraries and evaluate the full closure
+  -L, --search-path <DIR>      Additional library search directory for --tree (repeatable)
+  --sysroot <DIR>              Prefix absolute ELF search paths and default dirs for --tree
+  --use-env                    Also search LD_LIBRARY_PATH during --tree resolution
+  --no-default-paths           Skip standard system library search directories during --tree
+  --max-depth <N>              Maximum transitive recursion depth for --tree (default: 32)
+  --format <FMT>               Output format: text (default), json, markdown, html
+  --theme <MODE>               HTML report theme: auto (default), dark, light
+  -o, --out <FILE>             Write report to FILE instead of stdout
+  -h, --help                   Show this help message
+  --                           Treat all remaining arguments as positional paths
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelpTopic {
     Global,
     Scan,
     Check,
+    Matrix,
     Diff,
     Exports,
     Tree,
@@ -357,6 +406,7 @@ impl HelpTopic {
             Self::Global => USAGE,
             Self::Scan => SCAN_USAGE,
             Self::Check => CHECK_USAGE,
+            Self::Matrix => MATRIX_USAGE,
             Self::Diff => DIFF_USAGE,
             Self::Exports => EXPORTS_USAGE,
             Self::Tree => TREE_USAGE,
@@ -437,6 +487,18 @@ enum Command {
         format: OutputFormat,
         out: Option<PathBuf>,
         quiet: bool,
+    },
+    Matrix {
+        paths: Vec<PathBuf>,
+        policy: Box<Policy>,
+        targets: Vec<MatrixTarget>,
+        format: OutputFormat,
+        theme: HtmlTheme,
+        out: Option<PathBuf>,
+        recursive: bool,
+        excludes: Vec<String>,
+        tree: bool,
+        tree_options: TreeOptions,
     },
 }
 
@@ -1130,17 +1192,14 @@ fn run(args: &[String]) -> Result<u8> {
             recursive,
             excludes,
         } => {
-            let export_analyze_opts = AnalyzeOptions {
-                include_attributed_symbols: false,
-                include_exports: true,
-            };
+            let need_hardening = matches!(format, OutputFormat::Json);
             let report_opts = ExportReportOptions {
                 filter: filter.as_deref(),
                 theme,
             };
             if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
                 let path = &paths[0];
-                let analysis = analyze_file_with_options(path, export_analyze_opts)?;
+                let analysis = analyze_file_for_exports(path, need_hardening)?;
                 let rendered =
                     render_exports(format, &path.display().to_string(), &analysis, report_opts)?;
                 emit_output(&rendered, out.as_deref())?;
@@ -1154,11 +1213,48 @@ fn run(args: &[String]) -> Result<u8> {
                     excludes,
                 },
             )?;
+            if matches!(format, OutputFormat::Text | OutputFormat::Json) {
+                let filter_ref = filter.as_deref();
+                let (chunks, skipped_non_elf) = process_candidates(&collected.files, |cand| {
+                    let maybe_analysis = if cand.explicit {
+                        Some(analyze_file_for_exports(&cand.path, need_hardening)?)
+                    } else {
+                        try_analyze_elf64_file_for_exports(&cand.path, need_hardening)?
+                    };
+                    match maybe_analysis {
+                        Some(analysis) => {
+                            let label = cand.path.display().to_string();
+                            let chunk = format_export_chunk(format, &label, &analysis, filter_ref)?;
+                            Ok(Some(chunk))
+                        }
+                        None => Ok(None),
+                    }
+                })?;
+                if chunks.is_empty() {
+                    return Err(no_elf_targets_error(
+                        skipped_non_elf,
+                        collected.excluded,
+                        recursive,
+                    ));
+                }
+                emit_stream(out.as_deref(), |w| {
+                    write_formatted_export_chunks(
+                        w,
+                        format,
+                        &chunks,
+                        skipped_non_elf,
+                        collected.excluded,
+                        filter_ref,
+                    )
+                })?;
+                return Ok(0);
+            }
+
             let (entries, skipped_non_elf) = process_candidates(&collected.files, |cand| {
                 let maybe_analysis = if cand.explicit {
-                    Some(analyze_file_with_options(&cand.path, export_analyze_opts)?)
+                    Some(analyze_file_for_exports(&cand.path, need_hardening)?)
                 } else {
-                    try_analyze_elf64_file(&cand.path, export_analyze_opts)?
+                    try_analyze_elf64_file_for_exports(&cand.path, need_hardening)?
                 };
                 Ok(maybe_analysis.map(|analysis| BatchExportEntry {
                     path: cand.path.display().to_string(),
@@ -1198,6 +1294,110 @@ fn run(args: &[String]) -> Result<u8> {
                 emit_output(&rendered, out.as_deref())?;
             }
             Ok(if passed { 0 } else { 1 })
+        }
+        Command::Matrix {
+            paths,
+            policy,
+            targets,
+            format,
+            theme,
+            out,
+            recursive,
+            excludes,
+            tree,
+            tree_options,
+        } => {
+            let (analyzed, metadata) = if tree {
+                let (roots, skipped_non_elf, excluded) =
+                    if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
+                        (vec![paths[0].clone()], 0usize, 0usize)
+                    } else {
+                        let discovered = discover_targets(
+                            &paths,
+                            DiscoverOptions {
+                                recursive,
+                                excludes,
+                            },
+                        )?;
+                        if discovered.elf_files.is_empty() {
+                            return Err(no_elf_targets_error(
+                                discovered.skipped_non_elf,
+                                discovered.excluded,
+                                recursive,
+                            ));
+                        }
+                        (
+                            discovered.elf_files,
+                            discovered.skipped_non_elf,
+                            discovered.excluded,
+                        )
+                    };
+                let collected = collect_dependency_tree_analyses(&roots, &tree_options)?;
+                (
+                    collected.entries,
+                    MatrixMetadata {
+                        skipped_non_elf,
+                        excluded,
+                        tree_mode: true,
+                        missing_libraries: collected.missing_libraries,
+                        cycle_count: collected.cycle_count,
+                        depth_limited_count: collected.depth_limited_count,
+                    },
+                )
+            } else if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
+                let path = &paths[0];
+                let analysis = analyze_file_with_options(
+                    path,
+                    AnalyzeOptions {
+                        include_attributed_symbols: true,
+                        include_exports: false,
+                    },
+                )?;
+                (
+                    vec![(path.display().to_string(), analysis)],
+                    MatrixMetadata::default(),
+                )
+            } else {
+                let collected = collect_candidate_files(
+                    &paths,
+                    &DiscoverOptions {
+                        recursive,
+                        excludes,
+                    },
+                )?;
+                let matrix_opts = AnalyzeOptions {
+                    include_attributed_symbols: true,
+                    include_exports: false,
+                };
+                let (entries, skipped_non_elf) = process_candidates(&collected.files, |cand| {
+                    let maybe_analysis = if cand.explicit {
+                        Some(analyze_file_with_options(&cand.path, matrix_opts)?)
+                    } else {
+                        try_analyze_elf64_file(&cand.path, matrix_opts)?
+                    };
+                    Ok(maybe_analysis.map(|analysis| (cand.path.display().to_string(), analysis)))
+                })?;
+                if entries.is_empty() {
+                    return Err(no_elf_targets_error(
+                        skipped_non_elf,
+                        collected.excluded,
+                        recursive,
+                    ));
+                }
+                (
+                    entries,
+                    MatrixMetadata {
+                        skipped_non_elf,
+                        excluded: collected.excluded,
+                        ..MatrixMetadata::default()
+                    },
+                )
+            };
+
+            let report = evaluate_matrix(&analyzed, &policy, &targets, metadata);
+            let rendered = render_matrix(format, &report, MatrixRenderOptions { theme })?;
+            emit_output(&rendered, out.as_deref())?;
+            Ok(0)
         }
     }
 }
@@ -1256,7 +1456,7 @@ fn classify_diff_input(path: &Path) -> Result<DiffInput> {
 fn parse_args(args: &[String]) -> Result<Command> {
     if args.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "missing subcommand (expected 'scan', 'check', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
+            "missing subcommand (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
                 .to_string(),
         ));
     }
@@ -1271,11 +1471,12 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "man" => parse_man_args(&args[1..]),
         "scan" => parse_scan_args(&args[1..]),
         "check" => parse_check_args(&args[1..]),
+        "matrix" => parse_matrix_args(&args[1..]),
         "diff" => parse_diff_args(&args[1..]),
         "exports" => parse_exports_args(&args[1..]),
         "tree" => parse_tree_args(&args[1..]),
         other => Err(BincompatError::InvalidArgument(format!(
-            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man')"
+            "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man')"
         ))),
     }
 }
@@ -1287,6 +1488,7 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
     let topic = match first.as_str() {
         "scan" => HelpTopic::Scan,
         "check" => HelpTopic::Check,
+        "matrix" => HelpTopic::Matrix,
         "diff" => HelpTopic::Diff,
         "exports" => HelpTopic::Exports,
         "tree" => HelpTopic::Tree,
@@ -1296,7 +1498,7 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         "man" => HelpTopic::Man,
         other => {
             return Err(BincompatError::InvalidArgument(format!(
-                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man')"
+                "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man')"
             )));
         }
     };
@@ -2474,6 +2676,329 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     })
 }
 
+fn parse_matrix_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Matrix));
+    }
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut config_path: Option<PathBuf> = None;
+    let mut target_specs: Vec<String> = Vec::new();
+    let mut cli = CliPolicyOverrides::default();
+    let mut format = OutputFormat::Text;
+    let mut theme = HtmlTheme::Auto;
+    let mut out: Option<PathBuf> = None;
+    let mut recursive = false;
+    let mut tree = false;
+    let mut tree_options = TreeOptions::default();
+    let mut tree_flag_used: Option<&'static str> = None;
+    let mut after_sentinel = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            paths.push(PathBuf::from(arg));
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Matrix));
+            }
+            "-c" | "--config" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
+                config_path = Some(PathBuf::from(raw));
+            }
+            "--targets" => {
+                let raw = take_non_empty_value(args, &mut idx, "--targets", inline, "target list")?;
+                target_specs.push(raw.to_string());
+            }
+            "--format" => {
+                let raw = take_value(args, &mut idx, "--format", inline)?;
+                format = OutputFormat::parse(raw)?;
+                if !matches!(
+                    format,
+                    OutputFormat::Text
+                        | OutputFormat::Json
+                        | OutputFormat::Markdown
+                        | OutputFormat::Html
+                ) {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "matrix does not support --format {raw} (expected text, json, markdown, or html)"
+                    )));
+                }
+            }
+            "--theme" => {
+                let raw = take_value(args, &mut idx, "--theme", inline)?;
+                theme = HtmlTheme::parse(raw)?;
+            }
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
+                out = Some(PathBuf::from(raw));
+            }
+            "-r" | "--recursive" => {
+                reject_inline_value(flag, inline)?;
+                recursive = true;
+            }
+            "--exclude" => {
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--exclude", inline, "glob pattern")?;
+                cli.excludes.push(raw.to_string());
+            }
+            "--forbid-abi-tag" => {
+                let raw = take_non_empty_value(args, &mut idx, "--forbid-abi-tag", inline, "tag")?;
+                cli.forbid_abi_tags.push(raw.to_string());
+            }
+            "--forbid-needed" => {
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--forbid-needed", inline, "SONAME")?;
+                cli.forbid_needed.push(raw.to_string());
+            }
+            "--allow-needed" => {
+                let raw = take_non_empty_value(args, &mut idx, "--allow-needed", inline, "SONAME")?;
+                cli.allow_needed.push(raw.to_string());
+            }
+            "--allow-symbol" => {
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--allow-symbol", inline, "symbol spec")?;
+                Policy::validate_allow_symbol_spec(raw)?;
+                cli.allow_symbols.push(raw.to_string());
+            }
+            "--ignore-weak-symbols" => {
+                reject_inline_value(flag, inline)?;
+                cli.ignore_weak_symbols = true;
+            }
+            "--forbid-rpath" => {
+                reject_inline_value(flag, inline)?;
+                cli.forbid_rpath = true;
+            }
+            "--forbid-textrel" => {
+                reject_inline_value(flag, inline)?;
+                cli.forbid_textrel = true;
+            }
+            "--require-pie" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_pie = true;
+            }
+            "--require-relro" => {
+                let raw = take_value(args, &mut idx, "--require-relro", inline)?;
+                let level = Policy::parse_relro_level(raw)?;
+                cli.min_relro = Some(match cli.min_relro {
+                    Some(existing) if existing > level => existing,
+                    _ => level,
+                });
+            }
+            "--require-nx" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_nx = true;
+            }
+            "--require-canary" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_canary = true;
+            }
+            "--require-fortify" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_fortify = true;
+            }
+            "--require-cet" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_cet = true;
+            }
+            "--require-bti" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_bti = true;
+            }
+            "--require-pac" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_pac = true;
+            }
+            "--max-x86-isa" => {
+                let raw = take_value(args, &mut idx, "--max-x86-isa", inline)?;
+                cli.max_x86_isa = Some(Policy::parse_x86_isa_level(raw)?);
+            }
+            "--require-hardening" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_hardening = true;
+            }
+            "--tree" => {
+                reject_inline_value(flag, inline)?;
+                tree = true;
+            }
+            "-L" | "--search-path" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "dir")?;
+                tree_options.search_paths.push(PathBuf::from(raw));
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--search-path");
+                }
+            }
+            other if other.starts_with("-L") && other.len() > 2 => {
+                tree_options.search_paths.push(PathBuf::from(&other[2..]));
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("-L");
+                }
+            }
+            "--sysroot" => {
+                let raw = take_non_empty_value(args, &mut idx, "--sysroot", inline, "dir")?;
+                tree_options.sysroot = Some(PathBuf::from(raw));
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--sysroot");
+                }
+            }
+            "--use-env" => {
+                reject_inline_value(flag, inline)?;
+                tree_options.use_env = true;
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--use-env");
+                }
+            }
+            "--no-default-paths" => {
+                reject_inline_value(flag, inline)?;
+                tree_options.no_default_paths = true;
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--no-default-paths");
+                }
+            }
+            "--max-depth" => {
+                let raw = take_value(args, &mut idx, "--max-depth", inline)?;
+                let depth = raw.parse::<usize>().map_err(|_| {
+                    BincompatError::InvalidArgument(format!(
+                        "invalid --max-depth '{raw}' (expected a positive integer)"
+                    ))
+                })?;
+                if depth == 0 {
+                    return Err(BincompatError::InvalidArgument(
+                        "--max-depth must be at least 1".to_string(),
+                    ));
+                }
+                tree_options.max_depth = depth;
+                if tree_flag_used.is_none() {
+                    tree_flag_used = Some("--max-depth");
+                }
+            }
+            other if other.starts_with('-') => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unknown option '{arg}'"
+                )));
+            }
+            positional => {
+                paths.push(PathBuf::from(positional));
+            }
+        }
+        idx += 1;
+    }
+
+    if !tree {
+        if let Some(flag_name) = tree_flag_used {
+            return Err(BincompatError::InvalidArgument(format!(
+                "{flag_name} requires --tree on 'matrix'"
+            )));
+        }
+    }
+
+    let targets = if target_specs.is_empty() {
+        all_matrix_targets()
+    } else {
+        parse_matrix_targets(&target_specs)?
+    };
+
+    let mut policy = Policy::default();
+    let mut excludes: Vec<String> = Vec::new();
+    if let Some(cfg_path) = config_path {
+        let cfg = load_policy_config(&cfg_path)?;
+        excludes.extend(cfg.exclude.iter().cloned());
+        cfg.apply_to_policy(&mut policy, false)?;
+    }
+    excludes.extend(cli.excludes);
+
+    if cli.require_hardening {
+        policy.enable_standard_hardening();
+    }
+    if cli.forbid_rpath {
+        policy.forbid_rpath = true;
+    }
+    if cli.forbid_textrel {
+        policy.forbid_textrel = true;
+    }
+    if cli.require_pie {
+        policy.require_pie = true;
+    }
+    if let Some(level) = cli.min_relro {
+        policy.min_relro = Some(if cli.require_hardening {
+            match policy.min_relro {
+                Some(existing) if existing > level => existing,
+                _ => level,
+            }
+        } else {
+            level
+        });
+    }
+    if cli.require_nx {
+        policy.require_nx = true;
+    }
+    if cli.require_canary {
+        policy.require_canary = true;
+    }
+    if cli.require_fortify {
+        policy.require_fortify = true;
+    }
+    if cli.require_cet {
+        policy.require_cet = true;
+    }
+    if cli.require_bti {
+        policy.require_bti = true;
+    }
+    if cli.require_pac {
+        policy.require_pac = true;
+    }
+    if let Some(level) = cli.max_x86_isa {
+        policy.max_x86_isa = Some(level);
+    }
+    for tag in cli.forbid_abi_tags {
+        policy.forbid_abi_tags.insert(tag);
+    }
+    for lib in cli.forbid_needed {
+        policy.forbid_needed.insert(lib);
+    }
+    for lib in cli.allow_needed {
+        policy.allow_needed.insert(lib);
+    }
+    if cli.ignore_weak_symbols {
+        policy.ignore_weak_symbols = true;
+    }
+    for sym in cli.allow_symbols {
+        policy.allow_symbols.insert(sym);
+    }
+
+    if paths.is_empty() {
+        return Err(BincompatError::InvalidArgument(
+            "usage: bincompat matrix <path>... [--targets <t1,t2,...>] [--config <FILE>] [--allow-symbol <SPEC>] [--ignore-weak-symbols] [--require-hardening] [-r|--recursive] [--exclude <GLOB>] [--tree] [--format text|json|markdown|html] [--theme auto|dark|light] [--out <FILE>]"
+                .to_string(),
+        ));
+    }
+
+    Ok(Command::Matrix {
+        paths,
+        policy: Box::new(policy),
+        targets,
+        format,
+        theme,
+        out,
+        recursive,
+        excludes,
+        tree,
+        tree_options,
+    })
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2532,6 +3057,14 @@ mod tests {
         assert_eq!(
             parse_args(&strs(&["help", "exports"])).unwrap(),
             Command::Help(HelpTopic::Exports)
+        );
+        assert_eq!(
+            parse_args(&strs(&["help", "matrix"])).unwrap(),
+            Command::Help(HelpTopic::Matrix)
+        );
+        assert_eq!(
+            parse_args(&strs(&["matrix", "--help"])).unwrap(),
+            Command::Help(HelpTopic::Matrix)
         );
         assert_eq!(
             parse_args(&strs(&[
@@ -3008,6 +3541,13 @@ mod tests {
             &["tree", "--format=junit", "a.elf"],
             &["exports", "--format=junit", "lib.so"],
             &["explain", "--format=junit", "BC001"],
+            &["matrix"],
+            &["matrix", "--format=sarif", "a.elf"],
+            &["matrix", "--format=junit", "a.elf"],
+            &["matrix", "--targets=nonexistent-os", "a.elf"],
+            &["matrix", "-L", "/opt/lib", "a.elf"],
+            &["matrix", "--sysroot=/rootfs", "a.elf"],
+            &["matrix", "--tree", "--max-depth=0", "a.elf"],
             &["explain"],
             &["explain", "--list", "BC001"],
             &["explain", "BC001", "BC002"],

@@ -929,6 +929,57 @@ pub fn check_dependency_trees(
     })
 }
 
+/// Collected unique ELF64 analyses across one or more root binaries and their
+/// resolved transitive `DT_NEEDED` shared-library closures.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct TreeCollectedAnalyses {
+    pub entries: Vec<(String, BinaryAnalysis)>,
+    pub missing_libraries: Vec<String>,
+    pub cycle_count: usize,
+    pub depth_limited_count: usize,
+}
+
+/// Resolves one or more root ELF64 binaries and every unique transitive `DT_NEEDED`
+/// shared library once, returning deduplicated `(path_label, BinaryAnalysis)` entries
+/// for single-pass multi-distro evaluation (`bincompat matrix --tree`).
+pub fn collect_dependency_tree_analyses(
+    roots: &[PathBuf],
+    options: &TreeOptions,
+) -> Result<TreeCollectedAnalyses> {
+    let mut seen_keys: BTreeSet<PathBuf> = BTreeSet::new();
+    let mut missing_set: BTreeSet<String> = BTreeSet::new();
+    let mut entries: Vec<(String, BinaryAnalysis)> = Vec::new();
+    let mut cycle_count = 0usize;
+    let mut depth_limited_count = 0usize;
+
+    for root in roots {
+        let (tree, resolved) = resolve_dependency_tree_inner(root, options, true, false)?;
+        cycle_count += tree.summary.cycle_count;
+        depth_limited_count += tree.summary.depth_limited_count;
+        missing_set.extend(tree.summary.missing_libraries);
+
+        let root_key = canonical_key(root);
+        if seen_keys.insert(root_key) {
+            entries.push((root.display().to_string(), tree.root_analysis));
+        }
+
+        for (key, path, analysis) in resolved {
+            if !seen_keys.insert(key) {
+                continue;
+            }
+            let path_label = strip_windows_verbatim_path(&path).display().to_string();
+            entries.push((path_label, analysis));
+        }
+    }
+
+    Ok(TreeCollectedAnalyses {
+        entries,
+        missing_libraries: missing_set.into_iter().collect(),
+        cycle_count,
+        depth_limited_count,
+    })
+}
+
 type ResolvedAnalysisList = Vec<(PathBuf, PathBuf, BinaryAnalysis)>;
 
 fn resolve_dependency_tree_inner(

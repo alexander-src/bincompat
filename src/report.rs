@@ -4756,18 +4756,21 @@ const JSON_NEEDS_ESCAPE: [bool; 256] = {
     table
 };
 
-fn push_json_str(out: &mut String, input: &str) {
-    out.push('"');
+pub(crate) fn push_json_str_body(out: &mut String, input: &str) {
     let bytes = input.as_bytes();
     let Some(first) = bytes
         .iter()
         .position(|&b| JSON_NEEDS_ESCAPE[usize::from(b)])
     else {
         out.push_str(input);
-        out.push('"');
         return;
     };
     push_json_str_escaped(out, input, first);
+}
+
+pub(crate) fn push_json_str(out: &mut String, input: &str) {
+    out.push('"');
+    push_json_str_body(out, input);
     out.push('"');
 }
 

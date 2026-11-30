@@ -10,6 +10,7 @@ pub mod explain;
 pub mod exports;
 mod html;
 pub mod manpage;
+pub mod matrix;
 pub mod policy;
 pub mod report;
 pub mod snapshot;
@@ -30,22 +31,27 @@ pub use distro::{
     DistroBaseline, DistroCompatibility, TargetLibc, DISTRO_BASELINES,
 };
 pub use elf::{
-    analyze_bytes, analyze_file, analyze_file_with_options, try_analyze_elf64_file,
-    AbiTagRequirement, AnalyzeOptions, AttributedSymbol, BinaryAnalysis, Endianness,
-    ExportedSymbol, GnuProperties, HardeningReport, NxStatus, PieStatus, RelroStatus,
-    SymbolBinding, SymbolType, SymbolVisibility, VersionDefinition, VersionRequirement,
-    VER_FLG_BASE, VER_FLG_WEAK,
+    analyze_bytes, analyze_file, analyze_file_for_exports, analyze_file_with_options,
+    try_analyze_elf64_file, try_analyze_elf64_file_for_exports, AbiTagRequirement, AnalyzeOptions,
+    AttributedSymbol, BinaryAnalysis, Endianness, ExportedSymbol, GnuProperties, HardeningReport,
+    NxStatus, PieStatus, RelroStatus, SymbolBinding, SymbolType, SymbolVisibility,
+    VersionDefinition, VersionRequirement, VER_FLG_BASE, VER_FLG_WEAK,
 };
 pub use error::{BincompatError, Result};
 pub use explain::{
     all_rule_ids, lookup_rule, render_explain_list, render_explain_rule, RuleDoc, RULE_DOCS,
 };
 pub use exports::{
-    export_symbol_matches_glob, render_batch_exports, render_exports, BatchExportEntry,
-    ExportReportOptions,
+    export_symbol_matches_glob, format_export_chunk, render_batch_exports, render_exports,
+    write_batch_exports, write_formatted_export_chunks, BatchExportEntry, ExportReportOptions,
+    FormattedExportChunk,
 };
 pub use html::HtmlTheme;
 pub use manpage::render_manpage;
+pub use matrix::{
+    all_matrix_targets, evaluate_matrix, parse_matrix_targets, render_matrix, MatrixBinaryEntry,
+    MatrixMetadata, MatrixRenderOptions, MatrixReport, MatrixTarget, MatrixTargetResult,
+};
 pub use policy::{ExportsBaseline, ExportsBaselineEntry, Policy, PolicyEvaluation, Violation};
 pub use report::{
     render_batch_check, render_batch_check_with_options, render_batch_check_with_report_options,
@@ -62,9 +68,10 @@ pub use snapshot::{
     parse_scan_snapshot_with_kind, ScanSnapshot, SnapshotEntry, SnapshotKind,
 };
 pub use tree::{
-    check_dependency_tree, check_dependency_trees, render_tree, resolve_dependency_tree,
-    DependencyNode, DependencyStatus, DependencyTree, ResolutionSource, ResolvedLibrarySummary,
-    TreeCheckReport, TreeOptions, TreeSummary, DEFAULT_TREE_MAX_DEPTH,
+    check_dependency_tree, check_dependency_trees, collect_dependency_tree_analyses, render_tree,
+    resolve_dependency_tree, DependencyNode, DependencyStatus, DependencyTree, ResolutionSource,
+    ResolvedLibrarySummary, TreeCheckReport, TreeCollectedAnalyses, TreeOptions, TreeSummary,
+    DEFAULT_TREE_MAX_DEPTH,
 };
 pub use version::{Version, VersionTag};
 pub use walk::{
