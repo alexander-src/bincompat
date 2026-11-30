@@ -1,27 +1,27 @@
 # bincompat
 
-Static ELF64 scanner in zero-dependency safe Rust (`#![forbid(unsafe_code)]`) that checks Linux `GLIBC`/`GLIBCXX` symbol version floors, linker ABI tags, binary hardening flags (`PIE`, `RELRO`, `NX`, stack canaries), and binary-to-binary regressions.
+Static ELF64 scanner in zero-dependency safe Rust (`#![forbid(unsafe_code)]`) that checks Linux `GLIBC`/`GLIBCXX` symbol version floors, linker ABI tags, binary hardening flags (`PIE`, `RELRO`, `NX`, stack canaries, `_FORTIFY_SOURCE`, `DT_TEXTREL`), hardware security and ISA notes (`CET`, `BTI`, `PAC`, `x86-64-v1`..`v4`), and binary or directory regressions.
 
 ![demo](assets/demo.png)
 
 ## Why
 
-A binary built on a newer Linux distro can fail to start on older LTS servers because one call pulled in `arc4random@GLIBC_2.36` or the linker emitted `GLIBC_ABI_DT_RELR` (`-z pack-relative-relocs`). Release builds can also silently drop `-fPIE`, `-z now`, or `-fstack-protector-strong` across toolchain updates.
+A binary built on a newer Linux distro can fail to start on older LTS servers because one call pulled in `arc4random@GLIBC_2.36`, the linker emitted `GLIBC_ABI_DT_RELR` (`-z pack-relative-relocs`), or compiler flags bumped `GNU_PROPERTY_X86_ISA_1_NEEDED` past `x86-64-v2`. Release builds can also silently drop `-fPIE`, `-z now`, `-fstack-protector-strong`, or `-fcf-protection=full` across toolchain updates.
 
-`bincompat` parses `PT_INTERP`, `PT_GNU_RELRO`, `PT_GNU_STACK`, `SHT_DYNAMIC`, `SHT_DYNSYM`, `SHT_SYMTAB`, `SHT_GNU_VERSYM` (masking the `0x8000` hidden bit), and `SHT_GNU_VERNEED` directly, then exits non-zero in CI with the exact library, version tag, offending symbols, or missing hardening flag.
+`bincompat` parses `PT_INTERP`, `PT_LOAD`, `PT_DYNAMIC` (including section-header-stripped `e_shoff == 0` binaries via `DT_HASH`/`DT_GNU_HASH`), `PT_GNU_RELRO`, `PT_GNU_STACK`, `PT_GNU_PROPERTY`/`.note.gnu.property`, `SHT_DYNAMIC`, `SHT_DYNSYM`, `SHT_SYMTAB`, `SHT_GNU_VERSYM` (masking the `0x8000` hidden bit), and `SHT_GNU_VERNEED` directly, then exits non-zero in CI with the exact library, version tag, offending symbols, or missing hardening flag.
 
 ## Usage
 
-Build from source (`cargo build --release`, ~5s offline, ~550 KB stripped) or download a prebuilt binary from [Releases](https://github.com/alexander-src/bincompat/releases):
+Build from source (`cargo build --release`, ~5s offline, ~600 KB stripped) or download a prebuilt archive (with `bincompat.1` manpage) from [Releases](https://github.com/alexander-src/bincompat/releases):
 
 ```bash
-# Inspect DT_NEEDED, RPATH/RUNPATH, hardening flags, symbol versions, ABI tags, and distro compatibility
+# Inspect DT_NEEDED, RPATH/RUNPATH, hardening flags, GNU properties, symbol versions, and distro compatibility
 bincompat scan /usr/bin/env
 bincompat scan --all-symbols /usr/bin/env
-bincompat scan -r ./dist
+bincompat scan -r ./dist --exclude='*.debug' --exclude='**/build/**'
 
 # Gate a release binary or directory tree with CLI flags or a bincompat.toml config file
-bincompat check -r ./dist --config=bincompat.toml --fail-fast
+bincompat check -r ./dist --config=bincompat.toml --exclude='tests/*' --fail-fast
 bincompat check ./build/static-app --target=alpine
 bincompat check ./build/app \
   --target=rhel-8 \
@@ -29,8 +29,12 @@ bincompat check ./build/app \
   --forbid-textrel \
   --forbid-needed=libssl.so \
   --allow-needed=libc.so.6 \
+  --ignore-weak-symbols \
+  --allow-symbol=arc4random@GLIBC_2.36 \
   --require-hardening \
-  --require-fortify
+  --require-fortify \
+  --require-cet \
+  --max-x86-isa=v2
 
 # Or specify explicit version ceilings (overrides --target regardless of flag order)
 bincompat check ./build/app \
@@ -39,10 +43,13 @@ bincompat check ./build/app \
   --max-cxxabi=1.3.11 \
   --forbid-abi-tag=GLIBC_ABI_DT_RELR \
   --require-pie \
-  --require-relro=full
+  --require-relro=full \
+  --require-bti \
+  --require-pac
 
-# Fail CI if a new build adds DT_NEEDED/RPATH entries, raises symbol floors, changes PT_INTERP, or drops hardening
+# Fail CI if a new build or release directory adds dependencies, raises symbol floors, changes PT_INTERP, or drops hardening
 bincompat diff ./releases/v1/app ./build/app --quiet
+bincompat diff -r ./releases/v1 ./releases/v2 --exclude='*.debug' --ignore-rpath
 
 # Emit native GitHub Actions workflow annotations directly in CI
 bincompat check ./build/app --target=rhel-8 --format=github
@@ -53,13 +60,14 @@ bincompat check ./build/app --target=rhel-8 --format=sarif -o bincompat.sarif
 # List built-in Linux distro baselines (text, json, markdown, or github)
 bincompat targets
 
-# Generate shell completions for bash, zsh, or fish
+# Generate shell completions (bash, zsh, fish) or a Unix man(1) roff page
 bincompat completions bash > /etc/bash_completion.d/bincompat
+bincompat man -o /usr/local/share/man/man1/bincompat.1
 ```
 
-All report commands accept `--format text|json|markdown|sarif|github`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan` and `check` accept `--all-symbols`, and `check` and `diff` accept `-q` / `--quiet` to suppress stdout when a gate passes (exit `0`). SARIF 2.1.0 emits rules `BC001`..`BC012` for `check` and `BC101`..`BC106` for `diff`.
+All report commands accept `--format text|json|markdown|sarif|github`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan`, `check`, and `diff` accept `-r` / `--recursive` and repeatable `--exclude <GLOB>` (`*`, `?`, `**`). `diff` also accepts `--ignore-needed`, `--ignore-rpath`, `--ignore-interp`, and `--ignore-hardening`. `scan` and `check` accept `--all-symbols`, and `check` and `diff` accept `-q` / `--quiet` to suppress stdout when a gate passes (exit `0`). SARIF 2.1.0 emits rules `BC001`..`BC016` for `check` and `BC101`..`BC107` for `diff`.
 
-Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `amazon-linux-2` (`al2`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `amazon-linux-2023` (`al2023`), `ubuntu-22.04` (`manylinux_2_35`), `debian-12` (`manylinux_2_36`), `ubuntu-24.04`, `rhel-10` (`rocky-10`), `debian-13`, `fedora-42`, `ubuntu-26.04`, and `alpine` (`musl`). Pass `-c` / `--config <FILE>` on `check` to load policy rules from a TOML file; CLI flags override config settings.
+Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `amazon-linux-2` (`al2`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `amazon-linux-2023` (`al2023`), `ubuntu-22.04` (`manylinux_2_35`), `debian-12` (`manylinux_2_36`), `ubuntu-24.04`, `rhel-10` (`rocky-10`), `debian-13`, `fedora-42`, `ubuntu-26.04`, and `alpine` (`musl`). Pass `-c` / `--config <FILE>` on `check` to load policy rules (`target`, `max_*`, `forbid_*`, `allow_*`, `require_*`, `ignore_weak_symbols`, `allow_symbols`, `exclude`, `[max_versions]`) from a TOML file; CLI flags override config settings.
 
 Exit codes: `0` pass, `1` policy violation or diff regression, `2` usage, I/O, or malformed ELF error.
 

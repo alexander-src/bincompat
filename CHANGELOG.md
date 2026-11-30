@@ -2,6 +2,24 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.4.0] - 2026-11-30
+
+### ELF64 Parsing, Stripped Binaries, and GNU Property Notes
+- Added `PT_DYNAMIC` and `PT_LOAD` fallback parsing for section-header-stripped ELF64 binaries (`e_shoff == 0`), recovering `DT_NEEDED`, search paths, `DT_RELR`, `DT_TEXTREL`, stack canaries, `_FORTIFY_SOURCE` symbols, and GNU symbol version attribution via SYSV `DT_HASH` or GNU `DT_GNU_HASH` (#15).
+- Added `PT_GNU_PROPERTY` and `.note.gnu.property` (`SHT_NOTE` fallback for `ET_REL` objects) parsing for Intel CET (`IBT`, `SHSTK`), ARM64 `BTI`/`PAC`, and `GNU_PROPERTY_X86_ISA_1_NEEDED` (`x86-64-v1`..`v4`) across little- and big-endian ELF64 inputs (#16).
+- Added `Policy` rules `--require-cet` (`BC013`), `--require-bti` (`BC014`), `--require-pac` (`BC015`), and `--max-x86-isa <v1|v2|v3|v4>` (`BC016`), matching TOML keys (`require_cet`, `require_bti`, `require_pac`, `max_x86_isa`), and `diff` tracking for CET/BTI/PAC (`BC105`) and x86-64 ISA bumps (`BC107`) (#16).
+
+### Symbol Suppressions, Walk Excludes, and Directory Diff
+- Added symbol suppression rules `--ignore-weak-symbols` and `--allow-symbol <SYM|SYM@TAG>` (with `*`/`?` glob matching and TOML `ignore_weak_symbols`/`allow_symbols`) plus `PolicyEvaluation::suppressed_symbols` audit output across report formats; zero-symbol ABI tags like `GLIBC_ABI_DT_RELR` are never suppressed (#17).
+- Added zero-dependency `*`/`?`/`**` glob exclusions (`--exclude <GLOB>` and TOML `exclude`) in directory walks (`src/walk.rs`) across `scan`, `check`, and `diff`, pruning excluded directories before descending (#17).
+- Added selective `diff` ignore flags (`--ignore-needed`, `--ignore-rpath`, `--ignore-interp`, `--ignore-hardening`) and flat/recursive directory-to-directory diffs (`bincompat diff [-r] <DIR_A> <DIR_B>`) reporting matched pairs, added/removed binaries, and excluded counts across all 5 output formats (#18).
+- Fixed CLI target-override state reset when switching between glibc presets and `alpine`, removed invalid `none` from shell completions for `--require-relro`, and aligned batch `--all-symbols` behavior across text and Markdown output (#15).
+
+### Manpage, Fuzz Stress Suite, and Release Hardening
+- Added built-in Unix `man(1)` roff generator (`bincompat man [-o|--out <FILE>]`) covering all subcommands, flags, TOML keys, target presets, SARIF rules (`BC001`..`BC016`, `BC101`..`BC107`), and exit codes, bundled as `bincompat.1` in every release archive (#19).
+- Added deterministic zero-dependency Xorshift64 fuzz stress suite (`tests/fuzz_corpus.rs`) exercising 5,200+ mutated/truncated/boundary ELF64 buffers and 2,200+ mutated TOML policy configs (#19).
+- Scoped `.github/workflows/release.yml` to least-privilege permissions (`contents: read` top-level, `contents: write` on `publish` only) and updated bash, zsh, and fish completions for all `v0.4.0` commands and flags (#19).
+
 ## v0.3.0
 
 ### ELF64 Parsing and Streaming I/O
