@@ -2,6 +2,17 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.9.0] - 2026-11-30
+
+### RFC 4180 CSV Output for `scan`, `check`, and `exports`, plus `exports --summary`
+- Added strict RFC 4180 `--format csv` across `bincompat scan` and `bincompat check` (`src/report.rs`, sharing `push_csv_field` with `src/matrix.rs`) across single files, `-r` directory sweeps, and `--tree` transitive closures (including streaming writers and synthetic missing-library rows under `--tree`), emitting `path,arch,kind,soname,max_glibc,max_glibcxx,status,errors,warnings,diagnostics` (#33).
+- Added strict RFC 4180 `--format csv` on `bincompat exports` (`src/exports.rs`) across single binaries and parallel streaming `-r` directory sweeps, emitting `path,soname,symbol,version,visibility,symbol_type,default_version,weak` with exact parity against `exports --format json` (#33).
+- Added `bincompat exports --summary` (`ExportsSummary`, `ExportVersionSummary`, `ExportsSummaryAccumulator`, `summarize_exports`, `render_exports_summary`) aggregating total binaries, DSOs, exported symbols, versioned vs unversioned counts, symbol types/bindings/visibility, and per-version-tag symbol counts in `text`, `json`, `markdown`, and `csv`, wired into CLI help, all 4 shell completions, `bincompat man`, `README.md`, and `tests/csv_and_exports_summary.rs` (#33).
+
+### Graphviz DOT Dependency Graphs (`tree --format dot`) and Fleet-Wide `scan`/`check --summary`
+- Added zero-dependency Graphviz DOT export via `bincompat tree --format dot` (alias `graphviz`, `OutputFormat::Dot`, `src/tree.rs`) emitting deterministic `digraph bincompat { ... }` graphs with DOT string escaping (`\"`, `\\`, `\n`, `\r`, `\t`, control bytes), distinct styling for root binaries, resolved shared libraries, deduplicated missing libraries (red dashed nodes and edges), cyclic back-edges (amber dashed), and depth-limited nodes and edges (dotted) (#34).
+- Added fleet-wide `bincompat scan --summary` and `bincompat check --summary` (`FleetSummary`, `FleetSummaryMode`, `SummaryCountBucket`, `summarize_scan`, `summarize_check`, `summarize_tree_check`, `render_fleet_summary` in `src/report.rs`) aggregating single, `-r` recursive, and `--tree` sweeps into architecture and ELF kind breakdowns, pass/warn/fail totals, descending `GLIBC` and `GLIBCXX` ceiling histograms, diagnostic rule counts (`BC001`..`BC016`, `BC201`..`BC203`), and top offending symbols and binaries across `text`, `json`, `markdown`, and strict RFC 4180 `csv` (preserving `check` exit code 1 on violations), wired into all 4 shell completions, `bincompat man` (0 warnings under `groff -rLL=65n`), `README.md`, and `tests/tree_dot_and_fleet_summary.rs` (#34).
+
 ## [0.8.0] - 2026-11-30
 
 ### Starter Config Generator (`bincompat init`) and Matrix RFC 4180 CSV Output

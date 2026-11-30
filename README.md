@@ -102,7 +102,7 @@ bincompat man -o /usr/local/share/man/man1/bincompat.1
 Use the root composite `action.yml` to download a SHA-256-verified release binary, run `check`, `scan`, `diff`, `tree`, or `exports`, emit workflow annotations, and write optional SARIF, HTML, or JSON reports:
 
 ```yaml
-- uses: alexander-src/bincompat@v0.8.0
+- uses: alexander-src/bincompat@v0.9.0
   with:
     command: check
     paths: ./dist/app
