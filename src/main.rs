@@ -6,10 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bincompat::{
-    analyze_file, diff_analyses, discover_targets, render_batch_check_with_options,
-    render_batch_scan_with_options, render_check_with_options, render_diff,
-    render_scan_with_options, render_targets, BatchCheckEntry, BatchScanEntry, BincompatError,
-    DiscoverOptions, OutputFormat, Policy, Result, Version,
+    analyze_file, diff_analyses, discover_targets, load_policy_config,
+    render_batch_check_with_options, render_batch_scan_with_options, render_check_with_options,
+    render_diff, render_scan_with_options, render_targets, BatchCheckEntry, BatchScanEntry,
+    BincompatError, DiscoverOptions, OutputFormat, Policy, RelroStatus, Result, Version,
 };
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -37,8 +37,10 @@ SCAN OPTIONS:
   --all-symbols                Show all versioned and fortified symbols without truncation
 
 CHECK OPTIONS:
-  --target <DISTRO>            Apply distro preset (centos-7, rhel-8, ubuntu-20.04, debian-11,
-                               rhel-9, ubuntu-22.04, debian-12, ubuntu-24.04, rhel-10, debian-13)
+  -c, --config <FILE>          Load policy rules from a TOML config file (CLI flags override)
+  --target <DISTRO>            Apply distro preset (run `bincompat targets` for full list;
+                               includes rhel-8..10, ubuntu-20.04..26.04, debian-11..13,
+                               amazon-linux-2, amazon-linux-2023, fedora-42, and alpine/musl)
   --max-glibc <VER>            Fail if any symbol requires GLIBC > VER (overrides --target)
   --max-glibcxx <VER>          Fail if any symbol requires GLIBCXX > VER (overrides --target)
   --max-cxxabi <VER>           Fail if any symbol requires CXXABI > VER (overrides --target)
@@ -94,8 +96,10 @@ USAGE:
   bincompat check [options] [--] <path>...
 
 OPTIONS:
-  --target <DISTRO>            Apply distro preset (centos-7, rhel-8, ubuntu-20.04, debian-11,
-                               rhel-9, ubuntu-22.04, debian-12, ubuntu-24.04, rhel-10, debian-13)
+  -c, --config <FILE>          Load policy rules from a TOML config file (CLI flags override)
+  --target <DISTRO>            Apply distro preset (run `bincompat targets` for full list;
+                               includes rhel-8..10, ubuntu-20.04..26.04, debian-11..13,
+                               amazon-linux-2, amazon-linux-2023, fedora-42, and alpine/musl)
   --max-glibc <VER>            Fail if any symbol requires GLIBC > VER (overrides --target)
   --max-glibcxx <VER>          Fail if any symbol requires GLIBCXX > VER (overrides --target)
   --max-cxxabi <VER>           Fail if any symbol requires CXXABI > VER (overrides --target)
@@ -122,7 +126,7 @@ OPTIONS:
   --                           End of options (allows paths starting with '-')
 
 All value-taking long options accept both `--flag value` and `--flag=value`.
-Explicit --max-* flags always override --target defaults regardless of flag order.
+Precedence: config target -> config overrides -> CLI --target -> CLI explicit overrides.
 Passing a directory skips non-ELF and ELF32 files automatically; explicit single file paths are parsed strictly.
 ";
 
@@ -703,15 +707,31 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
     })
 }
 
+#[derive(Default)]
+struct CliPolicyOverrides {
+    targets: Vec<String>,
+    explicit_max_versions: Vec<(String, Version)>,
+    forbid_abi_tags: Vec<String>,
+    forbid_needed: Vec<String>,
+    allow_needed: Vec<String>,
+    forbid_rpath: bool,
+    forbid_textrel: bool,
+    require_pie: bool,
+    min_relro: Option<RelroStatus>,
+    require_nx: bool,
+    require_canary: bool,
+    require_fortify: bool,
+    require_hardening: bool,
+}
+
 fn parse_check_args(args: &[String]) -> Result<Command> {
     if has_help_flag_before_sentinel(args) {
         return Ok(Command::Help(HelpTopic::Check));
     }
 
     let mut paths: Vec<PathBuf> = Vec::new();
-    let mut policy = Policy::default();
-    let mut targets: Vec<String> = Vec::new();
-    let mut explicit_max_versions: Vec<(String, Version)> = Vec::new();
+    let mut config_path: Option<PathBuf> = None;
+    let mut cli = CliPolicyOverrides::default();
     let mut format = OutputFormat::Text;
     let mut out: Option<PathBuf> = None;
     let mut quiet = false;
@@ -740,6 +760,10 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 return Ok(Command::Help(HelpTopic::Check));
             }
+            "-c" | "--config" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
+                config_path = Some(PathBuf::from(raw));
+            }
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
@@ -766,82 +790,82 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             }
             "--target" => {
                 let raw = take_value(args, &mut idx, "--target", inline)?;
-                targets.push(raw.to_string());
+                cli.targets.push(raw.to_string());
             }
             "--max-glibc" => {
                 let raw = take_value(args, &mut idx, "--max-glibc", inline)?;
                 let ver = Version::parse(raw).ok_or_else(|| {
                     BincompatError::InvalidArgument(format!("invalid GLIBC version '{raw}'"))
                 })?;
-                explicit_max_versions.push(("GLIBC".to_string(), ver));
+                cli.explicit_max_versions.push(("GLIBC".to_string(), ver));
             }
             "--max-glibcxx" => {
                 let raw = take_value(args, &mut idx, "--max-glibcxx", inline)?;
                 let ver = Version::parse(raw).ok_or_else(|| {
                     BincompatError::InvalidArgument(format!("invalid GLIBCXX version '{raw}'"))
                 })?;
-                explicit_max_versions.push(("GLIBCXX".to_string(), ver));
+                cli.explicit_max_versions.push(("GLIBCXX".to_string(), ver));
             }
             "--max-cxxabi" => {
                 let raw = take_value(args, &mut idx, "--max-cxxabi", inline)?;
                 let ver = Version::parse(raw).ok_or_else(|| {
                     BincompatError::InvalidArgument(format!("invalid CXXABI version '{raw}'"))
                 })?;
-                explicit_max_versions.push(("CXXABI".to_string(), ver));
+                cli.explicit_max_versions.push(("CXXABI".to_string(), ver));
             }
             "--max-version" => {
                 let raw = take_value(args, &mut idx, "--max-version", inline)?;
                 let (family, ver) = Policy::parse_max_version_spec(raw)?;
-                explicit_max_versions.push((family, ver));
+                cli.explicit_max_versions.push((family, ver));
             }
             "--forbid-abi-tag" => {
                 let raw = take_non_empty_value(args, &mut idx, "--forbid-abi-tag", inline, "tag")?;
-                policy.forbid_abi_tags.insert(raw.to_string());
+                cli.forbid_abi_tags.push(raw.to_string());
             }
             "--forbid-needed" => {
                 let raw =
                     take_non_empty_value(args, &mut idx, "--forbid-needed", inline, "SONAME")?;
-                policy.forbid_needed.insert(raw.to_string());
+                cli.forbid_needed.push(raw.to_string());
             }
             "--allow-needed" => {
                 let raw = take_non_empty_value(args, &mut idx, "--allow-needed", inline, "SONAME")?;
-                policy.allow_needed.insert(raw.to_string());
+                cli.allow_needed.push(raw.to_string());
             }
             "--forbid-rpath" => {
                 reject_inline_value(flag, inline)?;
-                policy.forbid_rpath = true;
+                cli.forbid_rpath = true;
             }
             "--forbid-textrel" => {
                 reject_inline_value(flag, inline)?;
-                policy.forbid_textrel = true;
+                cli.forbid_textrel = true;
             }
             "--require-pie" => {
                 reject_inline_value(flag, inline)?;
-                policy.require_pie = true;
+                cli.require_pie = true;
             }
             "--require-relro" => {
                 let raw = take_value(args, &mut idx, "--require-relro", inline)?;
                 let level = Policy::parse_relro_level(raw)?;
-                policy.min_relro = Some(match policy.min_relro {
+                cli.min_relro = Some(match cli.min_relro {
                     Some(existing) if existing > level => existing,
                     _ => level,
                 });
             }
             "--require-nx" => {
                 reject_inline_value(flag, inline)?;
-                policy.require_nx = true;
+                cli.require_nx = true;
             }
             "--require-canary" => {
                 reject_inline_value(flag, inline)?;
-                policy.require_canary = true;
+                cli.require_canary = true;
             }
             "--require-fortify" => {
                 reject_inline_value(flag, inline)?;
-                policy.require_fortify = true;
+                cli.require_fortify = true;
             }
             "--require-hardening" => {
                 reject_inline_value(flag, inline)?;
-                policy.enable_standard_hardening();
+                cli.require_hardening = true;
             }
             other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
@@ -855,12 +879,69 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         idx += 1;
     }
 
-    // Apply distro targets first, then explicit --max-* overrides so explicit
-    // version ceilings always win regardless of CLI argument order.
-    for target in &targets {
-        policy.apply_distro_target(target)?;
+    // Precedence: config target -> config overrides -> CLI --target -> CLI explicit overrides.
+    let mut policy = Policy::default();
+    if let Some(cfg_path) = config_path {
+        let cfg = load_policy_config(&cfg_path)?;
+        cfg.apply_to_policy(&mut policy, cli.targets.is_empty())?;
     }
-    for (family, ver) in explicit_max_versions {
+
+    if !cli.targets.is_empty() {
+        let mut cli_target_policy = Policy::default();
+        for target in &cli.targets {
+            cli_target_policy.apply_distro_target(target)?;
+        }
+        policy.target_libc = cli_target_policy.target_libc;
+        policy.require_glibc_abi = cli_target_policy.require_glibc_abi;
+        for (family, ver) in cli_target_policy.max_versions {
+            policy.set_max_version(family, ver);
+        }
+        for tag in cli_target_policy.forbid_abi_tags {
+            policy.forbid_abi_tags.insert(tag);
+        }
+    }
+
+    if cli.require_hardening {
+        policy.enable_standard_hardening();
+    }
+    if cli.forbid_rpath {
+        policy.forbid_rpath = true;
+    }
+    if cli.forbid_textrel {
+        policy.forbid_textrel = true;
+    }
+    if cli.require_pie {
+        policy.require_pie = true;
+    }
+    if let Some(level) = cli.min_relro {
+        policy.min_relro = Some(if cli.require_hardening {
+            match policy.min_relro {
+                Some(existing) if existing > level => existing,
+                _ => level,
+            }
+        } else {
+            level
+        });
+    }
+    if cli.require_nx {
+        policy.require_nx = true;
+    }
+    if cli.require_canary {
+        policy.require_canary = true;
+    }
+    if cli.require_fortify {
+        policy.require_fortify = true;
+    }
+    for tag in cli.forbid_abi_tags {
+        policy.forbid_abi_tags.insert(tag);
+    }
+    for lib in cli.forbid_needed {
+        policy.forbid_needed.insert(lib);
+    }
+    for lib in cli.allow_needed {
+        policy.allow_needed.insert(lib);
+    }
+    for (family, ver) in cli.explicit_max_versions {
         policy.set_max_version(family, ver);
     }
 
@@ -871,7 +952,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     }
     if policy.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "check requires at least one constraint (--target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, or --require-hardening)"
+            "check requires at least one constraint (--config, --target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, or --require-hardening)"
                 .to_string(),
         ));
     }

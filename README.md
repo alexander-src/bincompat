@@ -20,8 +20,8 @@ bincompat scan /usr/bin/env
 bincompat scan --all-symbols /usr/bin/env
 bincompat scan -r ./dist
 
-# Gate a release binary or directory tree against a distro preset, hardening, and DT_NEEDED rules
-bincompat check -r ./dist --target=rhel-8 --require-hardening --fail-fast
+# Gate a release binary or directory tree with CLI flags or a bincompat.toml config file
+bincompat check -r ./dist --config=bincompat.toml --fail-fast
 bincompat check ./build/app \
   --target=rhel-8 \
   --forbid-rpath \
@@ -55,7 +55,7 @@ bincompat targets
 
 All report commands accept `--format text|json|markdown|sarif|github`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan` and `check` accept `--all-symbols`, and `check` and `diff` accept `-q` / `--quiet` to suppress stdout when a gate passes (exit `0`). SARIF 2.1.0 emits rules `BC001`..`BC012` for `check` and `BC101`..`BC106` for `diff`.
 
-Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `ubuntu-22.04`, `debian-12`, `ubuntu-24.04`, `rhel-10` (`rocky-10`), and `debian-13`.
+Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `amazon-linux-2` (`al2`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `amazon-linux-2023` (`al2023`), `ubuntu-22.04` (`manylinux_2_35`), `debian-12` (`manylinux_2_36`), `ubuntu-24.04`, `rhel-10` (`rocky-10`), `debian-13`, `fedora-42`, `ubuntu-26.04`, and `alpine` (`musl`). Pass `-c` / `--config <FILE>` on `check` to load policy rules from a TOML file; CLI flags override config settings.
 
 Exit codes: `0` pass, `1` policy violation or diff regression, `2` usage, I/O, or malformed ELF error.
 
