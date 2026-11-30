@@ -46,7 +46,7 @@ pub use exports::{
 };
 pub use html::HtmlTheme;
 pub use manpage::render_manpage;
-pub use policy::{Policy, PolicyEvaluation, Violation};
+pub use policy::{ExportsBaseline, ExportsBaselineEntry, Policy, PolicyEvaluation, Violation};
 pub use report::{
     render_batch_check, render_batch_check_with_options, render_batch_check_with_report_options,
     render_batch_diff, render_batch_scan, render_batch_scan_with_options,

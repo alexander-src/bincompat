@@ -1,12 +1,152 @@
 use std::collections::{BTreeMap, BTreeSet};
+use std::path::Path;
 
+use crate::diff::{compare_exported_abi_slices, DiffImprovements, DiffRegression};
 use crate::distro::{
     detect_dynamic_musl, detect_glibc_dependency, is_musl_target_spec, lookup_distro,
     supported_target_ids, TargetLibc,
 };
-use crate::elf::{AttributedSymbol, BinaryAnalysis, NxStatus, PieStatus, RelroStatus};
+use crate::elf::{
+    AttributedSymbol, BinaryAnalysis, ExportedSymbol, NxStatus, PieStatus, RelroStatus,
+    VersionDefinition,
+};
 use crate::error::{BincompatError, Result};
+use crate::snapshot::{load_scan_snapshot, ScanSnapshot};
 use crate::version::{Version, VersionTag};
+
+/// One shared-library ABI baseline record loaded from a saved `bincompat exports`
+/// or `bincompat scan` JSON snapshot.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportsBaselineEntry {
+    pub path: String,
+    pub soname: Option<String>,
+    pub verdefs: Vec<VersionDefinition>,
+    pub exported_symbols: Vec<ExportedSymbol>,
+}
+
+/// Exported ABI baseline used by `bincompat check --exports-baseline` to gate shared
+/// libraries against `BC201`..`BC203` ABI breaks alongside runtime portability and
+/// hardening rules (`BC001`..`BC016`).
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct ExportsBaseline {
+    pub source: String,
+    pub is_batch: bool,
+    pub entries: Vec<ExportsBaselineEntry>,
+}
+
+impl ExportsBaseline {
+    /// Loads and validates an exports ABI baseline from a saved `bincompat exports --format json`
+    /// or `bincompat scan --format json` snapshot file.
+    pub fn load(path: &Path) -> Result<Self> {
+        let snapshot = load_scan_snapshot(path).map_err(|err| match err {
+            BincompatError::InvalidArgument(msg) => BincompatError::InvalidArgument(format!(
+                "invalid exports baseline '{}': {msg}",
+                path.display()
+            )),
+            other => other,
+        })?;
+        Self::from_snapshot(path.display().to_string(), snapshot)
+    }
+
+    /// Builds an `ExportsBaseline` from an already-parsed `ScanSnapshot`.
+    pub fn from_snapshot(source: impl Into<String>, snapshot: ScanSnapshot) -> Result<Self> {
+        let source = source.into();
+        match snapshot {
+            ScanSnapshot::Single { path, analysis } => Ok(Self {
+                source,
+                is_batch: false,
+                entries: vec![ExportsBaselineEntry {
+                    path,
+                    soname: analysis.soname,
+                    verdefs: analysis.verdefs,
+                    exported_symbols: analysis.exported_symbols,
+                }],
+            }),
+            ScanSnapshot::Batch { entries, .. } => {
+                if entries.is_empty() {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "exports baseline '{source}' contains no binary entries"
+                    )));
+                }
+                let mapped = entries
+                    .into_iter()
+                    .map(|entry| ExportsBaselineEntry {
+                        path: entry.path,
+                        soname: entry.analysis.soname,
+                        verdefs: entry.analysis.verdefs,
+                        exported_symbols: entry.analysis.exported_symbols,
+                    })
+                    .collect();
+                Ok(Self {
+                    source,
+                    is_batch: true,
+                    entries: mapped,
+                })
+            }
+        }
+    }
+
+    /// Matches a candidate binary against this baseline using SONAME first, then filename
+    /// basename, and optionally falling back to the sole entry when checking a single explicit
+    /// binary against a single-entry baseline snapshot.
+    pub fn match_binary(
+        &self,
+        candidate_path: Option<&str>,
+        analysis: &BinaryAnalysis,
+        allow_single_fallback: bool,
+    ) -> Option<&ExportsBaselineEntry> {
+        if let Some(soname) = analysis.soname.as_deref() {
+            if let Some(hit) = self
+                .entries
+                .iter()
+                .find(|entry| entry.soname.as_deref() == Some(soname))
+            {
+                return Some(hit);
+            }
+        }
+        if let Some(cand_base) = candidate_path.and_then(normalized_basename) {
+            if let Some(hit) = self
+                .entries
+                .iter()
+                .find(|entry| normalized_basename(&entry.path) == Some(cand_base))
+            {
+                return Some(hit);
+            }
+        }
+        if allow_single_fallback && !self.is_batch && self.entries.len() == 1 {
+            return self.entries.first();
+        }
+        None
+    }
+
+    /// Formats a concise list of SONAMEs/filenames present in this baseline for error messages.
+    pub fn describe_entries(&self) -> String {
+        let mut labels = Vec::with_capacity(self.entries.len().min(6));
+        for entry in self.entries.iter().take(6) {
+            if let Some(soname) = entry.soname.as_deref() {
+                labels.push(soname.to_string());
+            } else if let Some(base) = normalized_basename(&entry.path) {
+                labels.push(base.to_string());
+            } else {
+                labels.push("(unnamed)".to_string());
+            }
+        }
+        if self.entries.len() > 6 {
+            labels.push(format!("... (+{} more)", self.entries.len() - 6));
+        }
+        labels.join(", ")
+    }
+}
+
+fn normalized_basename(raw: &str) -> Option<&str> {
+    let trimmed = raw.trim_end_matches(['/', '\\']);
+    let base = trimmed.rsplit(['/', '\\']).next()?;
+    if base.is_empty() {
+        None
+    } else {
+        Some(base)
+    }
+}
 
 /// Portability and hardening policy enforced by `bincompat check`.
 #[derive(Debug, Clone, Default, PartialEq, Eq)]
@@ -36,6 +176,8 @@ pub struct Policy {
     pub max_x86_isa: Option<u8>,
     pub require_glibc_abi: bool,
     pub target_libc: Option<TargetLibc>,
+    /// Optional exported shared-library ABI baseline (`--exports-baseline`) enforcing `BC201`..`BC203`.
+    pub exports_baseline: Option<ExportsBaseline>,
 }
 
 impl Policy {
@@ -61,6 +203,7 @@ impl Policy {
             && self.max_x86_isa.is_none()
             && !self.require_glibc_abi
             && self.target_libc.is_none()
+            && self.exports_baseline.is_none()
     }
 
     /// Returns the effective target C library ABI enforced by this policy.
@@ -187,6 +330,20 @@ impl Policy {
 
     /// Evaluates this policy against a parsed ELF64 binary analysis.
     pub fn evaluate(&self, analysis: &BinaryAnalysis) -> PolicyEvaluation {
+        self.evaluate_with_path(None, analysis, true).0
+    }
+
+    /// Evaluates this policy against a parsed ELF64 binary analysis with its file path
+    /// available for `--exports-baseline` matching.
+    ///
+    /// Returns `(evaluation, matched_exports_baseline)` where `matched_exports_baseline`
+    /// indicates whether an entry in `self.exports_baseline` matched this binary.
+    pub fn evaluate_with_path(
+        &self,
+        candidate_path: Option<&str>,
+        analysis: &BinaryAnalysis,
+        allow_single_fallback: bool,
+    ) -> (PolicyEvaluation, bool) {
         let mut violations = Vec::new();
         let mut suppressed_set = BTreeSet::new();
         let mut reported_dt_relr = false;
@@ -381,11 +538,48 @@ impl Policy {
             }
         }
 
-        PolicyEvaluation {
-            passed: violations.is_empty(),
-            violations,
-            suppressed_symbols: suppressed_set.into_iter().collect(),
+        let mut matched_exports_baseline = false;
+        if let Some(baseline) = &self.exports_baseline {
+            if let Some(base_entry) =
+                baseline.match_binary(candidate_path, analysis, allow_single_fallback)
+            {
+                matched_exports_baseline = true;
+                let mut regs = Vec::new();
+                let mut ignored_improvements = DiffImprovements::default();
+                compare_exported_abi_slices(
+                    &base_entry.verdefs,
+                    &base_entry.exported_symbols,
+                    &analysis.verdefs,
+                    &analysis.exported_symbols,
+                    &mut regs,
+                    &mut ignored_improvements,
+                );
+                for reg in regs {
+                    match reg {
+                        DiffRegression::RemovedExportedSymbol { symbol } => {
+                            violations.push(Violation::RemovedExportedSymbol { symbol });
+                        }
+                        DiffRegression::ExportedVersionDefChanged { version, detail } => {
+                            violations
+                                .push(Violation::ExportedVersionDefChanged { version, detail });
+                        }
+                        DiffRegression::IncompatibleExportChange { symbol, detail } => {
+                            violations.push(Violation::IncompatibleExportChange { symbol, detail });
+                        }
+                        _ => {}
+                    }
+                }
+            }
         }
+
+        (
+            PolicyEvaluation {
+                passed: violations.is_empty(),
+                violations,
+                suppressed_symbols: suppressed_set.into_iter().collect(),
+            },
+            matched_exports_baseline,
+        )
     }
 }
 
@@ -499,6 +693,17 @@ pub enum Violation {
     X86IsaNoteExceeded {
         found: u8,
         max: u8,
+    },
+    RemovedExportedSymbol {
+        symbol: String,
+    },
+    ExportedVersionDefChanged {
+        version: String,
+        detail: String,
+    },
+    IncompatibleExportChange {
+        symbol: String,
+        detail: String,
     },
 }
 
@@ -621,5 +826,76 @@ mod tests {
         };
         mod_only.allow_symbols.insert("arc4random".to_string());
         assert!(mod_only.is_empty());
+    }
+
+    #[test]
+    fn exports_baseline_matches_soname_first_then_basename() {
+        use crate::elf::{Endianness, GnuProperties, HardeningReport};
+
+        let make_analysis = |soname: Option<&str>| BinaryAnalysis {
+            elf_type: "ET_DYN".to_string(),
+            machine: "x86-64".to_string(),
+            endianness: Endianness::Little,
+            is_dynamic: true,
+            interpreter: None,
+            soname: soname.map(str::to_string),
+            needed: Vec::new(),
+            rpath: None,
+            runpath: None,
+            dt_flags: 0,
+            dt_flags_1: 0,
+            has_dt_relr: false,
+            has_textrel: false,
+            hardening: HardeningReport {
+                pie: PieStatus::Dso,
+                relro: RelroStatus::Full,
+                nx: NxStatus::Enabled,
+                stack_canary: true,
+            },
+            gnu_properties: GnuProperties::default(),
+            fortified_symbols: Vec::new(),
+            dynsym_count: 0,
+            requirements: Vec::new(),
+            max_versions: BTreeMap::new(),
+            abi_tags: Vec::new(),
+            verdefs: Vec::new(),
+            exported_symbols: Vec::new(),
+        };
+
+        let baseline = ExportsBaseline {
+            source: "v1.json".to_string(),
+            is_batch: true,
+            entries: vec![
+                ExportsBaselineEntry {
+                    path: "v1/libalpha.so.1.0".to_string(),
+                    soname: Some("libalpha.so.1".to_string()),
+                    verdefs: Vec::new(),
+                    exported_symbols: Vec::new(),
+                },
+                ExportsBaselineEntry {
+                    path: "v1/libnosoname.so".to_string(),
+                    soname: None,
+                    verdefs: Vec::new(),
+                    exported_symbols: Vec::new(),
+                },
+            ],
+        };
+
+        let by_soname = make_analysis(Some("libalpha.so.1"));
+        let hit_soname = baseline
+            .match_binary(Some("v2/renamed_alpha.so"), &by_soname, false)
+            .expect("should match by SONAME even when filename changed");
+        assert_eq!(hit_soname.soname.as_deref(), Some("libalpha.so.1"));
+
+        let by_basename = make_analysis(None);
+        let hit_base = baseline
+            .match_binary(Some("v2\\sub\\libnosoname.so"), &by_basename, false)
+            .expect("should match by normalized basename when SONAME is absent");
+        assert_eq!(hit_base.path, "v1/libnosoname.so");
+
+        let miss = make_analysis(None);
+        assert!(baseline
+            .match_binary(Some("v2/unrelated.so"), &miss, false)
+            .is_none());
     }
 }

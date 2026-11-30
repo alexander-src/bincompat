@@ -29,6 +29,7 @@ pub enum OutputFormat {
     Sarif,
     Github,
     Html,
+    Junit,
 }
 
 impl OutputFormat {
@@ -40,8 +41,9 @@ impl OutputFormat {
             "sarif" => Ok(Self::Sarif),
             "github" => Ok(Self::Github),
             "html" => Ok(Self::Html),
+            "junit" | "junit-xml" => Ok(Self::Junit),
             _ => Err(BincompatError::InvalidArgument(format!(
-                "unknown --format '{spec}' (expected text, json, markdown, sarif, github, or html)"
+                "unknown --format '{spec}' (expected text, json, markdown, sarif, github, html, or junit)"
             ))),
         }
     }
@@ -96,6 +98,7 @@ pub fn render_scan_with_options(
         OutputFormat::Sarif => render_scan_sarif(path_label, analysis),
         OutputFormat::Github => render_scan_github(path_label, analysis),
         OutputFormat::Html => render_scan_html(path_label, analysis, symbol_limit),
+        OutputFormat::Junit => render_scan_junit(path_label, analysis),
     }
 }
 
@@ -137,6 +140,7 @@ pub fn render_check_with_options(
         OutputFormat::Sarif => render_check_sarif_with_limit(path_label, eval, symbol_limit),
         OutputFormat::Github => render_check_github_with_limit(path_label, eval, symbol_limit),
         OutputFormat::Html => render_check_html(path_label, analysis, policy, eval, symbol_limit),
+        OutputFormat::Junit => render_check_junit_with_limit(path_label, eval, symbol_limit),
     }
 }
 
@@ -154,6 +158,7 @@ pub fn render_diff(
         OutputFormat::Sarif => render_diff_sarif(baseline_label, candidate_label, diff),
         OutputFormat::Github => render_diff_github(baseline_label, candidate_label, diff),
         OutputFormat::Html => render_diff_html(baseline_label, candidate_label, diff),
+        OutputFormat::Junit => render_diff_junit(baseline_label, candidate_label, diff),
     }
 }
 
@@ -166,6 +171,7 @@ pub fn render_batch_diff(format: OutputFormat, report: &BatchDiffReport) -> Stri
         OutputFormat::Sarif => render_batch_diff_sarif(report),
         OutputFormat::Github => render_batch_diff_github(report),
         OutputFormat::Html => render_batch_diff_html(report),
+        OutputFormat::Junit => render_batch_diff_junit(report),
     }
 }
 
@@ -228,6 +234,7 @@ pub fn render_batch_scan_with_report_options(
             options.excluded,
             options.all_symbols,
         ),
+        OutputFormat::Junit => render_batch_scan_junit(entries),
     }
 }
 
@@ -450,6 +457,7 @@ fn render_batch_check_inner(
             tree_ctx.missing,
             tree_ctx.fail_on_missing,
         ),
+        OutputFormat::Junit => render_batch_check_junit(entries, symbol_limit, tree_ctx),
     }
 }
 
@@ -529,7 +537,7 @@ pub fn render_targets(format: OutputFormat) -> String {
             let _ = writeln!(out, "}}");
             out
         }
-        OutputFormat::Markdown | OutputFormat::Sarif => {
+        OutputFormat::Markdown | OutputFormat::Sarif | OutputFormat::Junit => {
             let mut out = String::new();
             let _ = writeln!(out, "## bincompat targets\n");
             let _ = writeln!(out, "| Target | Distro | GLIBC | GLIBCXX | DT_RELR |");
@@ -944,6 +952,15 @@ fn write_violation_text_with_limit(out: &mut String, violation: &Violation, symb
                 out,
                 "  [ISA] GNU_PROPERTY_X86_ISA_1_NEEDED requires x86-64-v{found}, exceeding max x86-64-v{max}"
             );
+        }
+        Violation::RemovedExportedSymbol { symbol } => {
+            let _ = writeln!(out, "  [EXPORT] removed exported symbol: {symbol}");
+        }
+        Violation::ExportedVersionDefChanged { version, detail } => {
+            let _ = writeln!(out, "  [VERDEF] {version}: {detail}");
+        }
+        Violation::IncompatibleExportChange { symbol, detail } => {
+            let _ = writeln!(out, "  [EXPORT] {symbol}: {detail}");
         }
     }
 }
@@ -2062,6 +2079,35 @@ fn push_json_violation(
                 json_str(&message)
             );
         }
+        Violation::RemovedExportedSymbol { symbol } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"removed_exported_symbol\", \"symbol\": {}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(symbol),
+                json_str(&message)
+            );
+        }
+        Violation::ExportedVersionDefChanged { version, detail } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"exported_version_def_changed\", \"version\": {}, \"detail\": {}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(version),
+                json_str(detail),
+                json_str(&message)
+            );
+        }
+        Violation::IncompatibleExportChange { symbol, detail } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"incompatible_export_change\", \"symbol\": {}, \"detail\": {}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(symbol),
+                json_str(detail),
+                json_str(&message)
+            );
+        }
     }
 }
 
@@ -2303,6 +2349,21 @@ const CHECK_SARIF_RULES: &[SarifRule] = &[
         id: "BC016",
         name: "X86IsaNoteExceeded",
         short_description: "Binary GNU_PROPERTY_X86_ISA_1_NEEDED level exceeds the configured x86-64 ISA ceiling.",
+    },
+    SarifRule {
+        id: "BC201",
+        name: "RemovedExportedSymbol",
+        short_description: "Candidate shared library removed a previously exported dynamic symbol.",
+    },
+    SarifRule {
+        id: "BC202",
+        name: "ExportedVersionDefChanged",
+        short_description: "Candidate shared library removed a DT_VERDEF version definition or changed its parent inheritance.",
+    },
+    SarifRule {
+        id: "BC203",
+        name: "IncompatibleExportChange",
+        short_description: "Candidate shared library changed an exported symbol type, visibility, or demoted a default @@VER version.",
     },
 ];
 
@@ -4314,6 +4375,18 @@ pub(crate) fn violation_summary_with_limit(
             "BC016",
             format!("GNU_PROPERTY_X86_ISA_1_NEEDED requires x86-64-v{found}, exceeding max x86-64-v{max}"),
         ),
+        Violation::RemovedExportedSymbol { symbol } => (
+            "BC201",
+            format!("removed exported symbol: {symbol}"),
+        ),
+        Violation::ExportedVersionDefChanged { version, detail } => (
+            "BC202",
+            format!("exported version {version}: {detail}"),
+        ),
+        Violation::IncompatibleExportChange { symbol, detail } => (
+            "BC203",
+            format!("exported symbol {symbol}: {detail}"),
+        ),
     }
 }
 
@@ -4445,6 +4518,9 @@ pub(crate) fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     }
     if let Some(libc) = policy.effective_target_libc() {
         rules.push(format!("target-libc={}", libc.as_str()));
+    }
+    if let Some(base) = &policy.exports_baseline {
+        rules.push(format!("exports-baseline={}", base.source));
     }
     rules
 }
@@ -4787,6 +4863,371 @@ fn push_json_str_array_field(
     out.push('\n');
 }
 
+fn push_xml_escaped(out: &mut String, input: &str, is_attr: bool) {
+    for ch in input.chars() {
+        let code = ch as u32;
+        // Strip characters illegal in XML 1.0 (keeping TAB 0x09, LF 0x0A, CR 0x0D).
+        let legal_xml10 = matches!(code, 0x09 | 0x0a | 0x0d | 0x20..=0xd7ff | 0xe000..=0xfffd | 0x10000..=0x10ffff);
+        if !legal_xml10 {
+            continue;
+        }
+        match ch {
+            '&' => out.push_str("&amp;"),
+            '<' => out.push_str("&lt;"),
+            '>' => out.push_str("&gt;"),
+            '"' => out.push_str("&quot;"),
+            '\'' => out.push_str("&apos;"),
+            '\n' if is_attr => out.push_str("&#10;"),
+            '\r' if is_attr => out.push_str("&#13;"),
+            '\t' if is_attr => out.push_str("&#9;"),
+            c => out.push(c),
+        }
+    }
+}
+
+fn xml_attr(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    push_xml_escaped(&mut out, input, true);
+    out
+}
+
+fn xml_text(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    push_xml_escaped(&mut out, input, false);
+    out
+}
+
+fn render_scan_junit_case(out: &mut String, path_label: &str, analysis: &BinaryAnalysis) {
+    let max_vers = max_versions_short(analysis);
+    let summary = format!(
+        "elf={} arch={} ({}) pie={} relro={} nx={} canary={} max_versions={}",
+        analysis.elf_type,
+        analysis.machine,
+        endian_label(analysis.endianness),
+        analysis.hardening.pie.as_str(),
+        analysis.hardening.relro.as_str(),
+        analysis.hardening.nx.as_str(),
+        if analysis.hardening.stack_canary {
+            "yes"
+        } else {
+            "no"
+        },
+        max_vers
+    );
+    let _ = writeln!(
+        out,
+        "    <testcase classname=\"bincompat.scan\" name=\"{}\">",
+        xml_attr(path_label)
+    );
+    let _ = writeln!(out, "      <system-out>{}</system-out>", xml_text(&summary));
+    out.push_str("    </testcase>\n");
+}
+
+fn render_scan_junit(path_label: &str, analysis: &BinaryAnalysis) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    out.push_str(
+        "<testsuites name=\"bincompat\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"0\">\n",
+    );
+    out.push_str("  <testsuite name=\"bincompat scan\" tests=\"1\" failures=\"0\" errors=\"0\" skipped=\"0\">\n");
+    render_scan_junit_case(&mut out, path_label, analysis);
+    out.push_str("  </testsuite>\n");
+    out.push_str("</testsuites>\n");
+    out
+}
+
+fn render_batch_scan_junit(entries: &[BatchScanEntry]) -> String {
+    let total = entries.len();
+    let mut out = String::with_capacity(total.saturating_mul(256) + 256);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        out,
+        "<testsuites name=\"bincompat\" tests=\"{total}\" failures=\"0\" errors=\"0\" skipped=\"0\">"
+    );
+    let _ = writeln!(
+        out,
+        "  <testsuite name=\"bincompat scan\" tests=\"{total}\" failures=\"0\" errors=\"0\" skipped=\"0\">"
+    );
+    for entry in entries {
+        render_scan_junit_case(&mut out, &entry.path, &entry.analysis);
+    }
+    out.push_str("  </testsuite>\n");
+    out.push_str("</testsuites>\n");
+    out
+}
+
+fn render_check_junit_with_limit(
+    path_label: &str,
+    eval: &PolicyEvaluation,
+    symbol_limit: usize,
+) -> String {
+    let tests = if eval.passed {
+        1
+    } else {
+        eval.violations.len()
+    };
+    let failures = eval.violations.len();
+    let mut out = String::with_capacity(failures.saturating_mul(256) + 256);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        out,
+        "<testsuites name=\"bincompat\" tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" skipped=\"0\">"
+    );
+    let _ = writeln!(
+        out,
+        "  <testsuite name=\"bincompat check\" tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" skipped=\"0\">"
+    );
+    if eval.passed {
+        let _ = writeln!(
+            out,
+            "    <testcase classname=\"bincompat.check\" name=\"{}\"/>",
+            xml_attr(path_label)
+        );
+    } else {
+        for violation in &eval.violations {
+            let (rule_id, msg) = violation_summary_with_limit(violation, symbol_limit);
+            let name = format!("{path_label} [{rule_id}]");
+            let _ = writeln!(
+                out,
+                "    <testcase classname=\"bincompat.check\" name=\"{}\">",
+                xml_attr(&name)
+            );
+            let _ = writeln!(
+                out,
+                "      <failure type=\"{}\" message=\"{}\">{}</failure>",
+                xml_attr(rule_id),
+                xml_attr(&msg),
+                xml_text(&format!("{path_label}: [{rule_id}] {msg}"))
+            );
+            out.push_str("    </testcase>\n");
+        }
+    }
+    out.push_str("  </testsuite>\n");
+    out.push_str("</testsuites>\n");
+    out
+}
+
+fn render_batch_check_junit(
+    entries: &[BatchCheckEntry],
+    symbol_limit: usize,
+    tree_ctx: TreeCheckCtx<'_>,
+) -> String {
+    let mut tests = 0usize;
+    let mut failures = 0usize;
+    let mut skipped = 0usize;
+    for entry in entries {
+        if entry.evaluation.passed {
+            tests += 1;
+        } else {
+            let n = entry.evaluation.violations.len();
+            tests += n;
+            failures += n;
+        }
+    }
+    for _ in tree_ctx.missing {
+        tests += 1;
+        if tree_ctx.fail_on_missing {
+            failures += 1;
+        } else {
+            skipped += 1;
+        }
+    }
+    let suite_name = if tree_ctx.tree_mode {
+        "bincompat check --tree"
+    } else {
+        "bincompat check"
+    };
+    let mut out = String::with_capacity(tests.saturating_mul(256) + 256);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        out,
+        "<testsuites name=\"bincompat\" tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" skipped=\"{skipped}\">"
+    );
+    let _ = writeln!(
+        out,
+        "  <testsuite name=\"{suite_name}\" tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" skipped=\"{skipped}\">"
+    );
+    for entry in entries {
+        if entry.evaluation.passed {
+            let _ = writeln!(
+                out,
+                "    <testcase classname=\"bincompat.check\" name=\"{}\"/>",
+                xml_attr(&entry.path)
+            );
+        } else {
+            for violation in &entry.evaluation.violations {
+                let (rule_id, msg) = violation_summary_with_limit(violation, symbol_limit);
+                let name = format!("{} [{rule_id}]", entry.path);
+                let _ = writeln!(
+                    out,
+                    "    <testcase classname=\"bincompat.check\" name=\"{}\">",
+                    xml_attr(&name)
+                );
+                let _ = writeln!(
+                    out,
+                    "      <failure type=\"{}\" message=\"{}\">{}</failure>",
+                    xml_attr(rule_id),
+                    xml_attr(&msg),
+                    xml_text(&format!("{}: [{rule_id}] {msg}", entry.path))
+                );
+                out.push_str("    </testcase>\n");
+            }
+        }
+    }
+    for lib in tree_ctx.missing {
+        let name = format!("missing-dependency: {lib}");
+        let msg = format!("unresolved DT_NEEDED library: {lib}");
+        let _ = writeln!(
+            out,
+            "    <testcase classname=\"bincompat.check.tree\" name=\"{}\">",
+            xml_attr(&name)
+        );
+        if tree_ctx.fail_on_missing {
+            let _ = writeln!(
+                out,
+                "      <failure type=\"MissingDependency\" message=\"{}\">{}</failure>",
+                xml_attr(&msg),
+                xml_text(&msg)
+            );
+        } else {
+            let _ = writeln!(out, "      <skipped message=\"{}\"/>", xml_attr(&msg));
+        }
+        out.push_str("    </testcase>\n");
+    }
+    out.push_str("  </testsuite>\n");
+    out.push_str("</testsuites>\n");
+    out
+}
+
+fn render_diff_junit(baseline_label: &str, candidate_label: &str, diff: &BinaryDiff) -> String {
+    let tests = if diff.passed {
+        1
+    } else {
+        diff.regressions.len()
+    };
+    let failures = diff.regressions.len();
+    let mut out = String::with_capacity(failures.saturating_mul(256) + 256);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        out,
+        "<testsuites name=\"bincompat\" tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" skipped=\"0\">"
+    );
+    let _ = writeln!(
+        out,
+        "  <testsuite name=\"bincompat diff\" tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" skipped=\"0\">"
+    );
+    if diff.passed {
+        let pair = format!("{baseline_label} -> {candidate_label}");
+        let _ = writeln!(
+            out,
+            "    <testcase classname=\"bincompat.diff\" name=\"{}\"/>",
+            xml_attr(&pair)
+        );
+    } else {
+        for reg in &diff.regressions {
+            let (rule_id, msg) = regression_summary(reg);
+            let name = format!("{candidate_label} [{rule_id}]");
+            let _ = writeln!(
+                out,
+                "    <testcase classname=\"bincompat.diff\" name=\"{}\">",
+                xml_attr(&name)
+            );
+            let _ = writeln!(
+                out,
+                "      <failure type=\"{}\" message=\"{}\">{}</failure>",
+                xml_attr(rule_id),
+                xml_attr(&msg),
+                xml_text(&format!(
+                    "{baseline_label} -> {candidate_label}: [{rule_id}] {msg}"
+                ))
+            );
+            out.push_str("    </testcase>\n");
+        }
+    }
+    out.push_str("  </testsuite>\n");
+    out.push_str("</testsuites>\n");
+    out
+}
+
+fn render_batch_diff_junit(report: &BatchDiffReport) -> String {
+    let mut tests = 0usize;
+    let mut failures = 0usize;
+    let mut skipped = 0usize;
+    for entry in &report.entries {
+        if entry.diff.passed {
+            tests += 1;
+        } else {
+            let n = entry.diff.regressions.len();
+            tests += n;
+            failures += n;
+        }
+    }
+    let inventory_count = report.added.len() + report.removed.len();
+    tests += inventory_count;
+    skipped += inventory_count;
+
+    let mut out = String::with_capacity(tests.saturating_mul(256) + 256);
+    out.push_str("<?xml version=\"1.0\" encoding=\"UTF-8\"?>\n");
+    let _ = writeln!(
+        out,
+        "<testsuites name=\"bincompat\" tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" skipped=\"{skipped}\">"
+    );
+    let _ = writeln!(
+        out,
+        "  <testsuite name=\"bincompat diff\" tests=\"{tests}\" failures=\"{failures}\" errors=\"0\" skipped=\"{skipped}\">"
+    );
+    for entry in &report.entries {
+        if entry.diff.passed {
+            let _ = writeln!(
+                out,
+                "    <testcase classname=\"bincompat.diff\" name=\"{}\"/>",
+                xml_attr(&entry.relative_path)
+            );
+        } else {
+            for reg in &entry.diff.regressions {
+                let (rule_id, msg) = regression_summary(reg);
+                let name = format!("{} [{rule_id}]", entry.relative_path);
+                let _ = writeln!(
+                    out,
+                    "    <testcase classname=\"bincompat.diff\" name=\"{}\">",
+                    xml_attr(&name)
+                );
+                let _ = writeln!(
+                    out,
+                    "      <failure type=\"{}\" message=\"{}\">{}</failure>",
+                    xml_attr(rule_id),
+                    xml_attr(&msg),
+                    xml_text(&format!("{}: [{rule_id}] {msg}", entry.relative_path))
+                );
+                out.push_str("    </testcase>\n");
+            }
+        }
+    }
+    for rel in &report.added {
+        let name = format!("added: {rel}");
+        let _ = writeln!(
+            out,
+            "    <testcase classname=\"bincompat.diff.inventory\" name=\"{}\">",
+            xml_attr(&name)
+        );
+        out.push_str("      <skipped message=\"added binary (no baseline counterpart)\"/>\n");
+        out.push_str("    </testcase>\n");
+    }
+    for rel in &report.removed {
+        let name = format!("removed: {rel}");
+        let _ = writeln!(
+            out,
+            "    <testcase classname=\"bincompat.diff.inventory\" name=\"{}\">",
+            xml_attr(&name)
+        );
+        out.push_str("      <skipped message=\"removed binary (no candidate counterpart)\"/>\n");
+        out.push_str("    </testcase>\n");
+    }
+    out.push_str("  </testsuite>\n");
+    out.push_str("</testsuites>\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -4813,7 +5254,24 @@ mod tests {
         assert_eq!(OutputFormat::parse("GITHUB").unwrap(), OutputFormat::Github);
         assert_eq!(OutputFormat::parse("html").unwrap(), OutputFormat::Html);
         assert_eq!(OutputFormat::parse("HTML").unwrap(), OutputFormat::Html);
+        assert_eq!(OutputFormat::parse("junit").unwrap(), OutputFormat::Junit);
+        assert_eq!(
+            OutputFormat::parse("JUNIT-XML").unwrap(),
+            OutputFormat::Junit
+        );
         assert!(OutputFormat::parse("yaml").is_err());
+    }
+
+    #[test]
+    fn escapes_xml10_entities_and_strips_illegal_control_chars() {
+        assert_eq!(
+            xml_attr("a&b<c>d\"e'f\n\r\t\u{0000}\u{0007}\u{000b}\u{001f}"),
+            "a&amp;b&lt;c&gt;d&quot;e&apos;f&#10;&#13;&#9;"
+        );
+        assert_eq!(
+            xml_text("ok <tag> & \"q\" 's'\n\u{0000}\u{0008}"),
+            "ok &lt;tag&gt; &amp; &quot;q&quot; &apos;s&apos;\n"
+        );
     }
 
     #[test]

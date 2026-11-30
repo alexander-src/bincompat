@@ -521,15 +521,33 @@ fn diff_exported_abi(
     regressions: &mut Vec<DiffRegression>,
     improvements: &mut DiffImprovements,
 ) {
+    compare_exported_abi_slices(
+        &baseline.verdefs,
+        &baseline.exported_symbols,
+        &candidate.verdefs,
+        &candidate.exported_symbols,
+        regressions,
+        improvements,
+    );
+}
+
+/// Shared exported-ABI comparator (`BC201`..`BC203`) reused by both `bincompat diff`
+/// and `bincompat check --exports-baseline`.
+pub(crate) fn compare_exported_abi_slices(
+    base_verdefs: &[VersionDefinition],
+    base_exported: &[ExportedSymbol],
+    cand_verdefs: &[VersionDefinition],
+    cand_exported: &[ExportedSymbol],
+    regressions: &mut Vec<DiffRegression>,
+    improvements: &mut DiffImprovements,
+) {
     // Compare non-base DT_VERDEF version definition nodes (BC202).
-    let base_defs: BTreeMap<&str, &VersionDefinition> = baseline
-        .verdefs
+    let base_defs: BTreeMap<&str, &VersionDefinition> = base_verdefs
         .iter()
         .filter(|vd| !vd.is_base)
         .map(|vd| (vd.name.as_str(), vd))
         .collect();
-    let cand_defs: BTreeMap<&str, &VersionDefinition> = candidate
-        .verdefs
+    let cand_defs: BTreeMap<&str, &VersionDefinition> = cand_verdefs
         .iter()
         .filter(|vd| !vd.is_base)
         .map(|vd| (vd.name.as_str(), vd))
@@ -570,13 +588,11 @@ fn diff_exported_abi(
     }
 
     // Compare exported dynamic symbols keyed by (name, version) (BC201, BC203).
-    let base_syms: BTreeMap<(&str, Option<&str>), &ExportedSymbol> = baseline
-        .exported_symbols
+    let base_syms: BTreeMap<(&str, Option<&str>), &ExportedSymbol> = base_exported
         .iter()
         .map(|sym| ((sym.name.as_str(), sym.version.as_deref()), sym))
         .collect();
-    let cand_syms: BTreeMap<(&str, Option<&str>), &ExportedSymbol> = candidate
-        .exported_symbols
+    let cand_syms: BTreeMap<(&str, Option<&str>), &ExportedSymbol> = cand_exported
         .iter()
         .map(|sym| ((sym.name.as_str(), sym.version.as_deref()), sym))
         .collect();

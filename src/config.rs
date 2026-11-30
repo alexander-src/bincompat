@@ -1,6 +1,6 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
-use std::path::Path;
+use std::path::{Path, PathBuf};
 
 use crate::distro::{is_musl_target_spec, lookup_distro, supported_target_ids};
 use crate::elf::RelroStatus;
@@ -36,9 +36,28 @@ pub struct PolicyConfig {
     pub require_pac: Option<bool>,
     pub max_x86_isa: Option<u8>,
     pub require_hardening: Option<bool>,
+    pub exports_baseline: Option<String>,
 }
 
 impl PolicyConfig {
+    /// Resolves `exports_baseline` relative to the config file's parent directory
+    /// (falling back to CWD if only a CWD-relative path exists).
+    pub fn resolve_exports_baseline_path(&self, config_path: &Path) -> Option<PathBuf> {
+        let raw = self.exports_baseline.as_deref()?;
+        let path = PathBuf::from(raw);
+        if path.is_absolute() {
+            return Some(path);
+        }
+        if let Some(parent) = config_path.parent() {
+            if !parent.as_os_str().is_empty() {
+                let candidate = parent.join(&path);
+                if candidate.exists() || !path.exists() {
+                    return Some(candidate);
+                }
+            }
+        }
+        Some(path)
+    }
     /// Applies this config onto `policy`.
     ///
     /// When `apply_target` is true and `self.target` is set, the distro baseline is
@@ -359,6 +378,16 @@ pub fn parse_policy_config(input: &str) -> Result<PolicyConfig> {
                             line_no,
                             "exclude",
                         )?;
+                    }
+                    "exports_baseline" => {
+                        let raw = parse_string_value(val_trimmed, "exports_baseline", line_no)?;
+                        if raw.is_empty() {
+                            return Err(config_err(
+                                line_no,
+                                "'exports_baseline' must be a non-empty file path",
+                            ));
+                        }
+                        cfg.exports_baseline = Some(raw);
                     }
                     other => {
                         return Err(config_err(
@@ -892,5 +921,27 @@ allow_needed = [\"lib#special.so.1\"]\n";
                 "expected {expected:?} in error {err:?} for input:\n{input}"
             );
         }
+    }
+
+    #[test]
+    fn parses_exports_baseline_key_and_resolves_relative_to_config_dir() {
+        let cfg = parse_policy_config(
+            "target = \"rhel-8\"\nexports_baseline = \"baselines/v1-exports.json\"\n",
+        )
+        .unwrap();
+        assert_eq!(
+            cfg.exports_baseline.as_deref(),
+            Some("baselines/v1-exports.json")
+        );
+        let resolved = cfg
+            .resolve_exports_baseline_path(Path::new("/repo/ci/bincompat.toml"))
+            .unwrap();
+        assert_eq!(
+            resolved,
+            PathBuf::from("/repo/ci/baselines/v1-exports.json")
+        );
+
+        let err = parse_policy_config("exports_baseline = \"\"\n").unwrap_err();
+        assert!(err.to_string().contains("line 1"));
     }
 }

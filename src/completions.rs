@@ -37,7 +37,7 @@ impl Shell {
 }
 
 const SUBCOMMANDS: &str = "scan check diff exports tree explain targets completions man help";
-const FORMAT_VALUES: &str = "text json markdown sarif github html";
+const FORMAT_VALUES: &str = "text json markdown sarif github html junit";
 const EXPORTS_FORMAT_VALUES: &str = "text json html";
 const THEME_VALUES: &str = "auto dark light";
 const TREE_FORMAT_VALUES: &str = "text json markdown html";
@@ -54,7 +54,7 @@ const CHECK_FLAGS: &str = "\
 --forbid-rpath --forbid-textrel \
 --require-pie --require-relro --require-nx --require-canary --require-fortify \
 --require-cet --require-bti --require-pac --max-x86-isa \
---require-hardening --tree -L --search-path --sysroot --use-env --no-default-paths \
+--require-hardening --exports-baseline --tree -L --search-path --sysroot --use-env --no-default-paths \
 --max-depth --fail-on-missing -r --recursive --exclude --fail-fast --all-symbols \
 --format -o --out -q --quiet -h --help";
 const DIFF_FLAGS: &str = "\
@@ -160,7 +160,7 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "            ;;");
-    let _ = writeln!(out, "        -c|--config|-o|--out)");
+    let _ = writeln!(out, "        -c|--config|--exports-baseline|-o|--out)");
     let _ = writeln!(out, "            COMPREPLY=( $(compgen -f -- \"$cur\") )");
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "            ;;");
@@ -475,6 +475,10 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                        '--require-hardening[Require PIE, full RELRO, NX, canary]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--exports-baseline=[Compare DSO exports/DT_VERDEF against JSON baseline]:file:_files' \\"
     );
     let _ = writeln!(
         out,
@@ -928,6 +932,10 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_seen_subcommand_from check' -l tree -d 'Also check resolved transitive DT_NEEDED shared libraries'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l exports-baseline -r -F -d 'Compare DSO exports/DT_VERDEF against JSON baseline'"
     );
     let _ = writeln!(
         out,
@@ -1451,6 +1459,7 @@ mod tests {
             "require-pac",
             "max-x86-isa",
             "require-hardening",
+            "exports-baseline",
             "tree",
             "help",
         ];
@@ -1473,7 +1482,9 @@ mod tests {
                     "{shell:?} completion missing flag {needle}"
                 );
             }
-            for fmt in ["text", "json", "markdown", "sarif", "github", "html"] {
+            for fmt in [
+                "text", "json", "markdown", "sarif", "github", "html", "junit",
+            ] {
                 assert!(
                     script.contains(fmt),
                     "{shell:?} completion missing format value {fmt}"

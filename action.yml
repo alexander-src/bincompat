@@ -32,7 +32,7 @@ inputs:
     required: false
     default: ''
   format:
-    description: 'Primary stdout report format (text, json, markdown, sarif, github, or html)'
+    description: 'Primary stdout report format (text, json, markdown, sarif, github, html, or junit)'
     required: false
     default: 'github'
   tree:
@@ -402,7 +402,7 @@ runs:
           primary_fmt="text"
         fi
         if [ "${INPUT_COMMAND}" = "tree" ] || [ "${INPUT_COMMAND}" = "exports" ]; then
-          if [ "${primary_fmt}" = "github" ] || [ "${primary_fmt}" = "sarif" ]; then
+          if [ "${primary_fmt}" = "github" ] || [ "${primary_fmt}" = "sarif" ] || [ "${primary_fmt}" = "junit" ]; then
             primary_fmt="text"
           fi
         fi
