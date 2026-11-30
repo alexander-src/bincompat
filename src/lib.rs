@@ -71,10 +71,11 @@ pub use snapshot::{
     parse_scan_snapshot_with_kind, ScanSnapshot, SnapshotEntry, SnapshotKind,
 };
 pub use tree::{
-    check_dependency_tree, check_dependency_trees, collect_dependency_tree_analyses, render_tree,
-    resolve_dependency_tree, DependencyNode, DependencyStatus, DependencyTree, ResolutionSource,
-    ResolvedLibrarySummary, TreeCheckReport, TreeCollectedAnalyses, TreeOptions, TreeSummary,
-    DEFAULT_TREE_MAX_DEPTH,
+    check_dependency_tree, check_dependency_trees, check_dependency_trees_with_cache,
+    collect_dependency_tree_analyses, collect_dependency_tree_analyses_with_cache, render_tree,
+    resolve_dependency_tree, resolve_dependency_tree_with_cache, DependencyNode, DependencyStatus,
+    DependencyTree, ResolutionSource, ResolvedLibrarySummary, TreeCheckReport,
+    TreeCollectedAnalyses, TreeOptions, TreeParseCache, TreeSummary, DEFAULT_TREE_MAX_DEPTH,
 };
 pub use version::{Version, VersionTag};
 pub use walk::{
