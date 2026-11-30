@@ -2,6 +2,27 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.5.0] - 2026-11-30
+
+### Performance and Memory Optimization
+- Profile-guided optimization of the ELF64 parser, directory walker, report emitters, and batch execution paths verified with `oa compare` (bit-for-bit identical stdout SHA-256 across 11 interleaved pairs, `#20`):
+  - `scan /usr/bin /usr/lib` text (4,958 ELFs): `197.11 ms -> 46.74 ms` (`4.21x`, peak RSS `77,096 KiB -> 47,480 KiB`, `-38.4%`).
+  - `scan /usr/bin /usr/lib --format json` (4,958 ELFs): `309.68 ms -> 93.96 ms` (`3.27x`, peak RSS `156,524 KiB -> 86,560 KiB`, `-44.7%`).
+  - `check /usr/lib --target rhel-9` (1,847 ELFs): `3.27x` text (peak RSS `-25.9%`) and `3.00x` JSON (peak RSS `-37.6%`).
+  - `diff /usr/lib /usr/lib` text (1,847 pairs): `123.38 ms -> 33.61 ms` (`3.75x`).
+- Added 16 KiB stack head-buffer caching and `pread64` (`FileExt::read_at`) in `FileSource`, fused single-pass `.dynsym` scanning with zero-allocation hardening matchers, direct-indexed `VerIndexMap`, inline `SmallVisited` cycle sets, fused single-open `try_analyze_elf64_file`, inline 4-part `Version` storage, `OnceLock`-cached distro baselines, zero-`lstat` `DirEntry::file_type` traversal with pre-compiled globs, 256-byte LUT JSON escaping with windowed streaming batch writers, and bounded `std::thread::scope` batch parallelism (#20).
+
+### JSON Snapshot Diff, Self-Contained HTML Reports, and Rule Reference
+- Added a zero-dependency, panic-free RFC 8259 JSON snapshot parser (`src/snapshot.rs`, bounded depth 64, full `\uXXXX` and UTF-16 surrogate pair unescaping) so `bincompat diff <OLD> <NEW>` accepts saved `bincompat scan --format json` snapshots (single-binary, batch `"results"`, or bare JSON array) on either or both sides alongside live ELF64 binaries and directories, with joint prefix-overlap relative path matching and `--exclude` filtering (#21).
+- Added standalone HTML reports (`--format html`, `src/html.rs`) across single and batch `scan`, single and batch `check`, single and batch `diff`, `tree`, and `targets`: zero-JS, CSP-friendly markup with `prefers-color-scheme: dark` and light CSS themes, summary cards, hardening badges, distribution compatibility tables, inline remediation hints, and full HTML entity escaping (`&`, `<`, `>`, `"`, `'`) (#21).
+- Added `bincompat explain <RULE_ID>` (case-insensitive) and `bincompat explain --list` (`src/explain.rs`, `--format text|json`, `-o`/`--out`) documenting all 23 check (`BC001`..`BC016`) and diff (`BC101`..`BC107`) rules with ELF surface details, impact, and `gcc`/`clang`/`rustc`/`ld` fix flags (#21).
+- Added 2,200+ deterministic mutated, truncated, and deeply-nested JSON snapshot fuzz stress cases in `tests/fuzz_corpus.rs` and cross-platform snapshot round-trip, HTML XSS escaping, and `explain` tests in `tests/snapshot_html_explain.rs` (#21).
+
+### Static ELF64 Dependency Tree (`bincompat tree`)
+- Added `bincompat tree <BINARY>` (`src/tree.rs`) as a static, non-executing alternative to `ldd` that resolves recursive `DT_NEEDED` dependency graphs using ELF loader search semantics: direct `/` paths, object and inherited ancestor `DT_RPATH` (disabled when `DT_RUNPATH` is present), repeatable `--search-path <DIR>`, opt-in `--use-env` `LD_LIBRARY_PATH` (disabled by default for deterministic CI), object `DT_RUNPATH`, and architecture-aware system library directories (rebased under `--sysroot <DIR>` and skippable with `--no-default-paths`) (#22).
+- Added `$ORIGIN`/`${ORIGIN}` and `$LIB`/`${LIB}` token expansion (with Windows verbatim `\\?\` prefix stripping and lexical path normalization), fast 20-byte ELF64 class/endianness/`e_machine` validation (skipping ELF32, wrong-architecture ELF64, and GNU ld scripts), `[cycle]` detection, `[seen]` subtree deduplication, `--max-depth <N>` (default 32), `--fail-on-missing` (exit code 1), `-q`/`--quiet`, and `--format text|json|markdown|html` (#22).
+- Added an aggregated transitive ABI summary merging maximum required symbol versions, ABI tags, `DT_RELR`, and Linux distribution compatibility across the root binary and all resolved dependencies, plus updated `bash`/`zsh`/`fish` completions, `bincompat man` roff page, and cross-platform tests in `tests/dependency_tree.rs` (#22).
+
 ## [0.4.0] - 2026-11-30
 
 ### ELF64 Parsing, Stripped Binaries, and GNU Property Notes
