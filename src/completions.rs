@@ -36,8 +36,10 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "scan check diff exports tree explain targets completions man help";
+const SUBCOMMANDS: &str =
+    "scan check matrix diff exports tree explain targets completions man help";
 const FORMAT_VALUES: &str = "text json markdown sarif github html junit";
+const MATRIX_FORMAT_VALUES: &str = "text json markdown html";
 const EXPORTS_FORMAT_VALUES: &str = "text json html";
 const THEME_VALUES: &str = "auto dark light";
 const TREE_FORMAT_VALUES: &str = "text json markdown html";
@@ -57,6 +59,13 @@ const CHECK_FLAGS: &str = "\
 --require-hardening --exports-baseline --tree -L --search-path --sysroot --use-env --no-default-paths \
 --max-depth --fail-on-missing -r --recursive --exclude --fail-fast --all-symbols \
 --format -o --out -q --quiet -h --help";
+const MATRIX_FLAGS: &str = "\
+-c --config --targets --allow-symbol --ignore-weak-symbols \
+--forbid-abi-tag --forbid-needed --allow-needed --forbid-rpath --forbid-textrel \
+--require-pie --require-relro --require-nx --require-canary --require-fortify \
+--require-cet --require-bti --require-pac --max-x86-isa --require-hardening \
+-r --recursive --exclude --tree -L --search-path --sysroot --use-env --no-default-paths \
+--max-depth --format --theme -o --out -h --help";
 const DIFF_FLAGS: &str = "\
 -r --recursive --exclude --ignore-needed --ignore-rpath --ignore-interp --ignore-hardening \
 --check-exports --ignore-exports --format -o --out -q --quiet -h --help";
@@ -125,6 +134,14 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "            elif [[ \"$subcmd\" == \"matrix\" ]]; then"
+    );
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{MATRIX_FORMAT_VALUES}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(
+        out,
         "            elif [[ \"$subcmd\" == \"exports\" ]]; then"
     );
     let _ = writeln!(
@@ -139,7 +156,7 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "            fi");
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "            ;;");
-    let _ = writeln!(out, "        --target)");
+    let _ = writeln!(out, "        --target|--targets)");
     let _ = writeln!(
         out,
         "            COMPREPLY=( $(compgen -W \"{target_ids}\" -- \"$cur\") )"
@@ -196,6 +213,19 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                COMPREPLY=( $(compgen -W \"{CHECK_FLAGS}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            else");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -f -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            fi");
+    let _ = writeln!(out, "            ;;");
+    let _ = writeln!(out, "        matrix)");
+    let _ = writeln!(out, "            if [[ \"$cur\" == -* ]]; then");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{MATRIX_FLAGS}\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            else");
     let _ = writeln!(
@@ -284,7 +314,7 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "        help)");
     let _ = writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"scan check diff exports tree explain targets completions man\" -- \"$cur\") )"
+        "            COMPREPLY=( $(compgen -W \"scan check matrix diff exports tree explain targets completions man\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "    esac");
@@ -307,6 +337,10 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "        'check:Gate ELF64 binaries against portability and hardening policies'"
+    );
+    let _ = writeln!(
+        out,
+        "        'matrix:Evaluate ELF64 binaries against all Linux distro targets in one pass'"
     );
     let _ = writeln!(
         out,
@@ -542,6 +576,134 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(out, "                        '*:binary:_files'");
     let _ = writeln!(out, "                    ;;");
+    let _ = writeln!(out, "                matrix)");
+    let _ = writeln!(out, "                    _arguments \\");
+    let _ = writeln!(
+        out,
+        "                        '(-c --config)'{{-c,--config}}'[Load TOML policy modifiers]:file:_files' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*--targets=[Comma-separated distro targets]:targets:({target_ids})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*--allow-symbol=[Suppress symbol or symbol@TAG from version checks]:spec:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--ignore-weak-symbols[Suppress weak symbols from version checks]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*--forbid-abi-tag=[Forbid ABI tag]:tag:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*--forbid-needed=[Forbid DT_NEEDED SONAME]:soname:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*--allow-needed=[Allow DT_NEEDED SONAME]:soname:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--forbid-rpath[Forbid DT_RPATH and DT_RUNPATH]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--forbid-textrel[Forbid DT_TEXTREL and DF_TEXTREL]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-pie[Require PIE/DSO]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-relro=[Required RELRO level]:level:({RELRO_VALUES})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-nx[Require non-executable stack]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-canary[Require stack canary]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-fortify[Require _FORTIFY_SOURCE symbols]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-cet[Require Intel CET IBT and SHSTK on x86-64]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-bti[Require ARM64 BTI on AArch64]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-pac[Require ARM64 PAC on AArch64]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--max-x86-isa=[Max x86-64 ISA level]:level:({X86_ISA_VALUES})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-hardening[Require PIE, full RELRO, NX, canary]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-r --recursive)'{{-r,--recursive}}'[Descend recursively into subdirectories]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*--exclude=[Exclude files or directories matching glob]:glob:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--tree[Evaluate resolved transitive DT_NEEDED shared libraries]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*'{{-L,--search-path=}}'[Extra library search directory for --tree]:dir:_files -/' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--sysroot=[Sysroot directory for --tree]:dir:_files -/' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--use-env[Also search LD_LIBRARY_PATH when resolving --tree]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--no-default-paths[Skip standard system library dirs for --tree]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--max-depth=[Maximum transitive depth for --tree]:depth:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--format=[Output format]:format:({MATRIX_FORMAT_VALUES})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--theme=[HTML color theme]:theme:({THEME_VALUES})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-o --out)'{{-o,--out}}'[Write report to FILE]:file:_files' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-h --help)'{{-h,--help}}'[Show help]' \\"
+    );
+    let _ = writeln!(out, "                        '*:binary:_files'");
+    let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "                diff)");
     let _ = writeln!(out, "                    _arguments \\");
     let _ = writeln!(
@@ -732,7 +894,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "                help)");
     let _ = writeln!(
         out,
-        "                    _arguments '1:subcommand:(scan check diff exports tree explain targets completions man)'"
+        "                    _arguments '1:subcommand:(scan check matrix diff exports tree explain targets completions man)'"
     );
     let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "            esac");
@@ -762,6 +924,10 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_use_subcommand' -a check -d 'Gate ELF64 binaries against policies'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_use_subcommand' -a matrix -d 'Evaluate ELF64 binaries across Linux distro baselines'"
     );
     let _ = writeln!(
         out,
@@ -983,6 +1149,133 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(out);
 
+    // matrix
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -s c -l config -r -F -d 'Load TOML policy modifiers'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l targets -r -a '{target_ids}' -d 'Comma-separated distro targets'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l allow-symbol -r -d 'Suppress symbol or symbol@TAG from version checks'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l ignore-weak-symbols -d 'Suppress weak symbols from version checks'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l forbid-abi-tag -r -d 'Forbid ABI tag'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l forbid-needed -r -d 'Forbid DT_NEEDED SONAME'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l allow-needed -r -d 'Allow DT_NEEDED SONAME'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l forbid-rpath -d 'Forbid DT_RPATH and DT_RUNPATH'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l forbid-textrel -d 'Forbid DT_TEXTREL and DF_TEXTREL'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l require-pie -d 'Require PIE/DSO'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l require-relro -r -a '{RELRO_VALUES}' -d 'Required RELRO level'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l require-nx -d 'Require non-executable stack'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l require-canary -d 'Require stack canary'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l require-fortify -d 'Require _FORTIFY_SOURCE symbols'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l require-cet -d 'Require Intel CET IBT and SHSTK on x86-64'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l require-bti -d 'Require ARM64 BTI on AArch64'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l require-pac -d 'Require ARM64 PAC on AArch64'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l max-x86-isa -r -a '{X86_ISA_VALUES}' -d 'Max x86-64 ISA level'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l require-hardening -d 'Require PIE, full RELRO, NX, canary'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -s r -l recursive -d 'Descend recursively into subdirectories'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l exclude -r -d 'Exclude files or directories matching glob'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l tree -d 'Evaluate resolved transitive DT_NEEDED shared libraries'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -s L -l search-path -r -a '(__fish_complete_directories)' -d 'Extra library search directory for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l sysroot -r -a '(__fish_complete_directories)' -d 'Sysroot directory for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l use-env -d 'Also search LD_LIBRARY_PATH for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l no-default-paths -d 'Skip standard system dirs for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l max-depth -r -d 'Maximum transitive resolution depth for --tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l format -r -a '{MATRIX_FORMAT_VALUES}' -d 'Output format'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l theme -r -a '{THEME_VALUES}' -d 'HTML color theme'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -s o -l out -r -F -d 'Write report to FILE'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -s h -l help -d 'Show help'"
+    );
+    let _ = writeln!(out);
+
     // diff
     let _ = writeln!(
         out,
@@ -1169,7 +1462,7 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check diff exports tree explain targets completions man' -d 'Subcommand'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check matrix diff exports tree explain targets completions man' -d 'Subcommand'"
     );
     out
 }
@@ -1185,8 +1478,9 @@ fn ps_quote_words(words: &str) -> String {
 fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let ps_subcommands = ps_quote_words(SUBCOMMANDS);
     let ps_help_topics =
-        ps_quote_words("scan check diff exports tree explain targets completions man");
+        ps_quote_words("scan check matrix diff exports tree explain targets completions man");
     let ps_formats = ps_quote_words(FORMAT_VALUES);
+    let ps_matrix_formats = ps_quote_words(MATRIX_FORMAT_VALUES);
     let ps_exports_formats = ps_quote_words(EXPORTS_FORMAT_VALUES);
     let ps_tree_formats = ps_quote_words(TREE_FORMAT_VALUES);
     let ps_targets_formats = ps_quote_words(TARGETS_FORMAT_VALUES);
@@ -1199,6 +1493,7 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let ps_rules = ps_quote_words(rule_ids);
     let ps_scan_flags = ps_quote_words(SCAN_FLAGS);
     let ps_check_flags = ps_quote_words(CHECK_FLAGS);
+    let ps_matrix_flags = ps_quote_words(MATRIX_FLAGS);
     let ps_diff_flags = ps_quote_words(DIFF_FLAGS);
     let ps_exports_flags = ps_quote_words(EXPORTS_FLAGS);
     let ps_tree_flags = ps_quote_words(TREE_FLAGS);
@@ -1294,6 +1589,10 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "                'matrix' {{ & $emit @({ps_matrix_formats}); return }}"
+    );
+    let _ = writeln!(
+        out,
         "                'exports' {{ & $emit @({ps_exports_formats}); return }}"
     );
     let _ = writeln!(
@@ -1305,6 +1604,10 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "        '--target' {{ & $emit @({ps_targets}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "        '--targets' {{ & $emit @({ps_targets}); return }}"
     );
     let _ = writeln!(
         out,
@@ -1329,6 +1632,10 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "        'check' {{ if ($isFlag) {{ & $emit @({ps_check_flags}) 'ParameterName' }} }}"
+    );
+    let _ = writeln!(
+        out,
+        "        'matrix' {{ if ($isFlag) {{ & $emit @({ps_matrix_flags}) 'ParameterName' }} }}"
     );
     let _ = writeln!(
         out,
@@ -1405,6 +1712,7 @@ mod tests {
         let required_subcommands = [
             "scan",
             "check",
+            "matrix",
             "diff",
             "exports",
             "tree",
@@ -1416,6 +1724,7 @@ mod tests {
         ];
         let required_flags = [
             "target",
+            "targets",
             "config",
             "format",
             "out",
