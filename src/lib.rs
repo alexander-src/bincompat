@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod completions;
 pub mod config;
 pub mod diff;
 pub mod distro;
@@ -10,6 +11,7 @@ pub mod report;
 pub mod version;
 pub mod walk;
 
+pub use completions::{render_completions, Shell};
 pub use config::{load_policy_config, parse_policy_config, PolicyConfig};
 pub use diff::{diff_analyses, BinaryDiff, DiffImprovements, DiffRegression};
 pub use distro::{

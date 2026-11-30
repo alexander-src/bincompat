@@ -1,0 +1,389 @@
+use std::fs;
+use std::process::Command;
+
+use bincompat::supported_target_ids;
+
+struct StrTab {
+    bytes: Vec<u8>,
+}
+
+impl StrTab {
+    fn new() -> Self {
+        Self { bytes: vec![0] }
+    }
+
+    fn push(&mut self, s: &str) -> u32 {
+        let off = u32::try_from(self.bytes.len()).unwrap();
+        self.bytes.extend_from_slice(s.as_bytes());
+        self.bytes.push(0);
+        off
+    }
+}
+
+fn put_u16(buf: &mut Vec<u8>, v: u16) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u32(buf: &mut Vec<u8>, v: u32) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_u64(buf: &mut Vec<u8>, v: u64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn put_i64(buf: &mut Vec<u8>, v: i64) {
+    buf.extend_from_slice(&v.to_le_bytes());
+}
+
+fn push_shdr(
+    buf: &mut Vec<u8>,
+    sh_type: u32,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_link: u32,
+    sh_entsize: u64,
+) {
+    put_u32(buf, 0);
+    put_u32(buf, sh_type);
+    put_u64(buf, 0);
+    put_u64(buf, 0);
+    put_u64(buf, sh_offset);
+    put_u64(buf, sh_size);
+    put_u32(buf, sh_link);
+    put_u32(buf, 0);
+    put_u64(buf, 8);
+    put_u64(buf, sh_entsize);
+}
+
+fn build_glibc_elf(glibc_tag: &str, sym_name: &str) -> Vec<u8> {
+    let mut dynstr = StrTab::new();
+    let s_libc = dynstr.push("libc.so.6");
+    let s_tag = dynstr.push(glibc_tag);
+    let s_sym = dynstr.push(sym_name);
+    let s_canary = dynstr.push("__stack_chk_fail");
+
+    let mut dynamic = Vec::new();
+    put_i64(&mut dynamic, 1); // DT_NEEDED
+    put_u64(&mut dynamic, u64::from(s_libc));
+    put_i64(&mut dynamic, 0x6fff_fffb); // DT_FLAGS_1
+    put_u64(&mut dynamic, 0x0800_0001); // DF_1_PIE | DF_1_NOW
+    put_i64(&mut dynamic, 0);
+    put_u64(&mut dynamic, 0);
+
+    let mut dynsym = Vec::new();
+    let mut versym = Vec::new();
+    dynsym.extend_from_slice(&[0u8; 24]);
+    put_u16(&mut versym, 0);
+    for name in [s_sym, s_canary] {
+        put_u32(&mut dynsym, name);
+        dynsym.push((1 << 4) | 2);
+        dynsym.push(0);
+        put_u16(&mut dynsym, 0);
+        put_u64(&mut dynsym, 0);
+        put_u64(&mut dynsym, 0);
+        put_u16(&mut versym, 2);
+    }
+
+    let mut verneed = Vec::new();
+    put_u16(&mut verneed, 1);
+    put_u16(&mut verneed, 1);
+    put_u32(&mut verneed, s_libc);
+    put_u32(&mut verneed, 16);
+    put_u32(&mut verneed, 0);
+    put_u32(&mut verneed, 0);
+    put_u16(&mut verneed, 0);
+    put_u16(&mut verneed, 2);
+    put_u32(&mut verneed, s_tag);
+    put_u32(&mut verneed, 0);
+
+    let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+    let mut elf = vec![0u8; 64 + 3 * 56];
+    let interp_off = elf.len() as u64;
+    elf.extend_from_slice(interp);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynstr_off = elf.len() as u64;
+    elf.extend_from_slice(&dynstr.bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynamic_off = elf.len() as u64;
+    elf.extend_from_slice(&dynamic);
+    let dynsym_off = elf.len() as u64;
+    elf.extend_from_slice(&dynsym);
+    let versym_off = elf.len() as u64;
+    elf.extend_from_slice(&versym);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let verneed_off = elf.len() as u64;
+    elf.extend_from_slice(&verneed);
+
+    let shoff = elf.len() as u64;
+    push_shdr(&mut elf, 0, 0, 0, 0, 0);
+    push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+    push_shdr(&mut elf, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+    push_shdr(&mut elf, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+    push_shdr(&mut elf, 0x6fff_ffff, versym_off, versym.len() as u64, 3, 2);
+    push_shdr(
+        &mut elf,
+        0x6fff_fffe,
+        verneed_off,
+        verneed.len() as u64,
+        1,
+        0,
+    );
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3);
+    put_u16(&mut ehdr, 62);
+    put_u32(&mut ehdr, 1);
+    put_u64(&mut ehdr, 0x1000);
+    put_u64(&mut ehdr, 64);
+    put_u64(&mut ehdr, shoff);
+    put_u32(&mut ehdr, 0);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 56);
+    put_u16(&mut ehdr, 3);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 6);
+    put_u16(&mut ehdr, 0);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    let mut write_phdr = |slot: usize, p_type: u32, p_flags: u32, off: u64, filesz: u64| {
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, p_type);
+        put_u32(&mut ph, p_flags);
+        put_u64(&mut ph, off);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, filesz);
+        put_u64(&mut ph, filesz);
+        put_u64(&mut ph, 8);
+        let start = 64 + slot * 56;
+        elf[start..start + 56].copy_from_slice(&ph);
+    };
+    write_phdr(0, 3, 4, interp_off, interp.len() as u64);
+    write_phdr(1, 0x6474_e552, 4, 0, 0);
+    write_phdr(2, 0x6474_e551, 6, 0, 0);
+    elf
+}
+
+#[test]
+fn cli_completions_help_and_version_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let dir = std::env::temp_dir().join(format!("bincompat_e2e_comp_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. --version and -V
+    for flag in ["--version", "-V"] {
+        let out = Command::new(bin).arg(flag).output().unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let text = String::from_utf8(out.stdout).unwrap();
+        assert_eq!(
+            text.trim(),
+            format!("bincompat {}", env!("CARGO_PKG_VERSION"))
+        );
+    }
+
+    // 2. help <subcommand> and <subcommand> --help for every subcommand
+    for (sub, header) in [
+        ("scan", "bincompat scan -"),
+        ("check", "bincompat check -"),
+        ("diff", "bincompat diff -"),
+        ("targets", "bincompat targets -"),
+        ("completions", "bincompat completions -"),
+    ] {
+        let via_help = Command::new(bin).args(["help", sub]).output().unwrap();
+        assert_eq!(via_help.status.code(), Some(0));
+        assert!(std::str::from_utf8(&via_help.stdout)
+            .unwrap()
+            .contains(header));
+
+        let via_flag = Command::new(bin).args([sub, "--help"]).output().unwrap();
+        assert_eq!(via_flag.status.code(), Some(0));
+        assert_eq!(via_flag.stdout, via_help.stdout);
+    }
+
+    // 3. completions bash|zsh|fish stdout, -o/--out, determinism, and dynamic target IDs
+    let targets = supported_target_ids();
+    for shell in ["bash", "zsh", "fish"] {
+        let first = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert_eq!(first.status.code(), Some(0));
+        let second = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert_eq!(second.status.code(), Some(0));
+        assert_eq!(
+            first.stdout, second.stdout,
+            "non-deterministic {shell} completions"
+        );
+
+        let script = String::from_utf8(first.stdout.clone()).unwrap();
+        for target_id in &targets {
+            assert!(
+                script.contains(target_id),
+                "{shell} completion missing {target_id}"
+            );
+        }
+
+        let out_file = dir.join(format!("bincompat.{shell}"));
+        let to_file = Command::new(bin)
+            .args([
+                "completions",
+                shell,
+                &format!("--out={}", out_file.display()),
+            ])
+            .output()
+            .unwrap();
+        assert_eq!(to_file.status.code(), Some(0));
+        assert!(to_file.stdout.is_empty());
+        assert_eq!(fs::read(&out_file).unwrap(), first.stdout);
+    }
+
+    // Invalid shell returns exit code 2
+    let bad_shell = Command::new(bin)
+        .args(["completions", "tcsh"])
+        .output()
+        .unwrap();
+    assert_eq!(bad_shell.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&bad_shell.stderr).contains("unknown shell"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn cli_quiet_out_determinism_and_exit_codes_zero_one_two() {
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let dir = std::env::temp_dir().join(format!("bincompat_e2e_codes_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let v228 = dir.join("v228.elf");
+    let v238 = dir.join("v238.elf");
+    fs::write(&v228, build_glibc_elf("GLIBC_2.28", "fcntl64")).unwrap();
+    fs::write(&v238, build_glibc_elf("GLIBC_2.38", "__isoc23_strtol")).unwrap();
+
+    // 1. Deterministic repeated output for scan, check, diff, and targets
+    let scan_1 = Command::new(bin)
+        .args(["scan"])
+        .arg(&v228)
+        .output()
+        .unwrap();
+    let scan_2 = Command::new(bin)
+        .args(["scan"])
+        .arg(&v228)
+        .output()
+        .unwrap();
+    assert_eq!(scan_1.status.code(), Some(0));
+    assert_eq!(scan_1.stdout, scan_2.stdout);
+
+    let targets_1 = Command::new(bin).args(["targets"]).output().unwrap();
+    let targets_2 = Command::new(bin).args(["targets"]).output().unwrap();
+    assert_eq!(targets_1.status.code(), Some(0));
+    assert_eq!(targets_1.stdout, targets_2.stdout);
+
+    // 2. Exit 0 on pass, --quiet suppresses stdout, --quiet + --out still writes report
+    let check_quiet = Command::new(bin)
+        .args(["check", "--target=rhel-8", "--quiet"])
+        .arg(&v228)
+        .output()
+        .unwrap();
+    assert_eq!(check_quiet.status.code(), Some(0));
+    assert!(check_quiet.stdout.is_empty());
+
+    let check_out = dir.join("check.json");
+    let check_quiet_out = Command::new(bin)
+        .args([
+            "check",
+            "--target=rhel-8",
+            "--quiet",
+            "--format=json",
+            "-o",
+            check_out.to_str().unwrap(),
+        ])
+        .arg(&v228)
+        .output()
+        .unwrap();
+    assert_eq!(check_quiet_out.status.code(), Some(0));
+    assert!(check_quiet_out.stdout.is_empty());
+    assert!(fs::read_to_string(&check_out)
+        .unwrap()
+        .contains("\"passed\": true"));
+
+    let diff_out = dir.join("diff.json");
+    let diff_quiet_out = Command::new(bin)
+        .args([
+            "diff",
+            "--quiet",
+            "--format=json",
+            "-o",
+            diff_out.to_str().unwrap(),
+        ])
+        .arg(&v228)
+        .arg(&v228)
+        .output()
+        .unwrap();
+    assert_eq!(diff_quiet_out.status.code(), Some(0));
+    assert!(diff_quiet_out.stdout.is_empty());
+    assert!(fs::read_to_string(&diff_out)
+        .unwrap()
+        .contains("\"passed\": true"));
+
+    // 3. Exit 1 on failure (even with --quiet, failure report is printed to stdout)
+    let check_fail_1 = Command::new(bin)
+        .args(["check", "--target=rhel-8", "--quiet"])
+        .arg(&v238)
+        .output()
+        .unwrap();
+    let check_fail_2 = Command::new(bin)
+        .args(["check", "--target=rhel-8", "--quiet"])
+        .arg(&v238)
+        .output()
+        .unwrap();
+    assert_eq!(check_fail_1.status.code(), Some(1));
+    assert_eq!(check_fail_1.stdout, check_fail_2.stdout);
+    assert!(String::from_utf8(check_fail_1.stdout)
+        .unwrap()
+        .contains("Policy Status: FAIL"));
+
+    let diff_fail_1 = Command::new(bin)
+        .args(["diff", "--quiet"])
+        .arg(&v228)
+        .arg(&v238)
+        .output()
+        .unwrap();
+    let diff_fail_2 = Command::new(bin)
+        .args(["diff", "--quiet"])
+        .arg(&v228)
+        .arg(&v238)
+        .output()
+        .unwrap();
+    assert_eq!(diff_fail_1.status.code(), Some(1));
+    assert_eq!(diff_fail_1.stdout, diff_fail_2.stdout);
+    assert!(String::from_utf8(diff_fail_1.stdout)
+        .unwrap()
+        .contains("Diff Status: FAIL"));
+
+    // 4. Exit 2 on usage/missing file errors
+    let missing = Command::new(bin)
+        .args(["scan"])
+        .arg(dir.join("does_not_exist.elf"))
+        .output()
+        .unwrap();
+    assert_eq!(missing.status.code(), Some(2));
+
+    let no_args = Command::new(bin).output().unwrap();
+    assert_eq!(no_args.status.code(), Some(2));
+
+    let _ = fs::remove_dir_all(&dir);
+}
