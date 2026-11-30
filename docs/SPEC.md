@@ -2,54 +2,48 @@
 
 ## 1. Problem Statement
 
-Shipping prebuilt Linux binaries (Rust, C, C++, Go with cgo) frequently fails at runtime on older enterprise or LTS distributions with errors like:
+Shipping prebuilt Linux binaries (Rust, C, C++, Go with cgo) fails at runtime on older enterprise or LTS distributions when a symbol pulls in a newer version floor or linker feature:
 
 ```text
 ./app: /lib/x86_64-linux-gnu/libc.so.6: version `GLIBC_2.38' not found (required by ./app)
 ```
 
-Standard tooling (`ldd`, `readelf -V`, `objdump -T`) either requires running on the target host or dumps raw tables without mapping version indices back to the exact offending undefined symbols, ABI feature tags (such as `GLIBC_ABI_DT_RELR` from `-z pack-relative-relocs`), or CI exit codes.
+Release builds can also silently drop hardening flags (`-fPIE`, `-z now`, `-fstack-protector-strong`, `_FORTIFY_SOURCE`), introduce `DT_TEXTREL` text relocations, leak build-host `DT_RPATH`/`DT_RUNPATH` entries (including empty CWD segments), or switch dynamic linkers (`PT_INTERP`).
 
-`bincompat` is a zero-dependency, `#![forbid(unsafe_code)]` Rust CLI and library that statically parses ELF64 binaries and verifies symbol-version ceilings and linker portability policies in CI.
+`bincompat` is a zero-dependency, `#![forbid(unsafe_code)]` Rust CLI and library that statically parses ELF64 binaries and enforces portability, hardening, and binary-to-binary regression gates in CI.
 
 ## 2. Hard Invariants
 
-1. **Zero external runtime or build crates:** `[dependencies]` in `Cargo.toml` stays empty so builds remain fast, auditable, and offline-capable.
-2. **100% safe Rust:** `#![forbid(unsafe_code)]` across library and binary targets.
-3. **Total bounds and cycle safety:** Every ELF offset, count, string table lookup, `Elf64_Verneed.vn_next`, and `Elf64_Vernaux.vna_next` traversal uses checked arithmetic and cycle guards. Truncated or malicious inputs must return a structured error and never panic or loop indefinitely.
-4. **Deterministic output:** All tables, version groups, and offending symbol lists are sorted deterministically across runs and platforms.
-5. **Semantic exit codes:**
-   - `0`: Scan succeeded or policy check passed.
-   - `1`: Policy check failed (version ceiling exceeded, forbidden ABI tag, or forbidden `RPATH`/`RUNPATH`).
-   - `2`: Usage error, I/O error, or invalid/unsupported ELF input.
+- Zero external runtime or build crates: `[dependencies]` in `Cargo.toml` stays empty, preserving offline builds and MSRV Rust 1.75.0 compatibility.
+- Safe Rust only: `#![forbid(unsafe_code)]` across library and binary targets.
+- Total bounds, memory, and cycle safety: every ELF offset, count, string table lookup, `Elf64_Verneed.vn_next`, and `Elf64_Vernaux.vna_next` traversal validates bounds against `file_len` before allocating and rejects cycles or duplicate `vna_other` indices with structured errors.
+- Safe directory traversal: directory walks use `fs::symlink_metadata` and never descend into symlinks.
+- Deterministic output: directory walks, symbol tables, version groups, violations, and diffs are sorted deterministically across runs and platforms.
+- Semantic exit codes: `0` when scan succeeds, policy check passes, or diff finds no regressions; `1` on policy violations or diff regressions; `2` on usage errors, I/O errors, no ELF64 binaries discovered, or invalid/unsupported ELF input.
 
-## 3. ELF64 Coverage (Milestone 1)
+## 3. ELF64 Coverage
 
-- **Header and program headers:** ELF64 little-endian and big-endian (`ET_EXEC`, `ET_DYN`), architecture (`e_machine`), dynamic interpreter (`PT_INTERP`).
-- **Dynamic metadata (`SHT_DYNAMIC`):** `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`, `DT_RUNPATH`, `DT_FLAGS`, `DT_FLAGS_1`.
-- **GNU Symbol Versioning:**
-  - `SHT_DYNSYM` + linked `SHT_STRTAB` (`.dynstr`).
-  - `SHT_GNU_VERSYM` (`0x6fffffff`): 16-bit symbol version indices with hidden-version bit (`0x8000`) masked cleanly.
-  - `SHT_GNU_VERNEED` (`0x6ffffffe`): `Elf64_Verneed` + `Elf64_Vernaux` records mapped by `vna_other & 0x7fff` to `(library, version_tag)`.
-  - Preserves zero-symbol ABI feature tags (such as `GLIBC_ABI_DT_RELR` and `GLIBC_PRIVATE`) alongside numeric versioned tags (`GLIBC_2.38`, `GLIBCXX_3.4.30`, `CXXABI_1.3.13`, `GCC_3.3`).
-- **Exact symbol attribution:** Attributes every undefined dynamic symbol (`st_shndx == SHN_UNDEF`) referencing a `VERNEED` version index to `(symbol, library, version_tag)`.
+- Headers and program headers: ELF64 little-endian and big-endian (`ET_REL`, `ET_EXEC`, `ET_DYN`, `ET_CORE`), `e_machine`, `e_entry`, extended `e_shnum` (`sh0.sh_size`), `PN_XNUM` (`sh0.sh_info`), `PT_INTERP`, `PT_GNU_RELRO`, and `PT_GNU_STACK`.
+- Dynamic metadata (`SHT_DYNAMIC`): `DT_NEEDED`, `DT_SONAME`, `DT_RPATH`, `DT_RUNPATH`, `DT_TEXTREL`, `DT_BIND_NOW`, `DT_FLAGS` (`DF_TEXTREL`, `DF_BIND_NOW`), `DT_FLAGS_1` (`DF_1_NOW`, `DF_1_PIE`), `DT_RELR`, and `DT_RELRSZ`.
+- GNU symbol versioning: `SHT_DYNSYM` + linked `SHT_STRTAB`, `SHT_GNU_VERSYM` (`0x6fffffff`, masking the `0x8000` hidden bit), and `SHT_GNU_VERNEED` (`0x6ffffffe`). Preserves zero-symbol ABI feature tags (`GLIBC_ABI_DT_RELR`, `GLIBC_PRIVATE`) alongside numeric versioned tags (`GLIBC_2.38`, `GLIBCXX_3.4.30`, `CXXABI_1.3.13`, `GCC_3.3`).
+- Hardening posture: `PIE` (including static-PIE vs DSO vs non-PIE), `RELRO` (`none`, `partial`, `full`), `NX` (`enabled`, `disabled`, `missing`), stack canaries (`.dynsym` with `.symtab` fallback), `_FORTIFY_SOURCE` (`__*_chk` undefined dynamic symbols), and text relocations (`DT_TEXTREL`/`DF_TEXTREL`).
 
-## 4. CLI Contract (Milestone 1)
+## 4. Distro Targets and Policy Config
+
+Built-in glibc baselines in `DISTRO_BASELINES`: `centos-7` (`2.17`), `amazon-linux-2` (`2.26`), `rhel-8` (`2.28`), `ubuntu-20.04` (`2.31`), `debian-11` (`2.31`), `rhel-9` (`2.34`), `amazon-linux-2023` (`2.34`), `ubuntu-22.04` (`2.35`, `manylinux_2_35`), `debian-12` (`2.36`, `manylinux_2_36`, `DT_RELR`), `ubuntu-24.04` (`2.39`), `rhel-10` (`2.39`), `debian-13` (`2.41`), `fedora-42` (`2.41`), and `ubuntu-26.04` (`2.43`).
+
+Alpine and musl targets (`--target alpine`, `musl`, `alpine-linux`) accept static binaries and pure dynamic musl binaries (`ld-musl-*`) and fail binaries with glibc or libstdc++ dependencies (`BC008`).
+
+TOML-subset policy config files (`-c` / `--config <FILE>`) support `#` comments, scalar/boolean rules, single- and multi-line string arrays (`forbid_abi_tags`, `forbid_needed`, `allow_needed`), and `[max_versions]` tables, reporting 1-based line numbers on syntax or schema errors.
+
+## 5. CLI and Output Formats
 
 ```text
-bincompat scan <path>
-bincompat check <path> [options]
+bincompat scan <path>... [-r|--recursive] [--all-symbols] [--format <FMT>] [-o <FILE>]
+bincompat check <path>... [-c <FILE>] [--target <DISTRO>] [policy flags] [-r] [--fail-fast] [-q] [--all-symbols] [--format <FMT>] [-o <FILE>]
+bincompat diff <baseline> <candidate> [-q] [--format <FMT>] [-o <FILE>]
+bincompat targets [--format text|json|markdown|github] [-o <FILE>]
+bincompat completions <bash|zsh|fish> [-o <FILE>]
 ```
 
-Supported `check` options in Milestone 1:
-- `--max-glibc <VER>`: Maximum permitted numeric `GLIBC` version (for example `2.28`).
-- `--max-glibcxx <VER>`: Maximum permitted numeric `GLIBCXX` version (for example `3.4.28`).
-- `--max-version <PREFIX=VER>`: Maximum permitted version for any symbol-version family (repeatable, for example `--max-version CXXABI=1.3.11`).
-- `--forbid-abi-tag <TAG>`: Fail if a specific non-numeric ABI tag appears in `.gnu.version_r` (repeatable, for example `--forbid-abi-tag GLIBC_ABI_DT_RELR`).
-- `--forbid-rpath`: Fail if `DT_RPATH` or `DT_RUNPATH` is present.
-
-## 5. Planned Milestones
-
-- **Milestone 2:** ELF security hardening audit (`PIE`, `NX`/`PT_GNU_STACK`, `RELRO`/`BIND_NOW`, stack canary, `FORTIFY_SOURCE`).
-- **Milestone 3:** Built-in Linux distribution compatibility matrix (Ubuntu LTS, Debian Stable/Oldstable, RHEL/Alma/Rocky 8/9, Alpine musl) and `--target <distro>` shortcuts.
-- **Milestone 4:** `bincompat diff <before> <after> --fail-on-regression`, plus `--format json|sarif|markdown` for CI PR comments and GitHub Code Scanning.
+All report commands support `text`, `json` (RFC 8259), `markdown`, `sarif` (SARIF 2.1.0 with `invocations`, normalized URIs, `BC001`..`BC012` for `check`, `BC101`..`BC106` for `diff`), and `github` (GitHub Actions workflow annotations). Long options accept both `--flag value` and `--flag=value`, and `--` terminates option parsing.

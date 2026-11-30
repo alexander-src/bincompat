@@ -22,6 +22,7 @@ bincompat scan -r ./dist
 
 # Gate a release binary or directory tree with CLI flags or a bincompat.toml config file
 bincompat check -r ./dist --config=bincompat.toml --fail-fast
+bincompat check ./build/static-app --target=alpine
 bincompat check ./build/app \
   --target=rhel-8 \
   --forbid-rpath \

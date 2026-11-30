@@ -21,8 +21,20 @@ jobs:
             target: x86_64-unknown-linux-gnu
             ext: tar.gz
             bin: bincompat
+          - os: ubuntu-latest
+            target: x86_64-unknown-linux-musl
+            ext: tar.gz
+            bin: bincompat
+          - os: ubuntu-24.04-arm
+            target: aarch64-unknown-linux-gnu
+            ext: tar.gz
+            bin: bincompat
           - os: macos-latest
             target: aarch64-apple-darwin
+            ext: tar.gz
+            bin: bincompat
+          - os: macos-latest
+            target: x86_64-apple-darwin
             ext: tar.gz
             bin: bincompat
           - os: windows-latest
@@ -45,7 +57,7 @@ jobs:
           stage="bincompat-${GITHUB_REF_NAME}-${{ matrix.target }}"
           mkdir -p "$stage"
           cp "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/"
-          cp README.md LICENSE "$stage/"
+          cp README.md CHANGELOG.md LICENSE "$stage/"
           tar -czf "${stage}.tar.gz" "$stage"
       - name: Package Windows archive
         if: matrix.ext == 'zip'
@@ -54,7 +66,7 @@ jobs:
           $stage = "bincompat-$env:GITHUB_REF_NAME-${{ matrix.target }}"
           New-Item -ItemType Directory -Path $stage | Out-Null
           Copy-Item "target/${{ matrix.target }}/release/${{ matrix.bin }}" "$stage/"
-          Copy-Item README.md, LICENSE "$stage/"
+          Copy-Item README.md, CHANGELOG.md, LICENSE "$stage/"
           Compress-Archive -Path "$stage/*" -DestinationPath "$stage.zip"
       - uses: actions/upload-artifact@v4
         with:
@@ -72,7 +84,7 @@ jobs:
           merge-multiple: true
       - name: Generate SHA-256 checksums
         working-directory: dist
-        run: sha256sum bincompat-* > SHA256SUMS.txt
+        run: sha256sum bincompat-* | LC_ALL=C sort -k2 > SHA256SUMS.txt
       - name: Create GitHub Release
         env:
           GH_TOKEN: ${{ github.token }}
