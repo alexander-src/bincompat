@@ -33,8 +33,28 @@ jobs:
       - name: Run unit, synthetic ELF64, fuzz, and ground-truth tests
         run: cargo test --all-targets
 
+      - name: Run doc tests
+        run: cargo test --doc
+
       - name: Build release binary and run Linux smoke scan
         if: runner.os == 'Linux'
         run: |
           cargo build --release
           ./target/release/bincompat scan /usr/bin/env
+
+  msrv:
+    name: MSRV check (Rust 1.75)
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Install Rust 1.75.0 toolchain
+        uses: dtolnay/rust-toolchain@1.75.0
+
+      - name: Run tests under MSRV
+        run: |
+          cargo test --all-targets
+          cargo test --doc

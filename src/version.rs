@@ -122,7 +122,16 @@ impl VersionTag {
 
 #[cfg(test)]
 mod tests {
+    use std::collections::hash_map::DefaultHasher;
+    use std::collections::{BTreeSet, HashMap, HashSet};
+
     use super::*;
+
+    fn hash_of(v: &Version) -> u64 {
+        let mut hasher = DefaultHasher::new();
+        v.hash(&mut hasher);
+        hasher.finish()
+    }
 
     #[test]
     fn compares_numeric_versions_not_lexicographically() {
@@ -137,6 +146,91 @@ mod tests {
         let v_2_3_0 = Version::parse("2.3.0").unwrap();
         assert_eq!(v_2_3, v_2_3_0);
         assert_eq!(v_2_3.cmp(&v_2_3_0), Ordering::Equal);
+    }
+
+    #[test]
+    fn eq_ord_and_hash_are_consistent_across_trailing_zeros_and_collections() {
+        let eq_groups = [
+            vec!["0", "0.0", "0.0.0"],
+            vec!["2.34", "2.34.0", "2.34.0.0", "02.034"],
+            vec!["3.4.30", "3.4.30.0"],
+        ];
+
+        for group in &eq_groups {
+            let parsed: Vec<Version> = group.iter().map(|s| Version::parse(s).unwrap()).collect();
+            for a in &parsed {
+                for b in &parsed {
+                    assert_eq!(a, b);
+                    assert_eq!(a.cmp(b), Ordering::Equal);
+                    assert_eq!(a.partial_cmp(b), Some(Ordering::Equal));
+                    assert_eq!(hash_of(a), hash_of(b));
+                }
+            }
+            let set: HashSet<Version> = parsed.iter().cloned().collect();
+            assert_eq!(set.len(), 1);
+            let bset: BTreeSet<Version> = parsed.iter().cloned().collect();
+            assert_eq!(bset.len(), 1);
+        }
+
+        // Display preserves the original parsed components while HashMap lookup matches equal versions
+        let v_short = Version::parse("2.34").unwrap();
+        let v_long = Version::parse("2.34.0").unwrap();
+        assert_eq!(v_short.to_string(), "2.34");
+        assert_eq!(v_long.to_string(), "2.34.0");
+        assert_eq!(v_short.parts(), &[2, 34]);
+        assert_eq!(v_long.parts(), &[2, 34, 0]);
+
+        let mut map = HashMap::new();
+        map.insert(v_short, "glibc-2.34");
+        assert_eq!(map.get(&v_long), Some(&"glibc-2.34"));
+
+        // Strict ascending chain verifies total order consistency
+        let ascending: Vec<Version> = [
+            "0",
+            "0.0.1",
+            "0.1",
+            "1.0",
+            "2.2.5",
+            "2.3",
+            "2.3.1",
+            "2.17",
+            "2.34",
+            "3.4.30",
+            "4294967295",
+        ]
+        .iter()
+        .map(|s| Version::parse(s).unwrap())
+        .collect();
+        for i in 0..ascending.len() {
+            for j in 0..ascending.len() {
+                let expected = i.cmp(&j);
+                assert_eq!(ascending[i].cmp(&ascending[j]), expected);
+                assert_eq!(ascending[i] == ascending[j], expected == Ordering::Equal);
+            }
+        }
+    }
+
+    #[test]
+    fn rejects_malformed_and_overflowing_versions() {
+        for bad in [
+            "",
+            ".",
+            ".1",
+            "1.",
+            "1..2",
+            "+1.2",
+            "-1.2",
+            "1.2a",
+            " 1.2",
+            "1.2 ",
+            "4294967296",
+            "2.99999999999999999999",
+        ] {
+            assert!(
+                Version::parse(bad).is_none(),
+                "expected Version::parse({bad:?}) to return None"
+            );
+        }
     }
 
     #[test]
@@ -156,16 +250,26 @@ mod tests {
             }
         );
         assert_eq!(
-            VersionTag::parse("GLIBC_ABI_DT_RELR"),
-            VersionTag::AbiTag {
-                raw: "GLIBC_ABI_DT_RELR".to_string(),
+            VersionTag::parse("FOO_BAR_1.2.3"),
+            VersionTag::Versioned {
+                family: "FOO_BAR".to_string(),
+                version: Version::parse("1.2.3").unwrap(),
             }
         );
-        assert_eq!(
-            VersionTag::parse("GLIBC_PRIVATE"),
-            VersionTag::AbiTag {
-                raw: "GLIBC_PRIVATE".to_string(),
-            }
-        );
+        for abi_tag in [
+            "GLIBC_ABI_DT_RELR",
+            "GLIBC_PRIVATE",
+            "_2.34",
+            "GLIBC_",
+            "PLAIN",
+            "",
+        ] {
+            assert_eq!(
+                VersionTag::parse(abi_tag),
+                VersionTag::AbiTag {
+                    raw: abi_tag.to_string(),
+                }
+            );
+        }
     }
 }

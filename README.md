@@ -17,32 +17,40 @@ Build from source (`cargo build --release`, ~5s offline, ~550 KB stripped) or do
 ```bash
 # Inspect DT_NEEDED, RPATH/RUNPATH, hardening flags, symbol versions, ABI tags, and distro compatibility
 bincompat scan /usr/bin/env
+bincompat scan --all-symbols /usr/bin/env
 
-# Gate a release binary against a distro preset and standard hardening
-bincompat check ./build/app --target rhel-8 --forbid-rpath --require-hardening
-
-# Or specify explicit version ceilings and individual hardening rules
+# Gate a release binary against a distro preset, hardening, and DT_NEEDED allow/deny rules
 bincompat check ./build/app \
-  --max-glibc 2.28 \
-  --max-glibcxx 3.4.28 \
-  --forbid-abi-tag GLIBC_ABI_DT_RELR \
-  --require-pie \
-  --require-relro full
+  --target=rhel-8 \
+  --forbid-rpath \
+  --forbid-needed=libssl.so \
+  --allow-needed=libc.so.6 \
+  --require-hardening \
+  --require-fortify
 
-# Fail CI if a new build adds DT_NEEDED entries, raises symbol version floors, adds RPATH/ABI tags, or drops hardening
-bincompat diff ./releases/v1/app ./build/app
+# Or specify explicit version ceilings (overrides --target regardless of flag order)
+bincompat check ./build/app \
+  --max-glibc=2.28 \
+  --max-glibcxx=3.4.28 \
+  --max-cxxabi=1.3.11 \
+  --forbid-abi-tag=GLIBC_ABI_DT_RELR \
+  --require-pie \
+  --require-relro=full
+
+# Fail CI if a new build adds DT_NEEDED/RPATH entries, raises symbol floors, changes PT_INTERP, or drops hardening
+bincompat diff ./releases/v1/app ./build/app --quiet
 
 # Emit native GitHub Actions workflow annotations directly in CI
-bincompat check ./build/app --target rhel-8 --format github
+bincompat check ./build/app --target=rhel-8 --format=github
 
 # Write SARIF directly to a file for GitHub Code Scanning uploads
-bincompat check ./build/app --target rhel-8 --format sarif -o bincompat.sarif
+bincompat check ./build/app --target=rhel-8 --format=sarif -o bincompat.sarif
 
 # List built-in Linux distro baselines (text, json, markdown, or github)
 bincompat targets
 ```
 
-All report commands accept `--format text|json|markdown|sarif|github` and `-o` / `--out <FILE>` (SARIF 2.1.0 emits rules `BC001`..`BC011` for `check` and `BC101`..`BC106` for `diff`).
+All report commands accept `--format text|json|markdown|sarif|github`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `check` and `diff` accept `-q` / `--quiet` to suppress stdout when a gate passes (exit `0`). SARIF 2.1.0 emits rules `BC001`..`BC011` for `check` and `BC101`..`BC106` for `diff`.
 
 Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `ubuntu-22.04`, `debian-12`, `ubuntu-24.04`, `rhel-10` (`rocky-10`), and `debian-13`.
 
@@ -52,7 +60,7 @@ Exit codes: `0` pass, `1` policy violation or diff regression, `2` usage, I/O, o
 
 - ELF64 only (no ELF32, PE, or Mach-O).
 - Static metadata scan only: does not catch symbols resolved at runtime via `dlopen`/`dlsym`.
-- Built-in distro presets check `GLIBC`, `GLIBCXX`, and `GLIBC_ABI_DT_RELR` baselines; non-glibc third-party library sonames should be checked with `--max-version` or `diff`.
+- Built-in distro presets check `GLIBC`, `GLIBCXX`, `DT_RELR`, and dynamic musl vs glibc ABI compatibility; non-glibc third-party library sonames should be checked with `--max-version`, `--forbid-needed`, `--allow-needed`, or `diff`.
 
 ## License
 
