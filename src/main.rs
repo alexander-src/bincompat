@@ -19,9 +19,9 @@ use bincompat::{
     try_analyze_elf64_file, write_batch_check_with_report_options,
     write_batch_scan_with_report_options, write_tree_check_with_report_options, AnalyzeOptions,
     BatchCheckEntry, BatchExportEntry, BatchReportOptions, BatchScanEntry, BinaryAnalysis,
-    BincompatError, CandidatePath, DiffOptions, DiscoverOptions, ExportReportOptions, HtmlTheme,
-    OutputFormat, Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry, SnapshotKind,
-    TreeOptions, Version,
+    BincompatError, CandidatePath, DiffOptions, DiscoverOptions, ExportReportOptions,
+    ExportsBaseline, HtmlTheme, OutputFormat, Policy, RelroStatus, Result, ScanSnapshot, Shell,
+    SnapshotEntry, SnapshotKind, TreeOptions, Version,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -40,12 +40,12 @@ USAGE:
   bincompat tree <binary> [options] [-- <binary>]
   bincompat explain <RULE_ID|--list> [--format text|json] [--out <FILE>]
   bincompat targets [--format text|json|markdown|github|html] [--out <FILE>]
-  bincompat completions <bash|zsh|fish> [--out <FILE>]
+  bincompat completions <bash|zsh|fish|powershell> [--out <FILE>]
   bincompat man [--out <FILE>]
   bincompat --help | --version
 
 GLOBAL OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, junit
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show help (global or per-subcommand)
   --                           Treat all remaining arguments as positional paths
@@ -83,6 +83,7 @@ CHECK OPTIONS:
   --require-pac                Fail if an AArch64 binary lacks ARM64 PAC
   --max-x86-isa <LEVEL>        Fail if x86-64 ISA note exceeds LEVEL (v1, v2, v3, or v4)
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  --exports-baseline <FILE>    Compare DSO exports/DT_VERDEF against JSON baseline (BC201..BC203)
   --tree                       Also check all resolved transitive DT_NEEDED shared libraries
   -L, --search-path <DIR>      Extra library search directory for --tree (repeatable)
   --sysroot <DIR>              Prefix absolute RPATH/RUNPATH and system dirs under DIR (--tree)
@@ -138,7 +139,7 @@ OPTIONS:
   -r, --recursive              Descend recursively into subdirectories (default scans top-level
                                entries in directories; never follows symlinked directories)
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit
   -o, --out <FILE>             Write report to FILE instead of stdout
   --all-symbols                Show all versioned and fortified symbols without truncation
   -h, --help                   Show this help message
@@ -180,6 +181,7 @@ OPTIONS:
   --require-pac                Fail if an AArch64 binary lacks ARM64 PAC
   --max-x86-isa <LEVEL>        Fail if x86-64 ISA note exceeds LEVEL (v1, v2, v3, or v4)
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  --exports-baseline <FILE>    Compare DSO exports/DT_VERDEF against JSON baseline (BC201..BC203)
   --tree                       Resolve and evaluate all transitive DT_NEEDED shared libraries
   -L, --search-path <DIR>      Extra library search directory for --tree (repeatable)
   --sysroot <DIR>              Prefix absolute RPATH/RUNPATH and system dirs under DIR (--tree)
@@ -192,7 +194,7 @@ OPTIONS:
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --fail-fast                  Stop batch policy check after the first failing binary
   --all-symbols                Show all versioned and fortified symbols without truncation
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when policy check passes (exit 0)
   -h, --help                   Show this help message
@@ -219,7 +221,7 @@ OPTIONS:
   --ignore-hardening           Ignore hardening and GNU property ISA regressions (BC105/BC107)
   --check-exports              Audit exported symbols and DT_VERDEF nodes (BC201..BC203)
   --ignore-exports             Skip automatic exported ABI auditing on shared libraries
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
   -h, --help                   Show this help message
@@ -397,7 +399,7 @@ enum Command {
     },
     Check {
         paths: Vec<PathBuf>,
-        policy: Policy,
+        policy: Box<Policy>,
         format: OutputFormat,
         out: Option<PathBuf>,
         quiet: bool,
@@ -787,9 +789,25 @@ fn run(args: &[String]) -> Result<u8> {
             if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
                 let path = &paths[0];
                 let analysis = analyze_file(path)?;
-                let eval = policy.evaluate(&analysis);
+                let label = path.display().to_string();
+                let allow_single = policy
+                    .exports_baseline
+                    .as_ref()
+                    .map(|b| !b.is_batch)
+                    .unwrap_or(true);
+                let (eval, matched_baseline) =
+                    policy.evaluate_with_path(Some(&label), &analysis, allow_single);
+                if let Some(baseline) = &policy.exports_baseline {
+                    if !matched_baseline {
+                        return Err(BincompatError::InvalidArgument(format!(
+                            "binary '{label}' did not match any entry in exports baseline '{}' (SONAME: {}; baseline contains: {})",
+                            baseline.source,
+                            analysis.soname.as_deref().unwrap_or("(none)"),
+                            baseline.describe_entries()
+                        )));
+                    }
+                }
                 if !(quiet && eval.passed && out.is_none()) {
-                    let label = path.display().to_string();
                     let rendered = render_check_with_options(
                         format,
                         &label,
@@ -804,6 +822,7 @@ fn run(args: &[String]) -> Result<u8> {
             }
 
             let keep_requirements = matches!(format, OutputFormat::Json);
+            let need_exports = policy.exports_baseline.is_some();
             let (entries, skipped_non_elf, excluded, all_passed) = if fail_fast {
                 let discovered = discover_targets(
                     &paths,
@@ -821,21 +840,44 @@ fn run(args: &[String]) -> Result<u8> {
                 }
                 let mut entries = Vec::with_capacity(discovered.elf_files.len());
                 let mut all_passed = true;
+                let mut matched_baseline_any = false;
+                let mut stopped_early = false;
                 for path in discovered.elf_files {
-                    let mut analysis = analyze_file(&path)?;
-                    let evaluation = policy.evaluate(&analysis);
+                    let mut analysis = analyze_file_with_options(
+                        &path,
+                        AnalyzeOptions {
+                            include_attributed_symbols: true,
+                            include_exports: need_exports,
+                        },
+                    )?;
+                    let label = path.display().to_string();
+                    let (evaluation, matched) =
+                        policy.evaluate_with_path(Some(&label), &analysis, false);
+                    if matched {
+                        matched_baseline_any = true;
+                    }
                     let passed = evaluation.passed;
                     if !keep_requirements {
                         analysis.requirements = Vec::new();
                     }
                     entries.push(BatchCheckEntry {
-                        path: path.display().to_string(),
+                        path: label,
                         analysis,
                         evaluation,
                     });
                     if !passed {
                         all_passed = false;
+                        stopped_early = true;
                         break;
+                    }
+                }
+                if let Some(baseline) = &policy.exports_baseline {
+                    if !matched_baseline_any && !stopped_early {
+                        return Err(BincompatError::InvalidArgument(format!(
+                            "no checked binary matched any entry in exports baseline '{}' (expected SONAME or filename match; baseline contains: {})",
+                            baseline.source,
+                            baseline.describe_entries()
+                        )));
                     }
                 }
                 (
@@ -854,8 +896,9 @@ fn run(args: &[String]) -> Result<u8> {
                 )?;
                 let check_opts = AnalyzeOptions {
                     include_attributed_symbols: true,
-                    include_exports: false,
+                    include_exports: need_exports,
                 };
+                let matched_baseline_count = AtomicUsize::new(0);
                 let (entries, skipped_non_elf) = process_candidates(&collected.files, |cand| {
                     let maybe_analysis = if cand.explicit {
                         Some(analyze_file_with_options(&cand.path, check_opts)?)
@@ -863,12 +906,17 @@ fn run(args: &[String]) -> Result<u8> {
                         try_analyze_elf64_file(&cand.path, check_opts)?
                     };
                     Ok(maybe_analysis.map(|mut analysis| {
-                        let evaluation = policy.evaluate(&analysis);
+                        let label = cand.path.display().to_string();
+                        let (evaluation, matched) =
+                            policy.evaluate_with_path(Some(&label), &analysis, false);
+                        if matched {
+                            matched_baseline_count.fetch_add(1, Ordering::Relaxed);
+                        }
                         if !keep_requirements {
                             analysis.requirements = Vec::new();
                         }
                         BatchCheckEntry {
-                            path: cand.path.display().to_string(),
+                            path: label,
                             analysis,
                             evaluation,
                         }
@@ -880,6 +928,15 @@ fn run(args: &[String]) -> Result<u8> {
                         collected.excluded,
                         recursive,
                     ));
+                }
+                if let Some(baseline) = &policy.exports_baseline {
+                    if matched_baseline_count.load(Ordering::Relaxed) == 0 {
+                        return Err(BincompatError::InvalidArgument(format!(
+                            "no checked binary matched any entry in exports baseline '{}' (expected SONAME or filename match; baseline contains: {})",
+                            baseline.source,
+                            baseline.describe_entries()
+                        )));
+                    }
                 }
                 let all_passed = entries.iter().all(|e| e.evaluation.passed);
                 (entries, skipped_non_elf, collected.excluded, all_passed)
@@ -1653,11 +1710,10 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
-                if format == OutputFormat::Sarif {
-                    return Err(BincompatError::InvalidArgument(
-                        "targets does not support --format sarif (expected text, json, markdown, github, or html)"
-                            .to_string(),
-                    ));
+                if matches!(format, OutputFormat::Sarif | OutputFormat::Junit) {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "targets does not support --format {raw} (expected text, json, markdown, github, or html)"
+                    )));
                 }
             }
             "-o" | "--out" => {
@@ -2023,6 +2079,7 @@ struct CliPolicyOverrides {
     require_pac: bool,
     max_x86_isa: Option<u8>,
     require_hardening: bool,
+    exports_baseline: Option<PathBuf>,
 }
 
 fn parse_check_args(args: &[String]) -> Result<Command> {
@@ -2203,6 +2260,11 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 cli.require_hardening = true;
             }
+            "--exports-baseline" => {
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--exports-baseline", inline, "path")?;
+                cli.exports_baseline = Some(PathBuf::from(raw));
+            }
             "--tree" => {
                 reject_inline_value(flag, inline)?;
                 tree = true;
@@ -2280,12 +2342,17 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     // Precedence: config target -> config overrides -> CLI --target -> CLI explicit overrides.
     let mut policy = Policy::default();
     let mut excludes: Vec<String> = Vec::new();
+    let mut cfg_exports_baseline: Option<PathBuf> = None;
     if let Some(cfg_path) = config_path {
         let cfg = load_policy_config(&cfg_path)?;
         excludes.extend(cfg.exclude.iter().cloned());
+        cfg_exports_baseline = cfg.resolve_exports_baseline_path(&cfg_path);
         cfg.apply_to_policy(&mut policy, cli.targets.is_empty())?;
     }
     excludes.extend(cli.excludes);
+    if let Some(baseline_path) = cli.exports_baseline.or(cfg_exports_baseline) {
+        policy.exports_baseline = Some(ExportsBaseline::load(&baseline_path)?);
+    }
 
     if !cli.targets.is_empty() {
         let mut cli_target_policy = Policy::default();
@@ -2387,13 +2454,13 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     }
     if policy.is_empty() && !(tree && fail_on_missing) {
         return Err(BincompatError::InvalidArgument(
-            "check requires at least one constraint (--config, --target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, --require-cet, --require-bti, --require-pac, --max-x86-isa, --require-hardening, or --tree --fail-on-missing)"
+            "check requires at least one constraint (--config, --target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, --require-cet, --require-bti, --require-pac, --max-x86-isa, --require-hardening, --exports-baseline, or --tree --fail-on-missing)"
                 .to_string(),
         ));
     }
     Ok(Command::Check {
         paths,
-        policy,
+        policy: Box::new(policy),
         format,
         out,
         quiet,
@@ -2925,6 +2992,7 @@ mod tests {
             &["diff", "--ignore-interp=1", "a", "b"],
             &["diff", "--ignore-hardening=true", "a", "b"],
             &["targets", "--format=sarif"],
+            &["targets", "--format=junit"],
             &["targets", "unexpected-arg"],
             &["completions"],
             &["completions", "nushell"],
@@ -2936,6 +3004,10 @@ mod tests {
             &["check", "--tree=true", "--target=rhel-8", "app"],
             &["check", "--tree", "--max-depth=0", "--target=rhel-8", "app"],
             &["check", "--tree", "app"],
+            &["check", "--exports-baseline=", "app"],
+            &["tree", "--format=junit", "a.elf"],
+            &["exports", "--format=junit", "lib.so"],
+            &["explain", "--format=junit", "BC001"],
             &["explain"],
             &["explain", "--list", "BC001"],
             &["explain", "BC001", "BC002"],

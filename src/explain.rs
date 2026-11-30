@@ -328,6 +328,7 @@ fn format_name(format: OutputFormat) -> &'static str {
         OutputFormat::Sarif => "sarif",
         OutputFormat::Github => "github",
         OutputFormat::Html => "html",
+        OutputFormat::Junit => "junit",
     }
 }
 

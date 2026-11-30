@@ -136,7 +136,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\"");
     let _ = writeln!(
         out,
-        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (or \\fBmd\\fR), \\fBsarif\\fR, \\fBgithub\\fR, or \\fBhtml\\fR (self-contained dark/light zero-JS HTML report)."
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (or \\fBmd\\fR), \\fBsarif\\fR, \\fBgithub\\fR, \\fBhtml\\fR (self-contained dark/light zero-JS HTML report), or \\fBjunit\\fR (JUnit XML 1.0 test report)."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-o \", \" \\-\\-out \" \" \\fIFILE\\fR");
@@ -279,6 +279,12 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "Enable PIE, full RELRO, NX stack, and stack canary checks."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-exports\\-baseline \" FILE\"");
+    let _ = writeln!(
+        out,
+        "Compare shared-library exported symbols and DT_VERDEF version definitions against a saved \\fBexports\\fR or \\fBscan\\fR JSON snapshot, enforcing BC201\\-BC203 alongside portability and hardening checks (matches by SONAME first, then filename basename)."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".B \\-\\-tree");
@@ -582,9 +588,12 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".TP");
     let _ = writeln!(
         out,
-        ".BR target \", \" max_glibc \", \" max_glibcxx \", \" max_cxxabi \", \" max_x86_isa"
+        ".BR target \", \" max_glibc \", \" max_glibcxx \", \" max_cxxabi \", \" max_x86_isa \", \" exports_baseline"
     );
-    let _ = writeln!(out, "String baseline target and version/ISA ceilings.");
+    let _ = writeln!(
+        out,
+        "String baseline target, version/ISA ceilings, and optional path to a JSON exports ABI baseline."
+    );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(
         out,
@@ -803,6 +812,7 @@ mod tests {
             "allow_symbols",
             "ignore_weak_symbols",
             "exclude",
+            "exports_baseline",
             "require_cet",
             "require_bti",
             "require_pac",

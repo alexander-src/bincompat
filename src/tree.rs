@@ -477,6 +477,7 @@ struct CachedLibrary {
 struct ResolverState<'a> {
     options: &'a TreeOptions,
     include_attributed_symbols: bool,
+    include_exports: bool,
     root_arch: Elf64Arch,
     lib_token: &'static str,
     env_paths: Vec<PathBuf>,
@@ -680,7 +681,7 @@ impl<'a> ResolverState<'a> {
                     &resolved_path,
                     AnalyzeOptions {
                         include_attributed_symbols: self.include_attributed_symbols,
-                        include_exports: false,
+                        include_exports: self.include_exports,
                     },
                 )?;
                 let meta = (
@@ -806,7 +807,7 @@ impl<'a> ResolverState<'a> {
 /// Statically resolves the ELF64 `DT_NEEDED` dependency tree for `root_path` without
 /// executing the binary or invoking any dynamic linker.
 pub fn resolve_dependency_tree(root_path: &Path, options: &TreeOptions) -> Result<DependencyTree> {
-    resolve_dependency_tree_inner(root_path, options, false).map(|(tree, _)| tree)
+    resolve_dependency_tree_inner(root_path, options, false, false).map(|(tree, _)| tree)
 }
 
 /// Resolves `root_path` and every unique transitive `DT_NEEDED` shared library, then
@@ -835,31 +836,43 @@ pub fn check_dependency_trees(
     fail_on_missing: bool,
     fail_fast: bool,
 ) -> Result<TreeCheckReport> {
+    let include_exports = policy.exports_baseline.is_some();
     let mut seen_keys: BTreeSet<PathBuf> = BTreeSet::new();
     let mut missing_set: BTreeSet<String> = BTreeSet::new();
     let mut entries: Vec<BatchCheckEntry> = Vec::new();
     let mut cycle_count = 0usize;
     let mut depth_limited_count = 0usize;
     let mut any_failed = false;
+    let mut matched_baseline_any = false;
+    let mut stopped_early = false;
 
     'outer: for root in roots {
-        let (tree, resolved) = resolve_dependency_tree_inner(root, options, true)?;
+        let (tree, resolved) = resolve_dependency_tree_inner(root, options, true, include_exports)?;
         cycle_count += tree.summary.cycle_count;
         depth_limited_count += tree.summary.depth_limited_count;
         missing_set.extend(tree.summary.missing_libraries);
 
         let root_key = canonical_key(root);
         if seen_keys.insert(root_key) {
-            let evaluation = policy.evaluate(&tree.root_analysis);
+            let path_label = root.display().to_string();
+            let (evaluation, matched) = policy.evaluate_with_path(
+                Some(&path_label),
+                &tree.root_analysis,
+                roots.len() == 1 && resolved.is_empty(),
+            );
+            if matched {
+                matched_baseline_any = true;
+            }
             if !evaluation.passed {
                 any_failed = true;
             }
             entries.push(BatchCheckEntry {
-                path: root.display().to_string(),
+                path: path_label,
                 analysis: tree.root_analysis,
                 evaluation,
             });
             if fail_fast && any_failed {
+                stopped_early = true;
                 break 'outer;
             }
         }
@@ -868,22 +881,39 @@ pub fn check_dependency_trees(
             if !seen_keys.insert(key) {
                 continue;
             }
-            let evaluation = policy.evaluate(&analysis);
+            let path_label = strip_windows_verbatim_path(&path).display().to_string();
+            let (evaluation, matched) =
+                policy.evaluate_with_path(Some(&path_label), &analysis, false);
+            if matched {
+                matched_baseline_any = true;
+            }
             if !evaluation.passed {
                 any_failed = true;
             }
             entries.push(BatchCheckEntry {
-                path: strip_windows_verbatim_path(&path).display().to_string(),
+                path: path_label,
                 analysis,
                 evaluation,
             });
             if fail_fast && any_failed {
+                stopped_early = true;
                 break 'outer;
             }
         }
 
         if fail_fast && fail_on_missing && !missing_set.is_empty() {
+            stopped_early = true;
             break 'outer;
+        }
+    }
+
+    if let Some(baseline) = &policy.exports_baseline {
+        if !matched_baseline_any && !stopped_early {
+            return Err(BincompatError::InvalidArgument(format!(
+                "no binary in the checked dependency tree matched any entry in exports baseline '{}' (expected SONAME or filename match; baseline contains: {})",
+                baseline.source,
+                baseline.describe_entries()
+            )));
         }
     }
 
@@ -905,12 +935,13 @@ fn resolve_dependency_tree_inner(
     root_path: &Path,
     options: &TreeOptions,
     include_attributed_symbols: bool,
+    include_exports: bool,
 ) -> Result<(DependencyTree, ResolvedAnalysisList)> {
     let root_analysis = analyze_file_with_options(
         root_path,
         AnalyzeOptions {
             include_attributed_symbols,
-            include_exports: false,
+            include_exports,
         },
     )?;
     let root_arch = probe_elf64_arch(root_path).ok_or_else(|| {
@@ -947,6 +978,7 @@ fn resolve_dependency_tree_inner(
     let mut state = ResolverState {
         options,
         include_attributed_symbols,
+        include_exports,
         root_arch,
         lib_token,
         env_paths,
@@ -1074,6 +1106,10 @@ pub fn render_tree(format: OutputFormat, tree: &DependencyTree) -> Result<String
         )),
         OutputFormat::Github => Err(BincompatError::InvalidArgument(
             "tree does not support --format github (expected text, json, markdown, or html)"
+                .to_string(),
+        )),
+        OutputFormat::Junit => Err(BincompatError::InvalidArgument(
+            "tree does not support --format junit (expected text, json, markdown, or html)"
                 .to_string(),
         )),
     }
