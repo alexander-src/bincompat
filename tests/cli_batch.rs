@@ -531,7 +531,7 @@ fn recursive_and_flat_batch_scan_and_check_across_all_five_formats() {
     assert_valid_json(&check_json_str);
     assert!(check_json_str.contains("\"passed\": false"));
     assert!(check_json_str.contains(
-        "\"summary\": {\"scanned\": 4, \"passed\": 2, \"failed\": 2, \"skipped_non_elf\": 4}"
+        "\"summary\": {\"scanned\": 4, \"passed\": 2, \"failed\": 2, \"skipped_non_elf\": 4, \"excluded\": 0, \"suppressed_symbols\": 0}"
     ));
     assert!(check_json_str.contains("\"rule_id\": \"BC001\""));
     assert!(check_json_str.contains("\"rule_id\": \"BC002\""));
@@ -731,6 +731,309 @@ fn batch_fail_fast_quiet_exit_codes_and_single_file_backwards_compat() {
     let check_help_str = String::from_utf8(check_help.stdout).unwrap();
     assert!(check_help_str.contains("--recursive"));
     assert!(check_help_str.contains("--fail-fast"));
+    assert!(check_help_str.contains("--exclude"));
+    assert!(check_help_str.contains("--allow-symbol"));
+    assert!(check_help_str.contains("--ignore-weak-symbols"));
+
+    let _ = fs::remove_dir_all(&root);
+}
+
+fn build_weak_glibc_elf(glibc_tag: &str, sym_name: &str, is_weak: bool) -> Vec<u8> {
+    let mut dynstr = StrTab::new();
+    let s_libc = dynstr.push("libc.so.6");
+    let s_tag = dynstr.push(glibc_tag);
+    let s_sym = dynstr.push(sym_name);
+
+    let mut dynamic = Vec::new();
+    put_i64(&mut dynamic, 1);
+    put_u64(&mut dynamic, u64::from(s_libc));
+    put_i64(&mut dynamic, 0x6fff_fffb);
+    put_u64(&mut dynamic, 0x0800_0001);
+    put_i64(&mut dynamic, 0);
+    put_u64(&mut dynamic, 0);
+
+    let mut dynsym = Vec::new();
+    let mut versym = Vec::new();
+    dynsym.extend_from_slice(&[0u8; 24]);
+    put_u16(&mut versym, 0);
+    let bind: u8 = if is_weak { 2 } else { 1 };
+    put_u32(&mut dynsym, s_sym);
+    dynsym.push((bind << 4) | 2);
+    dynsym.push(0);
+    put_u16(&mut dynsym, 0);
+    put_u64(&mut dynsym, 0);
+    put_u64(&mut dynsym, 0);
+    put_u16(&mut versym, 2);
+
+    let mut verneed = Vec::new();
+    put_u16(&mut verneed, 1);
+    put_u16(&mut verneed, 1);
+    put_u32(&mut verneed, s_libc);
+    put_u32(&mut verneed, 16);
+    put_u32(&mut verneed, 0);
+    put_u32(&mut verneed, 0);
+    put_u16(&mut verneed, 0);
+    put_u16(&mut verneed, 2);
+    put_u32(&mut verneed, s_tag);
+    put_u32(&mut verneed, 0);
+
+    let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+    let mut elf = vec![0u8; 64 + 3 * 56];
+    let interp_off = elf.len() as u64;
+    elf.extend_from_slice(interp);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynstr_off = elf.len() as u64;
+    elf.extend_from_slice(&dynstr.bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynamic_off = elf.len() as u64;
+    elf.extend_from_slice(&dynamic);
+    let dynsym_off = elf.len() as u64;
+    elf.extend_from_slice(&dynsym);
+    let versym_off = elf.len() as u64;
+    elf.extend_from_slice(&versym);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let verneed_off = elf.len() as u64;
+    elf.extend_from_slice(&verneed);
+
+    let shoff = elf.len() as u64;
+    push_shdr(&mut elf, 0, 0, 0, 0, 0);
+    push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+    push_shdr(&mut elf, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+    push_shdr(&mut elf, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+    push_shdr(&mut elf, 0x6fff_ffff, versym_off, versym.len() as u64, 3, 2);
+    push_shdr(
+        &mut elf,
+        0x6fff_fffe,
+        verneed_off,
+        verneed.len() as u64,
+        1,
+        0,
+    );
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3);
+    put_u16(&mut ehdr, 62);
+    put_u32(&mut ehdr, 1);
+    put_u64(&mut ehdr, 0x1000);
+    put_u64(&mut ehdr, 64);
+    put_u64(&mut ehdr, shoff);
+    put_u32(&mut ehdr, 0);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 56);
+    put_u16(&mut ehdr, 3);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 6);
+    put_u16(&mut ehdr, 0);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    let mut write_phdr = |slot: usize, p_type: u32, p_flags: u32, off: u64, filesz: u64| {
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, p_type);
+        put_u32(&mut ph, p_flags);
+        put_u64(&mut ph, off);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, filesz);
+        put_u64(&mut ph, filesz);
+        put_u64(&mut ph, 8);
+        let start = 64 + slot * 56;
+        elf[start..start + 56].copy_from_slice(&ph);
+    };
+    write_phdr(0, 3, 4, interp_off, interp.len() as u64);
+    write_phdr(1, 0x6474_e552, 4, 0, 0);
+    write_phdr(2, 0x6474_e551, 6, 0, 0);
+    elf
+}
+
+#[test]
+fn batch_walk_excludes_and_suppressions_across_all_five_formats() {
+    let root = std::env::temp_dir().join(format!(
+        "bincompat_batch_excludes_supp_{}",
+        std::process::id()
+    ));
+    let _ = fs::remove_dir_all(&root);
+    let tests_dir = root.join("tests");
+    let build_out = root.join("pkg").join("build").join("out");
+    let keep_bin = root.join("pkg").join("bin");
+    fs::create_dir_all(&tests_dir).unwrap();
+    fs::create_dir_all(&build_out).unwrap();
+    fs::create_dir_all(&keep_bin).unwrap();
+
+    let good = build_elf(FixtureOpts {
+        e_type: 3,
+        glibc_tag: "GLIBC_2.28",
+        glibc_sym: "fcntl64",
+        dt_relr: false,
+        textrel: false,
+    });
+    let bad = build_elf(FixtureOpts {
+        e_type: 3,
+        glibc_tag: "GLIBC_2.38",
+        glibc_sym: "__isoc23_strtol",
+        dt_relr: false,
+        textrel: false,
+    });
+    let weak_236 = build_weak_glibc_elf("GLIBC_2.36", "arc4random", true);
+
+    fs::write(root.join("app.elf"), &good).unwrap();
+    fs::write(root.join("app.debug"), &bad).unwrap();
+    fs::write(tests_dir.join("unit.elf"), &bad).unwrap();
+    fs::write(build_out.join("temp.elf"), &bad).unwrap();
+    fs::write(keep_bin.join("weak_only.elf"), &weak_236).unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    // 1. Recursive scan with --exclude globs (*.debug, tests/*, **/build/**)
+    for (fmt, expected_snippets) in [
+        (
+            "text",
+            &[
+                "excluded: 3",
+                "Summary: scanned=2, skipped=0, excluded=3",
+                "app.elf",
+                "weak_only.elf",
+            ][..],
+        ),
+        (
+            "json",
+            &[
+                "\"scanned\": 2, \"skipped_non_elf\": 0, \"excluded\": 3",
+                "app.elf",
+                "weak_only.elf",
+            ][..],
+        ),
+        (
+            "markdown",
+            &[
+                "Summary: 2 scanned, 0 skipped non-ELF, 3 excluded.",
+                "app.elf",
+                "weak_only.elf",
+            ][..],
+        ),
+        (
+            "sarif",
+            &[
+                "\"scanned\": 2, \"skippedNonElf\": 0, \"excluded\": 3",
+                "app.elf",
+                "weak_only.elf",
+            ][..],
+        ),
+        ("github", &["app.elf", "weak_only.elf"][..]),
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "scan",
+                "-r",
+                "--exclude=*.debug",
+                "--exclude",
+                "tests/*",
+                "--exclude=**/build/**",
+                &format!("--format={fmt}"),
+            ])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "scan {fmt} failed");
+        let text = String::from_utf8(out.stdout).unwrap();
+        if matches!(fmt, "json" | "sarif") {
+            assert_valid_json(&text);
+        }
+        for needle in expected_snippets {
+            assert!(
+                text.contains(needle),
+                "scan {fmt} missing {needle:?}:\n{text}"
+            );
+        }
+        assert!(!text.contains("app.debug"));
+        assert!(!text.contains("unit.elf"));
+        assert!(!text.contains("temp.elf"));
+    }
+
+    // 2. Recursive check with --exclude + --ignore-weak-symbols passes across all 5 formats
+    for (fmt, expected_snippets) in [
+        (
+            "text",
+            &[
+                "Suppressed Symbols (1):",
+                "arc4random@GLIBC_2.36",
+                "Policy Status: PASS (scanned: 2, passed: 2, failed: 0, skipped: 0, excluded: 3, suppressed: 1)",
+            ][..],
+        ),
+        (
+            "json",
+            &[
+                "\"passed\": true",
+                "\"summary\": {\"scanned\": 2, \"passed\": 2, \"failed\": 0, \"skipped_non_elf\": 0, \"excluded\": 3, \"suppressed_symbols\": 1}",
+                "\"suppressed_symbols\": [\"arc4random@GLIBC_2.36\"]",
+            ][..],
+        ),
+        (
+            "markdown",
+            &[
+                "## bincompat check: PASS (2/2 passed)",
+                "### Suppressed Symbols",
+                "`arc4random@GLIBC_2.36`",
+                "Summary: 2 scanned, 2 passed, 0 failed, 0 skipped non-ELF, 3 excluded, 1 suppressed symbol(s).",
+            ][..],
+        ),
+        (
+            "sarif",
+            &[
+                "\"results\": []",
+                "\"scanned\": 2, \"passed\": 2, \"failed\": 0, \"skippedNonElf\": 0, \"excluded\": 3, \"suppressedSymbols\": 1",
+            ][..],
+        ),
+        (
+            "github",
+            &[
+                "::notice title=bincompat check PASS::PASS: 2/2 binaries passed policy checks (skipped 0 non-ELF, excluded 3, suppressed 1 symbol(s))",
+            ][..],
+        ),
+    ] {
+        let out = Command::new(bin)
+            .args([
+                "check",
+                "-r",
+                "--target=rhel-8",
+                "--ignore-weak-symbols",
+                "--exclude=*.debug",
+                "--exclude",
+                "tests/*",
+                "--exclude=**/build/**",
+                &format!("--format={fmt}"),
+            ])
+            .arg(&root)
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0), "check {fmt} failed");
+        let text = String::from_utf8(out.stdout).unwrap();
+        if matches!(fmt, "json" | "sarif") {
+            assert_valid_json(&text);
+        }
+        for needle in expected_snippets {
+            assert!(
+                text.contains(needle),
+                "check {fmt} missing {needle:?}:\n{text}"
+            );
+        }
+    }
+
+    // 3. Excluding everything yields exit code 2 mentioning excluded count
+    let all_excluded = Command::new(bin)
+        .args(["scan", "-r", "--exclude=*"])
+        .arg(&root)
+        .output()
+        .unwrap();
+    assert_eq!(all_excluded.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&all_excluded.stderr).contains("excluded "));
 
     let _ = fs::remove_dir_all(&root);
 }

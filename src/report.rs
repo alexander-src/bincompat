@@ -52,6 +52,14 @@ pub struct BatchCheckEntry {
     pub evaluation: PolicyEvaluation,
 }
 
+/// Options controlling batch `scan` and `check` report rendering.
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct BatchReportOptions {
+    pub skipped_non_elf: usize,
+    pub excluded: usize,
+    pub all_symbols: bool,
+}
+
 /// Renders `bincompat scan` output in the requested format.
 pub fn render_scan(format: OutputFormat, path_label: &str, analysis: &BinaryAnalysis) -> String {
     render_scan_with_options(format, path_label, analysis, false)
@@ -152,11 +160,42 @@ pub fn render_batch_scan_with_options(
     skipped_non_elf: usize,
     all_symbols: bool,
 ) -> String {
+    render_batch_scan_with_report_options(
+        format,
+        entries,
+        BatchReportOptions {
+            skipped_non_elf,
+            excluded: 0,
+            all_symbols,
+        },
+    )
+}
+
+/// Renders batch `bincompat scan` output with full discovery and formatting options.
+pub fn render_batch_scan_with_report_options(
+    format: OutputFormat,
+    entries: &[BatchScanEntry],
+    options: BatchReportOptions,
+) -> String {
     match format {
-        OutputFormat::Text => render_batch_scan_text(entries, skipped_non_elf, all_symbols),
-        OutputFormat::Json => render_batch_scan_json(entries, skipped_non_elf),
-        OutputFormat::Markdown => render_batch_scan_markdown(entries, skipped_non_elf, all_symbols),
-        OutputFormat::Sarif => render_batch_scan_sarif(entries, skipped_non_elf),
+        OutputFormat::Text => render_batch_scan_text(
+            entries,
+            options.skipped_non_elf,
+            options.excluded,
+            options.all_symbols,
+        ),
+        OutputFormat::Json => {
+            render_batch_scan_json(entries, options.skipped_non_elf, options.excluded)
+        }
+        OutputFormat::Markdown => render_batch_scan_markdown(
+            entries,
+            options.skipped_non_elf,
+            options.excluded,
+            options.all_symbols,
+        ),
+        OutputFormat::Sarif => {
+            render_batch_scan_sarif(entries, options.skipped_non_elf, options.excluded)
+        }
         OutputFormat::Github => render_batch_scan_github(entries),
     }
 }
@@ -179,23 +218,64 @@ pub fn render_batch_check_with_options(
     skipped_non_elf: usize,
     all_symbols: bool,
 ) -> String {
-    let symbol_limit = if all_symbols {
+    render_batch_check_with_report_options(
+        format,
+        entries,
+        policy,
+        BatchReportOptions {
+            skipped_non_elf,
+            excluded: 0,
+            all_symbols,
+        },
+    )
+}
+
+/// Renders batch `bincompat check` output with full discovery and formatting options.
+pub fn render_batch_check_with_report_options(
+    format: OutputFormat,
+    entries: &[BatchCheckEntry],
+    policy: &Policy,
+    options: BatchReportOptions,
+) -> String {
+    let symbol_limit = if options.all_symbols {
         usize::MAX
     } else {
         SAMPLE_SYMBOL_LIMIT
     };
     match format {
-        OutputFormat::Text => {
-            render_batch_check_text(entries, policy, skipped_non_elf, symbol_limit)
-        }
-        OutputFormat::Json => {
-            render_batch_check_json(entries, policy, skipped_non_elf, symbol_limit)
-        }
-        OutputFormat::Markdown => {
-            render_batch_check_markdown(entries, policy, skipped_non_elf, symbol_limit)
-        }
-        OutputFormat::Sarif => render_batch_check_sarif(entries, skipped_non_elf, symbol_limit),
-        OutputFormat::Github => render_batch_check_github(entries, skipped_non_elf, symbol_limit),
+        OutputFormat::Text => render_batch_check_text(
+            entries,
+            policy,
+            options.skipped_non_elf,
+            options.excluded,
+            symbol_limit,
+        ),
+        OutputFormat::Json => render_batch_check_json(
+            entries,
+            policy,
+            options.skipped_non_elf,
+            options.excluded,
+            symbol_limit,
+        ),
+        OutputFormat::Markdown => render_batch_check_markdown(
+            entries,
+            policy,
+            options.skipped_non_elf,
+            options.excluded,
+            symbol_limit,
+        ),
+        OutputFormat::Sarif => render_batch_check_sarif(
+            entries,
+            options.skipped_non_elf,
+            options.excluded,
+            symbol_limit,
+        ),
+        OutputFormat::Github => render_batch_check_github(
+            entries,
+            options.skipped_non_elf,
+            options.excluded,
+            symbol_limit,
+        ),
     }
 }
 
@@ -503,20 +583,40 @@ fn render_check_text_with_limit(
         rules.join(", ")
     };
 
+    let suppressed_suffix = if eval.suppressed_symbols.is_empty() {
+        String::new()
+    } else {
+        format!(", suppressed: {}", eval.suppressed_symbols.len())
+    };
+
     if eval.passed {
-        let _ = writeln!(out, "Policy Status: PASS (rules: {rules_str})");
-        return out;
+        let _ = writeln!(
+            out,
+            "Policy Status: PASS (rules: {rules_str}{suppressed_suffix})"
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "Policy Status: FAIL (rules: {rules_str}, violations: {}{suppressed_suffix})",
+            eval.violations.len()
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Violations:");
+        for violation in &eval.violations {
+            write_violation_text(&mut out, violation);
+        }
     }
 
-    let _ = writeln!(
-        out,
-        "Policy Status: FAIL (rules: {rules_str}, violations: {})",
-        eval.violations.len()
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "Violations:");
-    for violation in &eval.violations {
-        write_violation_text(&mut out, violation);
+    if !eval.suppressed_symbols.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "Suppressed Symbols ({}):",
+            eval.suppressed_symbols.len()
+        );
+        for sym in &eval.suppressed_symbols {
+            let _ = writeln!(out, "  - {sym}");
+        }
     }
 
     out
@@ -975,22 +1075,34 @@ fn render_check_markdown_with_limit(
         let _ = writeln!(out, "### Policy Status: PASS");
         let _ = writeln!(out);
         let _ = writeln!(out, "Rules: {rules_str}");
-        return out;
+    } else {
+        let _ = writeln!(
+            out,
+            "### Policy Status: FAIL ({} violation(s))",
+            eval.violations.len()
+        );
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Rules: {rules_str}");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "| Rule | Detail |");
+        let _ = writeln!(out, "| --- | --- |");
+        for violation in &eval.violations {
+            let (rule_id, msg) = violation_summary_with_limit(violation, symbol_limit);
+            let _ = writeln!(out, "| `{rule_id}` | {} |", md_escape(&msg));
+        }
     }
 
-    let _ = writeln!(
-        out,
-        "### Policy Status: FAIL ({} violation(s))",
-        eval.violations.len()
-    );
-    let _ = writeln!(out);
-    let _ = writeln!(out, "Rules: {rules_str}");
-    let _ = writeln!(out);
-    let _ = writeln!(out, "| Rule | Detail |");
-    let _ = writeln!(out, "| --- | --- |");
-    for violation in &eval.violations {
-        let (rule_id, msg) = violation_summary_with_limit(violation, symbol_limit);
-        let _ = writeln!(out, "| `{rule_id}` | {} |", md_escape(&msg));
+    if !eval.suppressed_symbols.is_empty() {
+        let _ = writeln!(out);
+        let _ = writeln!(
+            out,
+            "### Suppressed Symbols ({})",
+            eval.suppressed_symbols.len()
+        );
+        let _ = writeln!(out);
+        for sym in &eval.suppressed_symbols {
+            let _ = writeln!(out, "- {}", md_code(sym));
+        }
     }
     out
 }
@@ -1118,6 +1230,13 @@ fn render_check_json_with_limit(
         }
         out.push_str("  ],\n");
     }
+    push_json_str_array_field(
+        &mut out,
+        2,
+        "suppressed_symbols",
+        &eval.suppressed_symbols,
+        true,
+    );
 
     push_json_analysis_fields(&mut out, 2, analysis, &matrix, false);
     out.push_str("}\n");
@@ -1898,7 +2017,13 @@ fn render_check_sarif_with_limit(
         .iter()
         .map(|v| violation_summary_with_limit(v, symbol_limit))
         .collect();
-    render_sarif_envelope(path_label, CHECK_SARIF_RULES, &items, None)
+    render_sarif_envelope(
+        path_label,
+        CHECK_SARIF_RULES,
+        &items,
+        None,
+        &eval.suppressed_symbols,
+    )
 }
 
 fn render_diff_sarif(baseline_label: &str, candidate_label: &str, diff: &BinaryDiff) -> String {
@@ -1909,6 +2034,7 @@ fn render_diff_sarif(baseline_label: &str, candidate_label: &str, diff: &BinaryD
         DIFF_SARIF_RULES,
         &items,
         Some(baseline_label),
+        &[],
     )
 }
 
@@ -1917,6 +2043,7 @@ fn render_sarif_envelope(
     rules: &[SarifRule],
     results: &[(&'static str, String)],
     baseline_label: Option<&str>,
+    suppressed_symbols: &[String],
 ) -> String {
     let normalized_uri = normalize_sarif_uri(artifact_uri);
     let mut out = String::new();
@@ -1927,7 +2054,8 @@ fn render_sarif_envelope(
     out.push_str("    {\n");
     push_sarif_tool(&mut out, 6, rules);
     out.push_str("      \"invocations\": [{\"executionSuccessful\": true}],\n");
-    let results_comma = if baseline_label.is_some() { "," } else { "" };
+    let has_props = baseline_label.is_some() || !suppressed_symbols.is_empty();
+    let results_comma = if has_props { "," } else { "" };
     out.push_str("      \"results\": [");
     if results.is_empty() {
         let _ = writeln!(out, "]{results_comma}");
@@ -1957,6 +2085,16 @@ fn render_sarif_envelope(
             json_str(baseline),
             json_str(&baseline_uri),
             json_str(artifact_uri)
+        );
+    } else if !suppressed_symbols.is_empty() {
+        let body = suppressed_symbols
+            .iter()
+            .map(|s| json_str(s))
+            .collect::<Vec<_>>()
+            .join(", ");
+        let _ = writeln!(
+            out,
+            "      \"properties\": {{\"command\": \"check\", \"suppressedSymbols\": [{body}]}}"
         );
     }
     out.push_str("    }\n");
@@ -2049,11 +2187,18 @@ fn render_check_github_with_limit(
     let mut out = String::new();
     let file_prop = github_escape_property(path_label);
     if eval.passed {
+        let supp_suffix = if eval.suppressed_symbols.is_empty() {
+            String::new()
+        } else {
+            format!(", {} suppressed symbol(s)", eval.suppressed_symbols.len())
+        };
         let _ = writeln!(
             out,
             "::notice file={file_prop},title={}::{}",
             github_escape_property("bincompat check PASS"),
-            github_escape_data(&format!("PASS ({path_label}): 0 policy violations"))
+            github_escape_data(&format!(
+                "PASS ({path_label}): 0 policy violations{supp_suffix}"
+            ))
         );
         return out;
     }
@@ -2130,12 +2275,18 @@ fn hardening_short(analysis: &BinaryAnalysis) -> String {
 fn render_batch_scan_text(
     entries: &[BatchScanEntry],
     skipped_non_elf: usize,
+    excluded: usize,
     all_symbols: bool,
 ) -> String {
     let mut out = String::new();
+    let excl_header = if excluded > 0 {
+        format!(", excluded: {excluded}")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "bincompat scan (batch: {} binary/binaries, skipped non-ELF: {skipped_non_elf})",
+        "bincompat scan (batch: {} binary/binaries, skipped non-ELF: {skipped_non_elf}{excl_header})",
         entries.len()
     );
 
@@ -2223,9 +2374,14 @@ fn render_batch_scan_text(
     }
 
     let _ = writeln!(out);
+    let excl_summary = if excluded > 0 {
+        format!(", excluded={excluded}")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "Summary: scanned={}, skipped={skipped_non_elf}",
+        "Summary: scanned={}, skipped={skipped_non_elf}{excl_summary}",
         entries.len()
     );
     out
@@ -2235,11 +2391,16 @@ fn render_batch_check_text(
     entries: &[BatchCheckEntry],
     policy: &Policy,
     skipped_non_elf: usize,
+    excluded: usize,
     symbol_limit: usize,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
     let failed = scanned - passed;
+    let total_suppressed: usize = entries
+        .iter()
+        .map(|e| e.evaluation.suppressed_symbols.len())
+        .sum();
     let rules = policy_rule_labels(policy);
     let rules_str = if rules.is_empty() {
         "(none)".to_string()
@@ -2311,16 +2472,46 @@ fn render_batch_check_text(
         }
     }
 
+    if total_suppressed > 0 {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "Suppressed Symbols ({total_suppressed}):");
+        for entry in entries {
+            if entry.evaluation.suppressed_symbols.is_empty() {
+                continue;
+            }
+            let _ = writeln!(
+                out,
+                "  {}: {}",
+                entry.path,
+                entry.evaluation.suppressed_symbols.join(", ")
+            );
+        }
+    }
+
     let _ = writeln!(out);
     let overall = if failed == 0 { "PASS" } else { "FAIL" };
+    let excl_part = if excluded > 0 {
+        format!(", excluded: {excluded}")
+    } else {
+        String::new()
+    };
+    let supp_part = if total_suppressed > 0 {
+        format!(", suppressed: {total_suppressed}")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "Policy Status: {overall} (scanned: {scanned}, passed: {passed}, failed: {failed}, skipped: {skipped_non_elf})"
+        "Policy Status: {overall} (scanned: {scanned}, passed: {passed}, failed: {failed}, skipped: {skipped_non_elf}{excl_part}{supp_part})"
     );
     out
 }
 
-fn render_batch_scan_json(entries: &[BatchScanEntry], skipped_non_elf: usize) -> String {
+fn render_batch_scan_json(
+    entries: &[BatchScanEntry],
+    skipped_non_elf: usize,
+    excluded: usize,
+) -> String {
     let mut out = String::new();
     out.push_str("{\n");
     push_json_kv_str(&mut out, 2, "schema_version", "1", true);
@@ -2328,7 +2519,7 @@ fn render_batch_scan_json(entries: &[BatchScanEntry], skipped_non_elf: usize) ->
     push_json_kv_str(&mut out, 2, "command", "scan", true);
     let _ = writeln!(
         out,
-        "  \"summary\": {{\"scanned\": {}, \"skipped_non_elf\": {skipped_non_elf}}},",
+        "  \"summary\": {{\"scanned\": {}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}}},",
         entries.len()
     );
     out.push_str("  \"results\": [");
@@ -2354,11 +2545,16 @@ fn render_batch_check_json(
     entries: &[BatchCheckEntry],
     policy: &Policy,
     skipped_non_elf: usize,
+    excluded: usize,
     symbol_limit: usize,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
     let failed = scanned - passed;
+    let total_suppressed: usize = entries
+        .iter()
+        .map(|e| e.evaluation.suppressed_symbols.len())
+        .sum();
     let rules = policy_rule_labels(policy);
 
     let mut out = String::new();
@@ -2370,7 +2566,7 @@ fn render_batch_check_json(
     push_json_str_array_field(&mut out, 2, "rules", &rules, true);
     let _ = writeln!(
         out,
-        "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skipped_non_elf\": {skipped_non_elf}}},"
+        "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}}},"
     );
     out.push_str("  \"results\": [");
     if entries.is_empty() {
@@ -2398,6 +2594,13 @@ fn render_batch_check_json(
                 }
                 out.push_str("      ],\n");
             }
+            push_json_str_array_field(
+                &mut out,
+                6,
+                "suppressed_symbols",
+                &entry.evaluation.suppressed_symbols,
+                true,
+            );
             push_json_analysis_fields(&mut out, 6, &entry.analysis, &matrix, false);
             let _ = writeln!(out, "    }}{comma}");
         }
@@ -2410,6 +2613,7 @@ fn render_batch_check_json(
 fn render_batch_scan_markdown(
     entries: &[BatchScanEntry],
     skipped_non_elf: usize,
+    excluded: usize,
     all_symbols: bool,
 ) -> String {
     let mut out = String::new();
@@ -2468,9 +2672,14 @@ fn render_batch_scan_markdown(
         }
     }
     let _ = writeln!(out);
+    let excl_part = if excluded > 0 {
+        format!(", {excluded} excluded")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "Summary: {} scanned, {skipped_non_elf} skipped non-ELF.",
+        "Summary: {} scanned, {skipped_non_elf} skipped non-ELF{excl_part}.",
         entries.len()
     );
     out
@@ -2480,11 +2689,16 @@ fn render_batch_check_markdown(
     entries: &[BatchCheckEntry],
     policy: &Policy,
     skipped_non_elf: usize,
+    excluded: usize,
     symbol_limit: usize,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
     let failed = scanned - passed;
+    let total_suppressed: usize = entries
+        .iter()
+        .map(|e| e.evaluation.suppressed_symbols.len())
+        .sum();
     let status_word = if failed == 0 { "PASS" } else { "FAIL" };
     let rules = policy_rule_labels(policy);
     let rules_str = if rules.is_empty() {
@@ -2541,10 +2755,41 @@ fn render_batch_check_markdown(
         }
     }
 
+    if total_suppressed > 0 {
+        let _ = writeln!(out);
+        let _ = writeln!(out, "### Suppressed Symbols");
+        let _ = writeln!(out);
+        let _ = writeln!(out, "| Binary | Symbols |");
+        let _ = writeln!(out, "| --- | --- |");
+        for entry in entries {
+            if entry.evaluation.suppressed_symbols.is_empty() {
+                continue;
+            }
+            let syms = entry
+                .evaluation
+                .suppressed_symbols
+                .iter()
+                .map(|s| md_code(s))
+                .collect::<Vec<_>>()
+                .join(", ");
+            let _ = writeln!(out, "| {} | {syms} |", md_code(&entry.path));
+        }
+    }
+
     let _ = writeln!(out);
+    let excl_part = if excluded > 0 {
+        format!(", {excluded} excluded")
+    } else {
+        String::new()
+    };
+    let supp_part = if total_suppressed > 0 {
+        format!(", {total_suppressed} suppressed symbol(s)")
+    } else {
+        String::new()
+    };
     let _ = writeln!(
         out,
-        "Summary: {scanned} scanned, {passed} passed, {failed} failed, {skipped_non_elf} skipped non-ELF."
+        "Summary: {scanned} scanned, {passed} passed, {failed} failed, {skipped_non_elf} skipped non-ELF{excl_part}{supp_part}."
     );
     out
 }
@@ -2567,7 +2812,11 @@ fn push_sarif_artifacts(out: &mut String, uris: &[String]) {
     }
 }
 
-fn render_batch_scan_sarif(entries: &[BatchScanEntry], skipped_non_elf: usize) -> String {
+fn render_batch_scan_sarif(
+    entries: &[BatchScanEntry],
+    skipped_non_elf: usize,
+    excluded: usize,
+) -> String {
     let mut out = String::new();
     out.push_str("{\n");
     push_json_kv_str(&mut out, 2, "$schema", SARIF_SCHEMA_URI, true);
@@ -2608,7 +2857,7 @@ fn render_batch_scan_sarif(entries: &[BatchScanEntry], skipped_non_elf: usize) -
     out.push_str("      \"results\": [],\n");
     let _ = writeln!(
         out,
-        "      \"properties\": {{\"command\": \"scan\", \"scanned\": {}, \"skippedNonElf\": {skipped_non_elf}}}",
+        "      \"properties\": {{\"command\": \"scan\", \"scanned\": {}, \"skippedNonElf\": {skipped_non_elf}, \"excluded\": {excluded}}}",
         entries.len()
     );
     out.push_str("    }\n");
@@ -2620,11 +2869,16 @@ fn render_batch_scan_sarif(entries: &[BatchScanEntry], skipped_non_elf: usize) -
 fn render_batch_check_sarif(
     entries: &[BatchCheckEntry],
     skipped_non_elf: usize,
+    excluded: usize,
     symbol_limit: usize,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
     let failed = scanned - passed;
+    let total_suppressed: usize = entries
+        .iter()
+        .map(|e| e.evaluation.suppressed_symbols.len())
+        .sum();
     let uris: Vec<String> = entries
         .iter()
         .map(|e| normalize_sarif_uri(&e.path))
@@ -2670,7 +2924,7 @@ fn render_batch_check_sarif(
     }
     let _ = writeln!(
         out,
-        "      \"properties\": {{\"command\": \"check\", \"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skippedNonElf\": {skipped_non_elf}}}"
+        "      \"properties\": {{\"command\": \"check\", \"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skippedNonElf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressedSymbols\": {total_suppressed}}}"
     );
     out.push_str("    }\n");
     out.push_str("  ]\n");
@@ -2689,18 +2943,33 @@ fn render_batch_scan_github(entries: &[BatchScanEntry]) -> String {
 fn render_batch_check_github(
     entries: &[BatchCheckEntry],
     skipped_non_elf: usize,
+    excluded: usize,
     symbol_limit: usize,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
+    let total_suppressed: usize = entries
+        .iter()
+        .map(|e| e.evaluation.suppressed_symbols.len())
+        .sum();
     let mut out = String::new();
     if passed == scanned {
+        let excl_part = if excluded > 0 {
+            format!(", excluded {excluded}")
+        } else {
+            String::new()
+        };
+        let supp_part = if total_suppressed > 0 {
+            format!(", suppressed {total_suppressed} symbol(s)")
+        } else {
+            String::new()
+        };
         let _ = writeln!(
             out,
             "::notice title={}::{}",
             github_escape_property("bincompat check PASS"),
             github_escape_data(&format!(
-                "PASS: {passed}/{scanned} binaries passed policy checks (skipped {skipped_non_elf} non-ELF)"
+                "PASS: {passed}/{scanned} binaries passed policy checks (skipped {skipped_non_elf} non-ELF{excl_part}{supp_part})"
             ))
         );
         return out;
@@ -2934,6 +3203,12 @@ fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     }
     for lib in &policy.allow_needed {
         rules.push(format!("allow-needed={lib}"));
+    }
+    if policy.ignore_weak_symbols {
+        rules.push("ignore-weak-symbols".to_string());
+    }
+    for sym in &policy.allow_symbols {
+        rules.push(format!("allow-symbol={sym}"));
     }
     if policy.forbid_rpath {
         rules.push("forbid-rpath".to_string());
@@ -3310,7 +3585,7 @@ mod tests {
                 .iter()
                 .map(|rule| (rule.id, format!("msg for {}", rule.id)))
                 .collect();
-            let sarif = render_sarif_envelope("./build/my app.elf", rules, &items, None);
+            let sarif = render_sarif_envelope("./build/my app.elf", rules, &items, None, &[]);
             assert!(sarif.contains("\"uri\": \"build/my%20app.elf\""));
             assert!(sarif.contains("\"invocations\": [{\"executionSuccessful\": true}]"));
             for (idx, rule) in rules.iter().enumerate() {

@@ -800,3 +800,197 @@ fn cli_gnu_property_flags_config_and_diff_end_to_end() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_symbol_suppressions_toml_config_and_exclude_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let dir = std::env::temp_dir().join(format!("bincompat_e2e_supp_excl_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    let tree = dir.join("dist");
+    let build_dir = tree.join("sub").join("build");
+    fs::create_dir_all(&build_dir).unwrap();
+
+    // Build a binary with a strong GLIBC_2.36 symbol (pidfd_open) and a weak GLIBC_2.36 symbol
+    // (arc4random), plus a failing binary in sub/build/ and a .debug binary at top level.
+    let mixed_elf = {
+        let mut dynstr = StrTab::new();
+        let s_libc = dynstr.push("libc.so.6");
+        let s_tag = dynstr.push("GLIBC_2.36");
+        let s_weak = dynstr.push("arc4random");
+        let s_strong = dynstr.push("pidfd_open");
+
+        let mut dynamic = Vec::new();
+        put_i64(&mut dynamic, 1);
+        put_u64(&mut dynamic, u64::from(s_libc));
+        put_i64(&mut dynamic, 0x6fff_fffb);
+        put_u64(&mut dynamic, 0x0800_0001);
+        put_i64(&mut dynamic, 0);
+        put_u64(&mut dynamic, 0);
+
+        let mut dynsym = Vec::new();
+        let mut versym = Vec::new();
+        dynsym.extend_from_slice(&[0u8; 24]);
+        put_u16(&mut versym, 0);
+        for (name, bind) in [(s_weak, 2u8), (s_strong, 1u8)] {
+            put_u32(&mut dynsym, name);
+            dynsym.push((bind << 4) | 2);
+            dynsym.push(0);
+            put_u16(&mut dynsym, 0);
+            put_u64(&mut dynsym, 0);
+            put_u64(&mut dynsym, 0);
+            put_u16(&mut versym, 2);
+        }
+
+        let mut verneed = Vec::new();
+        put_u16(&mut verneed, 1);
+        put_u16(&mut verneed, 1);
+        put_u32(&mut verneed, s_libc);
+        put_u32(&mut verneed, 16);
+        put_u32(&mut verneed, 0);
+        put_u32(&mut verneed, 0);
+        put_u16(&mut verneed, 0);
+        put_u16(&mut verneed, 2);
+        put_u32(&mut verneed, s_tag);
+        put_u32(&mut verneed, 0);
+
+        let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+        let mut elf = vec![0u8; 64 + 3 * 56];
+        let interp_off = elf.len() as u64;
+        elf.extend_from_slice(interp);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynstr_off = elf.len() as u64;
+        elf.extend_from_slice(&dynstr.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynamic_off = elf.len() as u64;
+        elf.extend_from_slice(&dynamic);
+        let dynsym_off = elf.len() as u64;
+        elf.extend_from_slice(&dynsym);
+        let versym_off = elf.len() as u64;
+        elf.extend_from_slice(&versym);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let verneed_off = elf.len() as u64;
+        elf.extend_from_slice(&verneed);
+
+        let shoff = elf.len() as u64;
+        push_shdr(&mut elf, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+        push_shdr(&mut elf, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+        push_shdr(&mut elf, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+        push_shdr(&mut elf, 0x6fff_ffff, versym_off, versym.len() as u64, 3, 2);
+        push_shdr(
+            &mut elf,
+            0x6fff_fffe,
+            verneed_off,
+            verneed.len() as u64,
+            1,
+            0,
+        );
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3);
+        put_u16(&mut ehdr, 62);
+        put_u32(&mut ehdr, 1);
+        put_u64(&mut ehdr, 0x1000);
+        put_u64(&mut ehdr, 64);
+        put_u64(&mut ehdr, shoff);
+        put_u32(&mut ehdr, 0);
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 56);
+        put_u16(&mut ehdr, 3);
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 6);
+        put_u16(&mut ehdr, 0);
+        elf[0..64].copy_from_slice(&ehdr);
+
+        let mut write_phdr = |slot: usize, p_type: u32, p_flags: u32, off: u64, filesz: u64| {
+            let mut ph = Vec::with_capacity(56);
+            put_u32(&mut ph, p_type);
+            put_u32(&mut ph, p_flags);
+            put_u64(&mut ph, off);
+            put_u64(&mut ph, 0);
+            put_u64(&mut ph, 0);
+            put_u64(&mut ph, filesz);
+            put_u64(&mut ph, filesz);
+            put_u64(&mut ph, 8);
+            let start = 64 + slot * 56;
+            elf[start..start + 56].copy_from_slice(&ph);
+        };
+        write_phdr(0, 3, 4, interp_off, interp.len() as u64);
+        write_phdr(1, 0x6474_e552, 4, 0, 0);
+        write_phdr(2, 0x6474_e551, 6, 0, 0);
+        elf
+    };
+    let bad_elf = build_glibc_elf("GLIBC_2.38", "__isoc23_strtol");
+
+    fs::write(tree.join("app.elf"), &mixed_elf).unwrap();
+    fs::write(tree.join("app.debug"), &bad_elf).unwrap();
+    fs::write(build_dir.join("tmp.elf"), &bad_elf).unwrap();
+
+    // Config supplies target, ignore_weak_symbols, and exclude for **/build/**;
+    // CLI supplies --allow-symbol=pidfd_open@GLIBC_2.36 and --exclude *.debug!
+    let cfg_path = dir.join("bincompat.toml");
+    fs::write(
+        &cfg_path,
+        "target = \"rhel-8\"\nignore_weak_symbols = true\nexclude = [\"**/build/**\"]\n",
+    )
+    .unwrap();
+
+    let fail_without_cli = Command::new(bin)
+        .args(["check", "-r", "-c", cfg_path.to_str().unwrap()])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(fail_without_cli.status.code(), Some(1));
+
+    let pass_merged = Command::new(bin)
+        .args([
+            "check",
+            "-r",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--allow-symbol=pidfd_open@GLIBC_2.36",
+            "--exclude",
+            "*.debug",
+            "--format=json",
+        ])
+        .arg(&tree)
+        .output()
+        .unwrap();
+    assert_eq!(pass_merged.status.code(), Some(0));
+    let pass_json = String::from_utf8(pass_merged.stdout).unwrap();
+    assert!(pass_json.contains("\"passed\": true"));
+    assert!(pass_json.contains("\"excluded\": 2"));
+    assert!(pass_json.contains("\"suppressed_symbols\": 2"));
+    assert!(pass_json.contains("\"arc4random@GLIBC_2.36\", \"pidfd_open@GLIBC_2.36\""));
+
+    // Modifier alone without a policy constraint exits with code 2
+    let mod_only = Command::new(bin)
+        .args(["check", "--ignore-weak-symbols"])
+        .arg(tree.join("app.elf"))
+        .output()
+        .unwrap();
+    assert_eq!(mod_only.status.code(), Some(2));
+
+    // Completions include the new flags across bash, zsh, fish
+    for shell in ["bash", "zsh", "fish"] {
+        let comp = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert_eq!(comp.status.code(), Some(0));
+        let script = String::from_utf8(comp.stdout).unwrap();
+        for flag in ["allow-symbol", "ignore-weak-symbols", "exclude"] {
+            assert!(script.contains(flag), "{shell} completion missing {flag}");
+        }
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

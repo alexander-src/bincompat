@@ -18,6 +18,11 @@ pub struct Policy {
     /// Allowed `DT_NEEDED` rules (exact SONAME or unversioned `.so` prefix).
     /// When non-empty, any `DT_NEEDED` entry not matching at least one rule fails.
     pub allow_needed: BTreeSet<String>,
+    /// When true, weak undefined symbols (`STB_WEAK`) are suppressed from
+    /// version ceiling violations.
+    pub ignore_weak_symbols: bool,
+    /// Suppressed symbol rules (`SYM` or `SYM@TAG`, supporting `*` and `?` globs).
+    pub allow_symbols: BTreeSet<String>,
     pub forbid_rpath: bool,
     pub forbid_textrel: bool,
     pub require_pie: bool,
@@ -34,6 +39,10 @@ pub struct Policy {
 }
 
 impl Policy {
+    /// Returns true when no enforceable constraint is configured.
+    ///
+    /// Suppression modifiers (`ignore_weak_symbols`, `allow_symbols`) refine
+    /// symbol version checks and do not form a standalone policy check.
     pub fn is_empty(&self) -> bool {
         self.max_versions.is_empty()
             && self.forbid_abi_tags.is_empty()
@@ -158,9 +167,28 @@ impl Policy {
         Ok((family.to_string(), version))
     }
 
+    /// Validates an `--allow-symbol` / `allow_symbols` specification (`SYM` or `SYM@TAG`,
+    /// supporting `*` and `?` globs).
+    pub fn validate_allow_symbol_spec(spec: &str) -> Result<()> {
+        if spec.is_empty() {
+            return Err(BincompatError::InvalidArgument(
+                "allow-symbol rule cannot be empty".to_string(),
+            ));
+        }
+        if let Some((sym, tag)) = spec.split_once('@') {
+            if sym.is_empty() || tag.is_empty() {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "expected SYM or SYM@TAG for --allow-symbol, got '{spec}'"
+                )));
+            }
+        }
+        Ok(())
+    }
+
     /// Evaluates this policy against a parsed ELF64 binary analysis.
     pub fn evaluate(&self, analysis: &BinaryAnalysis) -> PolicyEvaluation {
         let mut violations = Vec::new();
+        let mut suppressed_set = BTreeSet::new();
         let mut reported_dt_relr = false;
 
         match self.effective_target_libc() {
@@ -190,14 +218,40 @@ impl Policy {
                 VersionTag::Versioned { family, version } => {
                     if let Some(max_allowed) = self.max_versions.get(family) {
                         if version > max_allowed {
-                            violations.push(Violation::VersionExceeded {
-                                library: req.library.clone(),
-                                family: family.clone(),
-                                raw_tag: req.raw_tag.clone(),
-                                required: version.clone(),
-                                max_allowed: max_allowed.clone(),
-                                symbols: req.symbols.clone(),
-                            });
+                            if req.symbols.is_empty() {
+                                violations.push(Violation::VersionExceeded {
+                                    library: req.library.clone(),
+                                    family: family.clone(),
+                                    raw_tag: req.raw_tag.clone(),
+                                    required: version.clone(),
+                                    max_allowed: max_allowed.clone(),
+                                    symbols: Vec::new(),
+                                });
+                            } else {
+                                let mut remaining = Vec::new();
+                                for sym in &req.symbols {
+                                    let suppressed_weak = self.ignore_weak_symbols && sym.is_weak;
+                                    let suppressed_allow = self.allow_symbols.iter().any(|rule| {
+                                        symbol_rule_matches(rule, &sym.name, &req.raw_tag)
+                                    });
+                                    if suppressed_weak || suppressed_allow {
+                                        suppressed_set
+                                            .insert(format!("{}@{}", sym.name, req.raw_tag));
+                                    } else {
+                                        remaining.push(sym.clone());
+                                    }
+                                }
+                                if !remaining.is_empty() {
+                                    violations.push(Violation::VersionExceeded {
+                                        library: req.library.clone(),
+                                        family: family.clone(),
+                                        raw_tag: req.raw_tag.clone(),
+                                        required: version.clone(),
+                                        max_allowed: max_allowed.clone(),
+                                        symbols: remaining,
+                                    });
+                                }
+                            }
                         }
                     }
                 }
@@ -330,8 +384,48 @@ impl Policy {
         PolicyEvaluation {
             passed: violations.is_empty(),
             violations,
+            suppressed_symbols: suppressed_set.into_iter().collect(),
         }
     }
+}
+
+/// Matches a symbol suppression rule (`SYM` or `SYM@TAG`, supporting `*` and `?`
+/// wildcards) against an attributed symbol name and its version tag.
+fn symbol_rule_matches(rule: &str, symbol: &str, raw_tag: &str) -> bool {
+    if let Some((sym_pat, tag_pat)) = rule.split_once('@') {
+        wildcard_match(sym_pat, symbol) && wildcard_match(tag_pat, raw_tag)
+    } else {
+        wildcard_match(rule, symbol)
+    }
+}
+
+fn wildcard_match(pattern: &str, text: &str) -> bool {
+    let pat: Vec<char> = pattern.chars().collect();
+    let txt: Vec<char> = text.chars().collect();
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == '?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == '*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == '*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
 /// Matches a `DT_NEEDED` entry against an exact SONAME (for example `libssl.so.3`)
@@ -412,6 +506,9 @@ pub enum Violation {
 pub struct PolicyEvaluation {
     pub passed: bool,
     pub violations: Vec<Violation>,
+    /// Deterministic sorted list of suppressed `symbol@TAG` entries waived by
+    /// `ignore_weak_symbols` or `allow_symbols`.
+    pub suppressed_symbols: Vec<String>,
 }
 
 #[cfg(test)]
@@ -465,5 +562,64 @@ mod tests {
         assert!(!soname_matches("libssl3.so", "libssl.so"));
         assert!(!soname_matches("libmvec.so.1", "libm.so"));
         assert!(!soname_matches("libfoo.so.1", "libfoo"));
+    }
+
+    #[test]
+    fn symbol_rule_validation_and_matching_support_exact_scoped_and_wildcards() {
+        assert!(Policy::validate_allow_symbol_spec("arc4random").is_ok());
+        assert!(Policy::validate_allow_symbol_spec("arc4random@GLIBC_2.36").is_ok());
+        assert!(Policy::validate_allow_symbol_spec("pthread_*@GLIBC_2.*").is_ok());
+        assert!(Policy::validate_allow_symbol_spec("").is_err());
+        assert!(Policy::validate_allow_symbol_spec("@GLIBC_2.36").is_err());
+        assert!(Policy::validate_allow_symbol_spec("arc4random@").is_err());
+
+        assert!(symbol_rule_matches(
+            "arc4random",
+            "arc4random",
+            "GLIBC_2.36"
+        ));
+        assert!(symbol_rule_matches(
+            "arc4random",
+            "arc4random",
+            "GLIBC_2.38"
+        ));
+        assert!(!symbol_rule_matches(
+            "arc4random",
+            "arc4random_buf",
+            "GLIBC_2.36"
+        ));
+
+        assert!(symbol_rule_matches(
+            "arc4random@GLIBC_2.36",
+            "arc4random",
+            "GLIBC_2.36"
+        ));
+        assert!(!symbol_rule_matches(
+            "arc4random@GLIBC_2.36",
+            "arc4random",
+            "GLIBC_2.38"
+        ));
+        assert!(symbol_rule_matches(
+            "pthread_*",
+            "pthread_create",
+            "GLIBC_2.34"
+        ));
+        assert!(symbol_rule_matches(
+            "__isoc2?_strtol@GLIBC_2.3*",
+            "__isoc23_strtol",
+            "GLIBC_2.38"
+        ));
+        assert!(!symbol_rule_matches(
+            "__isoc2?_strtol@GLIBC_2.3*",
+            "__isoc23_strtol",
+            "GLIBC_2.28"
+        ));
+
+        let mut mod_only = Policy {
+            ignore_weak_symbols: true,
+            ..Policy::default()
+        };
+        mod_only.allow_symbols.insert("arc4random".to_string());
+        assert!(mod_only.is_empty());
     }
 }

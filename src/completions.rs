@@ -39,13 +39,14 @@ const RELRO_VALUES: &str = "partial full";
 const X86_ISA_VALUES: &str = "v1 v2 v3 v4";
 const SHELL_VALUES: &str = "bash zsh fish";
 
-const SCAN_FLAGS: &str = "-r --recursive --format -o --out --all-symbols -h --help";
+const SCAN_FLAGS: &str = "-r --recursive --exclude --format -o --out --all-symbols -h --help";
 const CHECK_FLAGS: &str = "\
 -c --config --target --max-glibc --max-glibcxx --max-cxxabi --max-version \
---forbid-abi-tag --forbid-needed --allow-needed --forbid-rpath --forbid-textrel \
+--forbid-abi-tag --forbid-needed --allow-needed --allow-symbol --ignore-weak-symbols \
+--forbid-rpath --forbid-textrel \
 --require-pie --require-relro --require-nx --require-canary --require-fortify \
 --require-cet --require-bti --require-pac --max-x86-isa \
---require-hardening -r --recursive --fail-fast --all-symbols --format -o --out \
+--require-hardening -r --recursive --exclude --fail-fast --all-symbols --format -o --out \
 -q --quiet -h --help";
 const DIFF_FLAGS: &str = "--format -o --out -q --quiet -h --help";
 const TARGETS_FLAGS: &str = "--format -o --out -h --help";
@@ -251,6 +252,10 @@ fn render_zsh(target_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "                        '*--exclude=[Exclude files or directories matching glob]:glob:' \\"
+    );
+    let _ = writeln!(
+        out,
         "                        '--format=[Output format]:format:({FORMAT_VALUES})' \\"
     );
     let _ = writeln!(
@@ -307,6 +312,14 @@ fn render_zsh(target_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "                        '*--allow-symbol=[Suppress symbol or symbol@TAG from version checks]:spec:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--ignore-weak-symbols[Suppress weak symbols from version checks]' \\"
+    );
+    let _ = writeln!(
+        out,
         "                        '--forbid-rpath[Forbid DT_RPATH and DT_RUNPATH]' \\"
     );
     let _ = writeln!(
@@ -356,6 +369,10 @@ fn render_zsh(target_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                        '(-r --recursive)'{{-r,--recursive}}'[Descend recursively into subdirectories]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*--exclude=[Exclude files or directories matching glob]:glob:' \\"
     );
     let _ = writeln!(
         out,
@@ -490,6 +507,10 @@ fn render_fish(target_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from scan' -l exclude -r -d 'Exclude files or directories matching glob'"
+    );
+    let _ = writeln!(
+        out,
         "complete -c bincompat -n '__fish_seen_subcommand_from scan' -l format -r -a '{FORMAT_VALUES}' -d 'Output format'"
     );
     let _ = writeln!(
@@ -545,6 +566,14 @@ fn render_fish(target_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l allow-symbol -r -d 'Suppress symbol or symbol@TAG from version checks'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l ignore-weak-symbols -d 'Suppress weak symbols from version checks'"
+    );
+    let _ = writeln!(
+        out,
         "complete -c bincompat -n '__fish_seen_subcommand_from check' -l forbid-rpath -d 'Forbid DT_RPATH and DT_RUNPATH'"
     );
     let _ = writeln!(
@@ -594,6 +623,10 @@ fn render_fish(target_ids: &str) -> String {
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_seen_subcommand_from check' -s r -l recursive -d 'Descend recursively into subdirectories'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l exclude -r -d 'Exclude files or directories matching glob'"
     );
     let _ = writeln!(
         out,
@@ -707,6 +740,9 @@ mod tests {
             "forbid-textrel",
             "forbid-needed",
             "allow-needed",
+            "allow-symbol",
+            "ignore-weak-symbols",
+            "exclude",
             "forbid-abi-tag",
             "max-glibc",
             "max-glibcxx",
