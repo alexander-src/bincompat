@@ -2954,6 +2954,7 @@ fn analyze_options_and_try_analyze_match_across_large_dynstr_and_stripped_elfs()
             &path,
             AnalyzeOptions {
                 include_attributed_symbols: false,
+                include_exports: false,
             },
         )
         .unwrap();

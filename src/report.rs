@@ -936,6 +936,15 @@ fn write_diff_regression_text(out: &mut String, indent: &str, reg: &DiffRegressi
                 "{indent}[ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level increased ({prev} -> x86-64-v{after})"
             );
         }
+        DiffRegression::RemovedExportedSymbol { symbol } => {
+            let _ = writeln!(out, "{indent}[EXPORT] removed exported symbol: {symbol}");
+        }
+        DiffRegression::ExportedVersionDefChanged { version, detail } => {
+            let _ = writeln!(out, "{indent}[VERDEF] {version}: {detail}");
+        }
+        DiffRegression::IncompatibleExportChange { symbol, detail } => {
+            let _ = writeln!(out, "{indent}[EXPORT] {symbol}: {detail}");
+        }
     }
 }
 
@@ -971,6 +980,12 @@ fn write_diff_improvements_text(out: &mut String, indent: &str, imp: &DiffImprov
             "{indent}[ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level lowered (x86-64-v{before} -> {next})"
         );
     }
+    for ver in &imp.added_verdefs {
+        let _ = writeln!(out, "{indent}[VERDEF] added version definition: {ver}");
+    }
+    for sym in &imp.added_exports {
+        let _ = writeln!(out, "{indent}[EXPORT] added exported symbol: {sym}");
+    }
 }
 
 pub(crate) fn diff_improvement_count(imp: &DiffImprovements) -> usize {
@@ -980,6 +995,8 @@ pub(crate) fn diff_improvement_count(imp: &DiffImprovements) -> usize {
         + imp.removed_rpath.len()
         + imp.hardening_improved.len()
         + usize::from(imp.lowered_x86_isa_note.is_some())
+        + imp.added_verdefs.len()
+        + imp.added_exports.len()
 }
 
 fn render_diff_text(baseline_label: &str, candidate_label: &str, diff: &BinaryDiff) -> String {
@@ -1284,6 +1301,12 @@ fn render_diff_markdown(baseline_label: &str, candidate_label: &str, diff: &Bina
                 "- Lowered `GNU_PROPERTY_X86_ISA_1_NEEDED` level: `x86-64-v{before}` -> `{next}`"
             );
         }
+        for ver in &diff.improvements.added_verdefs {
+            let _ = writeln!(out, "- Added version definition: {}", md_code(ver));
+        }
+        for sym in &diff.improvements.added_exports {
+            let _ = writeln!(out, "- Added exported symbol: {}", md_code(sym));
+        }
     }
 
     out
@@ -1480,13 +1503,15 @@ fn push_json_diff_improvements(out: &mut String, indent: usize, imp: &DiffImprov
             let next = after.map_or_else(|| "null".to_string(), |v| v.to_string());
             let _ = writeln!(
                 out,
-                "{inner}\"lowered_x86_isa_note\": {{\"baseline\": {before}, \"candidate\": {next}}}"
+                "{inner}\"lowered_x86_isa_note\": {{\"baseline\": {before}, \"candidate\": {next}}},"
             );
         }
         None => {
-            let _ = writeln!(out, "{inner}\"lowered_x86_isa_note\": null");
+            let _ = writeln!(out, "{inner}\"lowered_x86_isa_note\": null,");
         }
     }
+    push_json_str_array_field(out, indent + 2, "added_verdefs", &imp.added_verdefs, true);
+    push_json_str_array_field(out, indent + 2, "added_exports", &imp.added_exports, false);
 
     let _ = writeln!(out, "{pad}}}");
 }
@@ -1654,6 +1679,66 @@ fn push_json_analysis_fields(
             push_json_symbols_inline(out, &req.symbols);
             out.push_str("]}");
             if i + 1 < analysis.requirements.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        push_indent(out, indent);
+        out.push_str("],\n");
+    }
+
+    if !analysis.verdefs.is_empty() {
+        push_indent(out, indent);
+        out.push_str("\"verdefs\": [\n");
+        for (i, vd) in analysis.verdefs.iter().enumerate() {
+            push_indent(out, indent + 2);
+            let _ = write!(out, "{{\"index\": {}, \"name\": ", vd.index);
+            push_json_str(out, &vd.name);
+            out.push_str(", \"parents\": [");
+            for (pi, parent) in vd.parents.iter().enumerate() {
+                if pi > 0 {
+                    out.push_str(", ");
+                }
+                push_json_str(out, parent);
+            }
+            out.push_str("], \"is_base\": ");
+            push_json_bool(out, vd.is_base);
+            out.push_str(", \"is_weak\": ");
+            push_json_bool(out, vd.is_weak);
+            let _ = write!(out, ", \"hash\": {}}}", vd.hash);
+            if i + 1 < analysis.verdefs.len() {
+                out.push(',');
+            }
+            out.push('\n');
+        }
+        push_indent(out, indent);
+        out.push_str("],\n");
+    }
+
+    if !analysis.exported_symbols.is_empty() {
+        push_indent(out, indent);
+        out.push_str("\"exported_symbols\": [\n");
+        for (i, sym) in analysis.exported_symbols.iter().enumerate() {
+            push_indent(out, indent + 2);
+            out.push_str("{\"name\": ");
+            push_json_str(out, &sym.name);
+            out.push_str(", \"qualified_name\": ");
+            push_json_str(out, &sym.qualified_name());
+            out.push_str(", \"version\": ");
+            match &sym.version {
+                Some(v) => push_json_str(out, v),
+                None => out.push_str("null"),
+            }
+            out.push_str(", \"is_default_version\": ");
+            push_json_bool(out, sym.is_default_version);
+            out.push_str(", \"type\": ");
+            push_json_str(out, &sym.sym_type.to_string());
+            out.push_str(", \"binding\": ");
+            push_json_str(out, sym.binding.as_str());
+            out.push_str(", \"visibility\": ");
+            push_json_str(out, sym.visibility.as_str());
+            let _ = write!(out, ", \"size\": {}}}", sym.size);
+            if i + 1 < analysis.exported_symbols.len() {
                 out.push(',');
             }
             out.push('\n');
@@ -1999,6 +2084,35 @@ fn push_json_regression(out: &mut String, indent: usize, reg: &DiffRegression, c
                 json_str(&message)
             );
         }
+        DiffRegression::RemovedExportedSymbol { symbol } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"removed_exported_symbol\", \"symbol\": {}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(symbol),
+                json_str(&message)
+            );
+        }
+        DiffRegression::ExportedVersionDefChanged { version, detail } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"exported_version_def_changed\", \"version\": {}, \"detail\": {}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(version),
+                json_str(detail),
+                json_str(&message)
+            );
+        }
+        DiffRegression::IncompatibleExportChange { symbol, detail } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"incompatible_export_change\", \"symbol\": {}, \"detail\": {}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(symbol),
+                json_str(detail),
+                json_str(&message)
+            );
+        }
     }
 }
 
@@ -2141,6 +2255,21 @@ const DIFF_SARIF_RULES: &[SarifRule] = &[
         id: "BC107",
         name: "X86IsaNoteBumped",
         short_description: "Candidate binary raised its required GNU_PROPERTY_X86_ISA_1_NEEDED microarchitecture level.",
+    },
+    SarifRule {
+        id: "BC201",
+        name: "RemovedExportedSymbol",
+        short_description: "Candidate shared library removed a previously exported dynamic symbol.",
+    },
+    SarifRule {
+        id: "BC202",
+        name: "ExportedVersionDefChanged",
+        short_description: "Candidate shared library removed or altered an exported DT_VERDEF symbol version definition.",
+    },
+    SarifRule {
+        id: "BC203",
+        name: "IncompatibleExportChange",
+        short_description: "Candidate shared library changed an exported symbol's type, visibility, or default version status.",
     },
 ];
 
@@ -3674,6 +3803,12 @@ fn render_batch_diff_markdown(report: &BatchDiffReport) -> String {
                     "- {prefix}: lowered `GNU_PROPERTY_X86_ISA_1_NEEDED` `x86-64-v{before}` -> `{next}`"
                 );
             }
+            for ver in &entry.diff.improvements.added_verdefs {
+                let _ = writeln!(out, "- {prefix}: added version definition {}", md_code(ver));
+            }
+            for sym in &entry.diff.improvements.added_exports {
+                let _ = writeln!(out, "- {prefix}: added exported symbol {}", md_code(sym));
+            }
         }
     }
 
@@ -4052,6 +4187,15 @@ pub(crate) fn regression_summary(reg: &DiffRegression) -> (&'static str, String)
                     "GNU_PROPERTY_X86_ISA_1_NEEDED level increased ({prev} -> x86-64-v{after})"
                 ),
             )
+        }
+        DiffRegression::RemovedExportedSymbol { symbol } => {
+            ("BC201", format!("removed exported symbol: {symbol}"))
+        }
+        DiffRegression::ExportedVersionDefChanged { version, detail } => {
+            ("BC202", format!("exported version {version}: {detail}"))
+        }
+        DiffRegression::IncompatibleExportChange { symbol, detail } => {
+            ("BC203", format!("exported symbol {symbol}: {detail}"))
         }
     }
 }

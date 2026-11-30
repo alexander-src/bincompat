@@ -41,6 +41,12 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B bincompat");
     let _ = writeln!(
         out,
+        ".B exports\n[\\fIOPTIONS\\fR] [\\fB\\-\\-\\fR] \\fIPATH\\fR..."
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
         ".B tree\n[\\fIOPTIONS\\fR] [\\fB\\-\\-\\fR] \\fIBINARY\\fR"
     );
     let _ = writeln!(out, ".br");
@@ -346,6 +352,18 @@ pub fn render_manpage() -> String {
         "Ignore hardening (BC105) and GNU_PROPERTY_X86_ISA_1_NEEDED (BC107) changes."
     );
     let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-check\\-exports");
+    let _ = writeln!(
+        out,
+        "Explicitly audit exported dynamic symbols and DT_VERDEF nodes (BC201\\-BC203) even when inputs are not both shared libraries."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-ignore\\-exports");
+    let _ = writeln!(
+        out,
+        "Skip automatic exported ABI auditing (BC201\\-BC203) when comparing shared libraries."
+    );
+    let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-q \", \" \\-\\-quiet");
     let _ = writeln!(
         out,
@@ -354,6 +372,51 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
     let _ = writeln!(out, "Select output format and optional output file.");
+
+    let _ = writeln!(out, ".SS exports");
+    let _ = writeln!(
+        out,
+        "Inspect exported ELF64 dynamic symbols and GNU symbol version definitions \
+        (SHT_GNU_VERDEF / DT_VERDEF, including section-header-stripped binaries via PT_DYNAMIC). \
+        Pairs defined global, weak, and unique symbols (STV_DEFAULT and STV_PROTECTED) with \
+        SHT_GNU_VERSYM to distinguish default @@VER exports from hidden compatibility @VER symbols."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-r \", \" \\-\\-recursive");
+    let _ = writeln!(
+        out,
+        "Descend recursively into subdirectories (never follows symlinked directories)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-exclude \" GLOB\"");
+    let _ = writeln!(
+        out,
+        "Exclude files or directories matching \\fIGLOB\\fR (*, ?, **) during directory scans (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-filter \" GLOB\"");
+    let _ = writeln!(
+        out,
+        "Only display exported symbols whose bare or version-qualified name matches \\fIGLOB\\fR (*, ?)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-format \" FMT\"");
+    let _ = writeln!(
+        out,
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, or \\fBhtml\\fR."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-theme \" auto|dark|light\"");
+    let _ = writeln!(
+        out,
+        "Color theme for \\fB\\-\\-format html\\fR reports (default: \\fBauto\\fR)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-o \", \" \\-\\-out \" \" \\fIFILE\\fR");
+    let _ = writeln!(
+        out,
+        "Write the rendered report to \\fIFILE\\fR instead of stdout."
+    );
 
     let _ = writeln!(out, ".SS tree");
     let _ = writeln!(
@@ -419,8 +482,9 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "Print the ELF surface, portability/security impact, and gcc/clang/rustc/ld remediation \
-        flags for any check or diff rule ID (\\fBBC001\\fR..=\\fBBC016\\fR, \\fBBC101\\fR..=\\fBBC107\\fR, \
-        case-insensitive), or pass \\fB\\-\\-list\\fR to show all 23 rules in \\fBtext\\fR or \\fBjson\\fR format."
+        flags for any check, diff, or exported ABI rule ID (\\fBBC001\\fR..=\\fBBC016\\fR, \
+        \\fBBC101\\fR..=\\fBBC107\\fR, \\fBBC201\\fR..=\\fBBC203\\fR, case-insensitive), or pass \
+        \\fB\\-\\-list\\fR to show all 26 rules in \\fBtext\\fR or \\fBjson\\fR format."
     );
 
     let _ = writeln!(out, ".SS targets");
@@ -532,7 +596,10 @@ pub fn render_manpage() -> String {
         let _ = writeln!(out, "{}", roff_escape(desc));
     }
 
-    let _ = writeln!(out, ".SS Diff Regression Rules (BC101\\-BC107)");
+    let _ = writeln!(
+        out,
+        ".SS Diff Regression Rules (BC101\\-BC107, BC201\\-BC203)"
+    );
     for (id, name, desc) in [
         ("BC101", "AddedNeededLibrary", "Candidate binary introduced a new DT_NEEDED shared library dependency."),
         ("BC102", "SymbolVersionBumped", "Candidate binary raised a required symbol version floor."),
@@ -541,6 +608,9 @@ pub fn render_manpage() -> String {
         ("BC105", "HardeningRegressed", "Candidate binary weakened a binary hardening control (PIE, RELRO, NX, stack canary, fortify, textrel, CET, BTI, or PAC)."),
         ("BC106", "InterpreterChanged", "Candidate binary changed its PT_INTERP dynamic linker path."),
         ("BC107", "X86IsaNoteBumped", "Candidate binary raised its required GNU_PROPERTY_X86_ISA_1_NEEDED microarchitecture level."),
+        ("BC201", "RemovedExportedSymbol", "Candidate shared library removed a previously exported dynamic symbol."),
+        ("BC202", "ExportedVersionDefChanged", "Candidate shared library removed or altered an exported DT_VERDEF symbol version definition."),
+        ("BC203", "IncompatibleExportChange", "Candidate shared library changed an exported symbol type, visibility, or default @@VER status."),
     ] {
         let _ = writeln!(out, ".TP");
         let _ = writeln!(out, ".B {id} ({name})");
@@ -589,6 +659,10 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "bincompat tree ./build/app \\-\\-sysroot=/mnt/rootfs \\-\\-fail\\-on\\-missing"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat exports /usr/lib/libz.so.1 \\-\\-filter='deflate*' \\-\\-format=html \\-\\-theme=dark \\-o exports.html"
     );
     let _ = writeln!(out, "bincompat explain BC002");
     let _ = writeln!(out, "bincompat explain \\-\\-list \\-\\-format=json");
@@ -650,6 +724,7 @@ mod tests {
             "scan",
             "check",
             "diff",
+            "exports",
             "tree",
             "explain",
             "targets",
@@ -665,7 +740,7 @@ mod tests {
         for code in [
             "BC001", "BC002", "BC003", "BC004", "BC005", "BC006", "BC007", "BC008", "BC009",
             "BC010", "BC011", "BC012", "BC013", "BC014", "BC015", "BC016", "BC101", "BC102",
-            "BC103", "BC104", "BC105", "BC106", "BC107",
+            "BC103", "BC104", "BC105", "BC106", "BC107", "BC201", "BC202", "BC203",
         ] {
             assert!(first.contains(code), "manpage missing rule code {code}");
         }

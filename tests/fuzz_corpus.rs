@@ -991,3 +991,327 @@ fn deterministic_json_snapshot_fuzz_stress_corpus_never_panics() {
     assert_eq!(ok_count + err_count, 2_200);
     assert!(err_count > 0);
 }
+
+fn seed_verdef_dso(le: bool, strip_sections: bool) -> (Vec<u8>, usize) {
+    let mut dynstr = StrTab::new();
+    let s_soname = dynstr.push("libfuzz.so.1");
+    let s_v1 = dynstr.push("FUZZ_1.0");
+    let s_v2 = dynstr.push("FUZZ_2.0");
+    let s_sym1 = dynstr.push("fuzz_a");
+    let s_sym2 = dynstr.push("fuzz_b");
+
+    // 3 verdef entries: BASE (28 bytes), FUZZ_1.0 (28 bytes), FUZZ_2.0 -> FUZZ_1.0 (36 bytes)
+    let mut verdef = Vec::new();
+    // [1] BASE
+    put_u16(&mut verdef, 1, le);
+    put_u16(&mut verdef, 1, le); // VER_FLG_BASE
+    put_u16(&mut verdef, 1, le);
+    put_u16(&mut verdef, 1, le);
+    put_u32(&mut verdef, 0x1111, le);
+    put_u32(&mut verdef, 20, le);
+    put_u32(&mut verdef, 28, le);
+    put_u32(&mut verdef, s_soname, le);
+    put_u32(&mut verdef, 0, le);
+    // [2] FUZZ_1.0
+    put_u16(&mut verdef, 1, le);
+    put_u16(&mut verdef, 0, le);
+    put_u16(&mut verdef, 2, le);
+    put_u16(&mut verdef, 1, le);
+    put_u32(&mut verdef, 0x2222, le);
+    put_u32(&mut verdef, 20, le);
+    put_u32(&mut verdef, 28, le);
+    put_u32(&mut verdef, s_v1, le);
+    put_u32(&mut verdef, 0, le);
+    // [3] FUZZ_2.0 -> FUZZ_1.0
+    put_u16(&mut verdef, 1, le);
+    put_u16(&mut verdef, 0, le);
+    put_u16(&mut verdef, 3, le);
+    put_u16(&mut verdef, 2, le);
+    put_u32(&mut verdef, 0x3333, le);
+    put_u32(&mut verdef, 20, le);
+    put_u32(&mut verdef, 0, le);
+    put_u32(&mut verdef, s_v2, le);
+    put_u32(&mut verdef, 8, le);
+    put_u32(&mut verdef, s_v1, le);
+    put_u32(&mut verdef, 0, le);
+
+    let mut dynsym = Vec::new();
+    let mut versym = Vec::new();
+    dynsym.extend_from_slice(&[0u8; 24]);
+    put_u16(&mut versym, 0, le);
+    for (name_off, vidx) in [(s_sym1, 2u16), (s_sym2, 3u16)] {
+        put_u32(&mut dynsym, name_off, le);
+        dynsym.push((1 << 4) | 2); // STB_GLOBAL | STT_FUNC
+        dynsym.push(0); // STV_DEFAULT
+        put_u16(&mut dynsym, 1, le);
+        put_u64(&mut dynsym, 0x1000, le);
+        put_u64(&mut dynsym, 32, le);
+        put_u16(&mut versym, vidx, le);
+    }
+
+    let mut hash = Vec::new();
+    put_u32(&mut hash, 1, le);
+    put_u32(&mut hash, 3, le);
+    for _ in 0..4 {
+        put_u32(&mut hash, 0, le);
+    }
+
+    let phoff = 64usize;
+    let payload_start = 64 + 2 * 56;
+    let mut body = vec![0u8; payload_start];
+    let dynstr_off = body.len();
+    body.extend_from_slice(&dynstr.bytes);
+    while body.len() % 8 != 0 {
+        body.push(0);
+    }
+    let dynsym_off = body.len();
+    body.extend_from_slice(&dynsym);
+    while body.len() % 8 != 0 {
+        body.push(0);
+    }
+    let versym_off = body.len();
+    body.extend_from_slice(&versym);
+    while body.len() % 8 != 0 {
+        body.push(0);
+    }
+    let verdef_off = body.len();
+    body.extend_from_slice(&verdef);
+    while body.len() % 8 != 0 {
+        body.push(0);
+    }
+    let hash_off = body.len();
+    body.extend_from_slice(&hash);
+    while body.len() % 8 != 0 {
+        body.push(0);
+    }
+
+    let mut dynamic = Vec::new();
+    for (tag, val) in [
+        (14i64, u64::from(s_soname)),
+        (5, dynstr_off as u64),
+        (10, dynstr.bytes.len() as u64),
+        (6, dynsym_off as u64),
+        (11, 24),
+        (4, hash_off as u64),
+        (0x6fff_fff0, versym_off as u64),
+        (0x6fff_fffc, verdef_off as u64),
+        (0x6fff_fffd, 3),
+        (0, 0),
+    ] {
+        put_i64(&mut dynamic, tag, le);
+        put_u64(&mut dynamic, val, le);
+    }
+    let dynamic_off = body.len();
+    body.extend_from_slice(&dynamic);
+    while body.len() % 8 != 0 {
+        body.push(0);
+    }
+    let load_end = body.len();
+
+    let (shoff, shnum) = if strip_sections {
+        (0u64, 0u16)
+    } else {
+        let sh_table_off = body.len() as u64;
+        push_shdr(&mut body, le, 0, 0, 0, 0, 0, 0, 0);
+        push_shdr(
+            &mut body,
+            le,
+            0,
+            3,
+            dynstr_off as u64,
+            dynstr.bytes.len() as u64,
+            0,
+            1,
+            0,
+        );
+        push_shdr(
+            &mut body,
+            le,
+            0,
+            11,
+            dynsym_off as u64,
+            dynsym.len() as u64,
+            1,
+            8,
+            24,
+        );
+        push_shdr(
+            &mut body,
+            le,
+            0,
+            0x6fff_ffff,
+            versym_off as u64,
+            versym.len() as u64,
+            2,
+            2,
+            2,
+        );
+        push_shdr(
+            &mut body,
+            le,
+            0,
+            0x6fff_fffd,
+            verdef_off as u64,
+            verdef.len() as u64,
+            1,
+            8,
+            0,
+        );
+        push_shdr(
+            &mut body,
+            le,
+            0,
+            6,
+            dynamic_off as u64,
+            dynamic.len() as u64,
+            1,
+            8,
+            16,
+        );
+        (sh_table_off, 6u16)
+    };
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, if le { 1 } else { 2 }, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3, le);
+    put_u16(&mut ehdr, 62, le);
+    put_u32(&mut ehdr, 1, le);
+    put_u64(&mut ehdr, 0, le);
+    put_u64(&mut ehdr, phoff as u64, le);
+    put_u64(&mut ehdr, shoff, le);
+    put_u32(&mut ehdr, 0, le);
+    put_u16(&mut ehdr, 64, le);
+    put_u16(&mut ehdr, 56, le);
+    put_u16(&mut ehdr, 2, le);
+    put_u16(&mut ehdr, if strip_sections { 0 } else { 64 }, le);
+    put_u16(&mut ehdr, shnum, le);
+    put_u16(&mut ehdr, 0, le);
+    body[0..64].copy_from_slice(&ehdr);
+
+    let mut phdrs = Vec::new();
+    for (ty, flags, off, sz) in [
+        (1u32, 5u32, 0u64, load_end as u64),
+        (2u32, 6u32, dynamic_off as u64, dynamic.len() as u64),
+    ] {
+        put_u32(&mut phdrs, ty, le);
+        put_u32(&mut phdrs, flags, le);
+        put_u64(&mut phdrs, off, le);
+        put_u64(&mut phdrs, off, le);
+        put_u64(&mut phdrs, off, le);
+        put_u64(&mut phdrs, sz, le);
+        put_u64(&mut phdrs, sz, le);
+        put_u64(&mut phdrs, 0x1000, le);
+    }
+    body[phoff..phoff + phdrs.len()].copy_from_slice(&phdrs);
+
+    (body, verdef_off)
+}
+
+#[test]
+fn deterministic_verdef_fuzz_stress_corpus_never_panics() {
+    let (seed_sec_le, vd_off_le) = seed_verdef_dso(true, false);
+    let (seed_strip_le, _) = seed_verdef_dso(true, true);
+    let (seed_sec_be, _) = seed_verdef_dso(false, false);
+    let (seed_strip_be, _) = seed_verdef_dso(false, true);
+
+    // Sanity check all 4 seeds parse cleanly
+    for seed in [&seed_sec_le, &seed_strip_le, &seed_sec_be, &seed_strip_be] {
+        let parsed = analyze_bytes(seed).unwrap();
+        assert_eq!(parsed.verdefs.len(), 3);
+        assert_eq!(parsed.exported_symbols.len(), 2);
+    }
+
+    // Explicit corrupt DT_VERDEF cases must return Err cleanly (never hang or panic):
+    // 1. Unsupported vd_version != 1
+    let mut bad_ver = seed_sec_le.clone();
+    bad_ver[vd_off_le..vd_off_le + 2].copy_from_slice(&2u16.to_le_bytes());
+    assert!(analyze_bytes(&bad_ver).is_err());
+
+    // 2. vd_cnt == 0
+    let mut zero_cnt = seed_sec_le.clone();
+    zero_cnt[vd_off_le + 6..vd_off_le + 8].copy_from_slice(&0u16.to_le_bytes());
+    assert!(analyze_bytes(&zero_cnt).is_err());
+
+    // 3. Duplicate vd_ndx (entry 2 given index 1)
+    let mut dup_ndx = seed_sec_le.clone();
+    dup_ndx[vd_off_le + 28 + 4..vd_off_le + 28 + 6].copy_from_slice(&1u16.to_le_bytes());
+    assert!(analyze_bytes(&dup_ndx).is_err());
+
+    // 4. Cyclic vd_next pointing backward to entry 0
+    let mut cyclic_vd = seed_sec_le.clone();
+    let back_step = (-28i32) as u32;
+    cyclic_vd[vd_off_le + 28 + 16..vd_off_le + 28 + 20].copy_from_slice(&back_step.to_le_bytes());
+    assert!(analyze_bytes(&cyclic_vd).is_err());
+
+    // 5. Cyclic vda_next in entry 3 (vd_cnt = 2, second aux points back -8 bytes)
+    let mut cyclic_vda = seed_sec_le.clone();
+    let entry3 = vd_off_le + 56;
+    let back_aux = (-8i32) as u32;
+    cyclic_vda[entry3 + 20 + 4..entry3 + 20 + 8].copy_from_slice(&0u32.to_le_bytes()); // vda_next == 0 with more cnt
+    assert!(analyze_bytes(&cyclic_vda).is_err());
+    let mut cyclic_vda_loop = seed_sec_le.clone();
+    cyclic_vda_loop[entry3 + 20 + 4..entry3 + 20 + 8].copy_from_slice(&back_aux.to_le_bytes());
+    assert!(analyze_bytes(&cyclic_vda_loop).is_err());
+
+    // 6. Deterministic 1,600-case mutation + truncation stress corpus over sectioned and stripped DSO seeds
+    let seeds = [seed_sec_le, seed_strip_le, seed_sec_be, seed_strip_be];
+    let mut rng = XorShift64::new(0x7e4d_ef00_c0de_2026);
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+
+    for iter in 0..1_600usize {
+        let mut buf = seeds[iter % seeds.len()].clone();
+        match iter % 5 {
+            0 => {
+                // Truncate at arbitrary offset
+                let cut = rng.next_usize(buf.len());
+                buf.truncate(cut);
+            }
+            1 => {
+                // Mutate bytes specifically inside the verdef / dynamic region
+                let start = vd_off_le.min(buf.len().saturating_sub(1));
+                let span = buf.len().saturating_sub(start).max(1);
+                for _ in 0..(1 + rng.next_usize(10)) {
+                    let pos = start + rng.next_usize(span);
+                    if pos < buf.len() {
+                        buf[pos] = rng.next_u8();
+                    }
+                }
+            }
+            2 => {
+                // Inject extreme u32 offsets (0xffff_ffff, 0x8000_0000, 0x0000_0000) into verdef bytes
+                let patterns = [
+                    0u32,
+                    1,
+                    20,
+                    0x7fff_ffff,
+                    0x8000_0000,
+                    0xffff_fffe,
+                    0xffff_ffff,
+                ];
+                for _ in 0..3 {
+                    if buf.len() >= 68 {
+                        let pos = 64 + rng.next_usize(buf.len() - 68);
+                        let pat = patterns[rng.next_usize(patterns.len())].to_le_bytes();
+                        buf[pos..pos + 4].copy_from_slice(&pat);
+                    }
+                }
+            }
+            _ => {
+                // General random byte flips across the binary
+                for _ in 0..(1 + rng.next_usize(12)) {
+                    let pos = rng.next_usize(buf.len());
+                    buf[pos] ^= 1u8 << (rng.next_usize(8));
+                }
+            }
+        }
+        match analyze_bytes(&buf) {
+            Ok(_) => ok_count += 1,
+            Err(_) => err_count += 1,
+        }
+    }
+
+    assert_eq!(ok_count + err_count, 1_600);
+    assert!(err_count > 0);
+}

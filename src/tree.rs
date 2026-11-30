@@ -665,6 +665,7 @@ impl<'a> ResolverState<'a> {
                     &resolved_path,
                     AnalyzeOptions {
                         include_attributed_symbols: false,
+                        include_exports: false,
                     },
                 )?;
                 let meta = (
@@ -793,6 +794,7 @@ pub fn resolve_dependency_tree(root_path: &Path, options: &TreeOptions) -> Resul
         root_path,
         AnalyzeOptions {
             include_attributed_symbols: false,
+            include_exports: false,
         },
     )?;
     let root_arch = probe_elf64_arch(root_path).ok_or_else(|| {

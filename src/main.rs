@@ -10,15 +10,17 @@ use std::thread;
 
 use bincompat::{
     analyze_file, analyze_file_with_options, collect_candidate_files, diff_analyses_with_options,
-    diff_directories, diff_directory_and_snapshot, diff_snapshot_and_directory, diff_snapshots,
-    discover_targets, is_json_snapshot_file, load_policy_config, load_scan_snapshot, lookup_rule,
-    render_batch_diff, render_check_with_options, render_completions, render_diff,
-    render_explain_list, render_explain_rule, render_manpage, render_scan_with_options,
-    render_targets, render_tree, resolve_dependency_tree, try_analyze_elf64_file,
-    write_batch_check_with_report_options, write_batch_scan_with_report_options, AnalyzeOptions,
-    BatchCheckEntry, BatchReportOptions, BatchScanEntry, BinaryAnalysis, BincompatError,
-    CandidatePath, DiffOptions, DiscoverOptions, OutputFormat, Policy, RelroStatus, Result,
-    ScanSnapshot, Shell, SnapshotEntry, TreeOptions, Version,
+    diff_directories, diff_directory_and_snapshot_with_mode, diff_exported_abi_only,
+    diff_snapshot_and_directory_with_mode, diff_snapshots_with_mode, discover_targets,
+    is_json_snapshot_file, load_policy_config, load_scan_snapshot_with_kind, lookup_rule,
+    render_batch_diff, render_batch_exports, render_check_with_options, render_completions,
+    render_diff, render_explain_list, render_explain_rule, render_exports, render_manpage,
+    render_scan_with_options, render_targets, render_tree, resolve_dependency_tree,
+    try_analyze_elf64_file, write_batch_check_with_report_options,
+    write_batch_scan_with_report_options, AnalyzeOptions, BatchCheckEntry, BatchExportEntry,
+    BatchReportOptions, BatchScanEntry, BinaryAnalysis, BincompatError, CandidatePath, DiffOptions,
+    DiscoverOptions, ExportReportOptions, HtmlTheme, OutputFormat, Policy, RelroStatus, Result,
+    ScanSnapshot, Shell, SnapshotEntry, SnapshotKind, TreeOptions, Version,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -33,6 +35,7 @@ USAGE:
   bincompat scan <path>... [options] [-- <path>...]
   bincompat check <path>... [options] [-- <path>...]
   bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
+  bincompat exports <path>... [options] [-- <path>...]
   bincompat tree <binary> [options] [-- <binary>]
   bincompat explain <RULE_ID|--list> [--format text|json] [--out <FILE>]
   bincompat targets [--format text|json|markdown|github|html] [--out <FILE>]
@@ -92,7 +95,15 @@ DIFF OPTIONS:
   --ignore-rpath               Ignore DT_RPATH and DT_RUNPATH changes (BC104)
   --ignore-interp              Ignore PT_INTERP dynamic linker changes (BC106)
   --ignore-hardening           Ignore hardening and GNU property ISA regressions (BC105/BC107)
+  --check-exports              Audit exported dynamic symbols and DT_VERDEF (BC201..BC203)
+  --ignore-exports             Skip automatic exported ABI auditing on shared libraries
   -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
+
+EXPORTS OPTIONS:
+  -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
+  --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
+  --filter <GLOB>              Filter exported symbols by * / ? glob (bare or qualified name)
+  --theme <THEME>              HTML report theme: auto (default), dark, or light
 
 TREE OPTIONS:
   --search-path <DIR>          Extra library search directory (repeatable)
@@ -191,6 +202,8 @@ OPTIONS:
   --ignore-rpath               Ignore DT_RPATH and DT_RUNPATH changes (BC104)
   --ignore-interp              Ignore PT_INTERP dynamic linker changes (BC106)
   --ignore-hardening           Ignore hardening and GNU property ISA regressions (BC105/BC107)
+  --check-exports              Audit exported symbols and DT_VERDEF nodes (BC201..BC203)
+  --ignore-exports             Skip automatic exported ABI auditing on shared libraries
   --format <FMT>               Output format: text (default), json, markdown, sarif, github, html
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
@@ -202,6 +215,28 @@ Either side may be a live ELF64 binary, a directory, or a saved `bincompat scan 
 snapshot file (single-binary or batch). When both sides are directories or batch snapshots,
 ELF64 binaries are paired by relative path; exit code 1 is returned if any matched binary has
 regressions, while added and removed binaries are listed in the report.
+";
+
+const EXPORTS_USAGE: &str = "\
+bincompat exports - Inspect exported ELF64 dynamic symbols and DT_VERDEF version definitions
+
+USAGE:
+  bincompat exports [options] [--] <path>...
+
+OPTIONS:
+  -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
+  --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
+  --filter <GLOB>              Only show exported symbols matching GLOB (* and ?, bare or @@VER)
+  --format <FMT>               Output format: text (default), json, html
+  --theme <THEME>              HTML color theme: auto (default), dark, light
+  -o, --out <FILE>             Write report to FILE instead of stdout
+  -h, --help                   Show this help message
+  --                           End of options (allows paths starting with '-')
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+Parses SHT_GNU_VERDEF / DT_VERDEF (including stripped binaries via PT_DYNAMIC), pairs defined
+global/weak/unique exports with SHT_GNU_VERSYM (@@VER default vs @VER hidden compat), and skips
+STV_HIDDEN/STV_INTERNAL and VER_NDX_LOCAL symbols.
 ";
 
 const TREE_USAGE: &str = "\
@@ -230,14 +265,14 @@ Candidate libraries are validated for matching ELF64 class, endianness, and e_ma
 ";
 
 const EXPLAIN_USAGE: &str = "\
-bincompat explain - Explain a policy check or diff rule ID (BC001..BC016, BC101..BC107)
+bincompat explain - Explain a policy check, diff, or exported ABI rule ID (BC001..BC016, BC101..BC107, BC201..BC203)
 
 USAGE:
   bincompat explain <RULE_ID> [--format text|json] [--out <FILE>]
   bincompat explain --list [--format text|json] [--out <FILE>]
 
 OPTIONS:
-  --list                       List all 23 check and diff rules with summaries
+  --list                       List all 26 check, diff, and export rules with summaries
   --format <FMT>               Output format: text (default) or json
   -o, --out <FILE>             Write output to FILE instead of stdout
   -h, --help                   Show this help message
@@ -291,6 +326,7 @@ enum HelpTopic {
     Scan,
     Check,
     Diff,
+    Exports,
     Tree,
     Explain,
     Targets,
@@ -305,6 +341,7 @@ impl HelpTopic {
             Self::Scan => SCAN_USAGE,
             Self::Check => CHECK_USAGE,
             Self::Diff => DIFF_USAGE,
+            Self::Exports => EXPORTS_USAGE,
             Self::Tree => TREE_USAGE,
             Self::Explain => EXPLAIN_USAGE,
             Self::Targets => TARGETS_USAGE,
@@ -363,6 +400,15 @@ enum Command {
         recursive: bool,
         excludes: Vec<String>,
         options: DiffOptions,
+    },
+    Exports {
+        paths: Vec<PathBuf>,
+        format: OutputFormat,
+        theme: HtmlTheme,
+        filter: Option<String>,
+        out: Option<PathBuf>,
+        recursive: bool,
+        excludes: Vec<String>,
     },
     Tree {
         path: PathBuf,
@@ -576,7 +622,7 @@ fn run(args: &[String]) -> Result<u8> {
                 let raw_id = rule_id.as_deref().unwrap_or("");
                 let doc = lookup_rule(raw_id).ok_or_else(|| {
                     BincompatError::InvalidArgument(format!(
-                        "unknown rule ID '{raw_id}' (expected BC001..BC016 or BC101..BC107; run `bincompat explain --list`)"
+                        "unknown rule ID '{raw_id}' (expected BC001..BC016, BC101..BC107, or BC201..BC203; run `bincompat explain --list`)"
                     ))
                 })?;
                 render_explain_rule(format, doc)?
@@ -625,6 +671,7 @@ fn run(args: &[String]) -> Result<u8> {
             )?;
             let analyze_opts = AnalyzeOptions {
                 include_attributed_symbols: matches!(format, OutputFormat::Json) || all_symbols,
+                include_exports: false,
             };
             let (entries, skipped_non_elf) = process_candidates(&collected.files, |cand| {
                 let maybe_analysis = if cand.explicit {
@@ -733,11 +780,15 @@ fn run(args: &[String]) -> Result<u8> {
                         excludes,
                     },
                 )?;
+                let check_opts = AnalyzeOptions {
+                    include_attributed_symbols: true,
+                    include_exports: false,
+                };
                 let (entries, skipped_non_elf) = process_candidates(&collected.files, |cand| {
                     let maybe_analysis = if cand.explicit {
-                        Some(analyze_file(&cand.path)?)
+                        Some(analyze_file_with_options(&cand.path, check_opts)?)
                     } else {
-                        try_analyze_elf64_file(&cand.path, AnalyzeOptions::default())?
+                        try_analyze_elf64_file(&cand.path, check_opts)?
                     };
                     Ok(maybe_analysis.map(|mut analysis| {
                         let evaluation = policy.evaluate(&analysis);
@@ -804,10 +855,11 @@ fn run(args: &[String]) -> Result<u8> {
                         entries,
                         skipped_non_elf,
                         excluded,
+                        exports_only,
                     },
                     DiffInput::Dir(c_dir),
                 ) => {
-                    let report = diff_snapshot_and_directory(
+                    let report = diff_snapshot_and_directory_with_mode(
                         &label,
                         &entries,
                         skipped_non_elf,
@@ -815,6 +867,7 @@ fn run(args: &[String]) -> Result<u8> {
                         &c_dir,
                         discover_opts,
                         options,
+                        exports_only,
                     )?;
                     if !(quiet && report.passed && out.is_none()) {
                         let rendered = render_batch_diff(format, &report);
@@ -829,9 +882,10 @@ fn run(args: &[String]) -> Result<u8> {
                         entries,
                         skipped_non_elf,
                         excluded,
+                        exports_only,
                     },
                 ) => {
-                    let report = diff_directory_and_snapshot(
+                    let report = diff_directory_and_snapshot_with_mode(
                         &b_dir,
                         &label,
                         &entries,
@@ -839,6 +893,7 @@ fn run(args: &[String]) -> Result<u8> {
                         excluded,
                         discover_opts,
                         options,
+                        exports_only,
                     )?;
                     if !(quiet && report.passed && out.is_none()) {
                         let rendered = render_batch_diff(format, &report);
@@ -852,15 +907,17 @@ fn run(args: &[String]) -> Result<u8> {
                         entries: b_entries,
                         skipped_non_elf: b_skipped,
                         excluded: b_excluded,
+                        exports_only: b_exports_only,
                     },
                     DiffInput::BatchSnapshot {
                         label: c_label,
                         entries: c_entries,
                         skipped_non_elf: c_skipped,
                         excluded: c_excluded,
+                        exports_only: c_exports_only,
                     },
                 ) => {
-                    let report = diff_snapshots(
+                    let report = diff_snapshots_with_mode(
                         &b_label,
                         &b_entries,
                         b_skipped,
@@ -871,6 +928,7 @@ fn run(args: &[String]) -> Result<u8> {
                         c_excluded,
                         &excludes,
                         options,
+                        b_exports_only || c_exports_only,
                     )?;
                     if !(quiet && report.passed && out.is_none()) {
                         let rendered = render_batch_diff(format, &report);
@@ -897,23 +955,35 @@ fn run(args: &[String]) -> Result<u8> {
                         .to_string(),
                 )),
                 (base_single, cand_single) => {
-                    let (base_label, base_analysis) = match base_single {
+                    let (base_label, base_analysis, base_exports_only) = match base_single {
                         DiffInput::SingleElf(path) => {
                             let analysis = analyze_file(&path)?;
-                            (path.display().to_string(), analysis)
+                            (path.display().to_string(), analysis, false)
                         }
-                        DiffInput::SingleSnapshot { label, analysis } => (label, *analysis),
+                        DiffInput::SingleSnapshot {
+                            label,
+                            analysis,
+                            exports_only,
+                        } => (label, *analysis, exports_only),
                         _ => unreachable!(),
                     };
-                    let (cand_label, cand_analysis) = match cand_single {
+                    let (cand_label, cand_analysis, cand_exports_only) = match cand_single {
                         DiffInput::SingleElf(path) => {
                             let analysis = analyze_file(&path)?;
-                            (path.display().to_string(), analysis)
+                            (path.display().to_string(), analysis, false)
                         }
-                        DiffInput::SingleSnapshot { label, analysis } => (label, *analysis),
+                        DiffInput::SingleSnapshot {
+                            label,
+                            analysis,
+                            exports_only,
+                        } => (label, *analysis, exports_only),
                         _ => unreachable!(),
                     };
-                    let diff = diff_analyses_with_options(&base_analysis, &cand_analysis, options);
+                    let diff = if base_exports_only || cand_exports_only {
+                        diff_exported_abi_only(&base_analysis, &cand_analysis, options)
+                    } else {
+                        diff_analyses_with_options(&base_analysis, &cand_analysis, options)
+                    };
                     if !(quiet && diff.passed && out.is_none()) {
                         let rendered = render_diff(format, &base_label, &cand_label, &diff);
                         emit_output(&rendered, out.as_deref())?;
@@ -921,6 +991,67 @@ fn run(args: &[String]) -> Result<u8> {
                     Ok(if diff.passed { 0 } else { 1 })
                 }
             }
+        }
+        Command::Exports {
+            paths,
+            format,
+            theme,
+            filter,
+            out,
+            recursive,
+            excludes,
+        } => {
+            let export_analyze_opts = AnalyzeOptions {
+                include_attributed_symbols: false,
+                include_exports: true,
+            };
+            let report_opts = ExportReportOptions {
+                filter: filter.as_deref(),
+                theme,
+            };
+            if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
+                let path = &paths[0];
+                let analysis = analyze_file_with_options(path, export_analyze_opts)?;
+                let rendered =
+                    render_exports(format, &path.display().to_string(), &analysis, report_opts)?;
+                emit_output(&rendered, out.as_deref())?;
+                return Ok(0);
+            }
+
+            let collected = collect_candidate_files(
+                &paths,
+                &DiscoverOptions {
+                    recursive,
+                    excludes,
+                },
+            )?;
+            let (entries, skipped_non_elf) = process_candidates(&collected.files, |cand| {
+                let maybe_analysis = if cand.explicit {
+                    Some(analyze_file_with_options(&cand.path, export_analyze_opts)?)
+                } else {
+                    try_analyze_elf64_file(&cand.path, export_analyze_opts)?
+                };
+                Ok(maybe_analysis.map(|analysis| BatchExportEntry {
+                    path: cand.path.display().to_string(),
+                    analysis,
+                }))
+            })?;
+            if entries.is_empty() {
+                return Err(no_elf_targets_error(
+                    skipped_non_elf,
+                    collected.excluded,
+                    recursive,
+                ));
+            }
+            let rendered = render_batch_exports(
+                format,
+                &entries,
+                skipped_non_elf,
+                collected.excluded,
+                report_opts,
+            )?;
+            emit_output(&rendered, out.as_deref())?;
+            Ok(0)
         }
         Command::Tree {
             path,
@@ -948,12 +1079,14 @@ enum DiffInput {
     SingleSnapshot {
         label: String,
         analysis: Box<BinaryAnalysis>,
+        exports_only: bool,
     },
     BatchSnapshot {
         label: String,
         entries: Vec<SnapshotEntry>,
         skipped_non_elf: usize,
         excluded: usize,
+        exports_only: bool,
     },
 }
 
@@ -967,10 +1100,14 @@ fn classify_diff_input(path: &Path) -> Result<DiffInput> {
     }
     if is_json_snapshot_file(path)? {
         let label = path.display().to_string();
-        return match load_scan_snapshot(path)? {
-            ScanSnapshot::Single { analysis, .. } => {
-                Ok(DiffInput::SingleSnapshot { label, analysis })
-            }
+        let (snapshot, kind) = load_scan_snapshot_with_kind(path)?;
+        let exports_only = kind == SnapshotKind::ExportsOnly;
+        return match snapshot {
+            ScanSnapshot::Single { analysis, .. } => Ok(DiffInput::SingleSnapshot {
+                label,
+                analysis,
+                exports_only,
+            }),
             ScanSnapshot::Batch {
                 entries,
                 skipped_non_elf,
@@ -980,6 +1117,7 @@ fn classify_diff_input(path: &Path) -> Result<DiffInput> {
                 entries,
                 skipped_non_elf,
                 excluded,
+                exports_only,
             }),
         };
     }
@@ -989,7 +1127,7 @@ fn classify_diff_input(path: &Path) -> Result<DiffInput> {
 fn parse_args(args: &[String]) -> Result<Command> {
     if args.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "missing subcommand (expected 'scan', 'check', 'diff', 'tree', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
+            "missing subcommand (expected 'scan', 'check', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
                 .to_string(),
         ));
     }
@@ -1005,9 +1143,10 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "scan" => parse_scan_args(&args[1..]),
         "check" => parse_check_args(&args[1..]),
         "diff" => parse_diff_args(&args[1..]),
+        "exports" => parse_exports_args(&args[1..]),
         "tree" => parse_tree_args(&args[1..]),
         other => Err(BincompatError::InvalidArgument(format!(
-            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'tree', 'explain', 'targets', 'completions', or 'man')"
+            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man')"
         ))),
     }
 }
@@ -1020,6 +1159,7 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         "scan" => HelpTopic::Scan,
         "check" => HelpTopic::Check,
         "diff" => HelpTopic::Diff,
+        "exports" => HelpTopic::Exports,
         "tree" => HelpTopic::Tree,
         "explain" => HelpTopic::Explain,
         "targets" => HelpTopic::Targets,
@@ -1027,11 +1167,108 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         "man" => HelpTopic::Man,
         other => {
             return Err(BincompatError::InvalidArgument(format!(
-                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'tree', 'explain', 'targets', 'completions', or 'man')"
+                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man')"
             )));
         }
     };
     Ok(Command::Help(topic))
+}
+
+fn parse_exports_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Exports));
+    }
+
+    let mut paths: Vec<PathBuf> = Vec::new();
+    let mut format = OutputFormat::Text;
+    let mut theme = HtmlTheme::Auto;
+    let mut filter: Option<String> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut recursive = false;
+    let mut excludes: Vec<String> = Vec::new();
+    let mut after_sentinel = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            paths.push(PathBuf::from(arg));
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Exports));
+            }
+            "-r" | "--recursive" => {
+                reject_inline_value(flag, inline)?;
+                recursive = true;
+            }
+            "--exclude" => {
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--exclude", inline, "glob pattern")?;
+                excludes.push(raw.to_string());
+            }
+            "--filter" => {
+                let raw = take_non_empty_value(args, &mut idx, "--filter", inline, "glob pattern")?;
+                filter = Some(raw.to_string());
+            }
+            "--format" => {
+                let raw = take_value(args, &mut idx, "--format", inline)?;
+                format = OutputFormat::parse(raw)?;
+                if !matches!(
+                    format,
+                    OutputFormat::Text | OutputFormat::Json | OutputFormat::Html
+                ) {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "exports does not support --format {raw} (expected text, json, or html)"
+                    )));
+                }
+            }
+            "--theme" => {
+                let raw = take_value(args, &mut idx, "--theme", inline)?;
+                theme = HtmlTheme::parse(raw)?;
+            }
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
+                out = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unknown option '{arg}'"
+                )));
+            }
+            positional => {
+                paths.push(PathBuf::from(positional));
+            }
+        }
+        idx += 1;
+    }
+
+    if paths.is_empty() {
+        return Err(BincompatError::InvalidArgument(
+            "usage: bincompat exports <path>... [-r|--recursive] [--exclude <GLOB>] [--filter <GLOB>] [--format text|json|html] [--theme auto|dark|light] [--out <FILE>]"
+                .to_string(),
+        ));
+    }
+
+    Ok(Command::Exports {
+        paths,
+        format,
+        theme,
+        filter,
+        out,
+        recursive,
+        excludes,
+    })
 }
 
 fn parse_tree_args(args: &[String]) -> Result<Command> {
@@ -1643,6 +1880,14 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 options.ignore_hardening = true;
             }
+            "--check-exports" => {
+                reject_inline_value(flag, inline)?;
+                options.check_exports = true;
+            }
+            "--ignore-exports" => {
+                reject_inline_value(flag, inline)?;
+                options.ignore_exports = true;
+            }
             other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
                     "unknown option '{arg}'"
@@ -2067,6 +2312,38 @@ mod tests {
             Command::Help(HelpTopic::Tree)
         );
         assert_eq!(
+            parse_args(&strs(&["help", "exports"])).unwrap(),
+            Command::Help(HelpTopic::Exports)
+        );
+        assert_eq!(
+            parse_args(&strs(&[
+                "exports",
+                "-r",
+                "--exclude=*.debug",
+                "--filter=foo_*",
+                "--format=html",
+                "--theme=dark",
+                "-o",
+                "abi.html",
+                "--",
+                "-libfoo.so"
+            ]))
+            .unwrap(),
+            Command::Exports {
+                paths: vec![PathBuf::from("-libfoo.so")],
+                format: OutputFormat::Html,
+                theme: HtmlTheme::Dark,
+                filter: Some("foo_*".to_string()),
+                out: Some(PathBuf::from("abi.html")),
+                recursive: true,
+                excludes: vec!["*.debug".to_string()],
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["exports", "--help"])).unwrap(),
+            Command::Help(HelpTopic::Exports)
+        );
+        assert_eq!(
             parse_args(&strs(&[
                 "tree",
                 "--search-path=/opt/a",
@@ -2336,6 +2613,7 @@ mod tests {
             "--ignore-rpath",
             "--ignore-interp",
             "--ignore-hardening",
+            "--check-exports",
             "--format=github",
             "-q",
             "--out=diff.txt",
@@ -2359,6 +2637,8 @@ mod tests {
                     ignore_rpath: true,
                     ignore_interp: true,
                     ignore_hardening: true,
+                    check_exports: true,
+                    ignore_exports: false,
                 },
             }
         );
@@ -2461,6 +2741,15 @@ mod tests {
             &["tree", "--format=sarif", "a.elf"],
             &["tree", "--format=github", "a.elf"],
             &["tree", "--out=", "a.elf"],
+            &["exports"],
+            &["exports", "--filter=", "lib.so"],
+            &["exports", "--exclude=", "lib.so"],
+            &["exports", "--format=sarif", "lib.so"],
+            &["exports", "--theme=neon", "lib.so"],
+            &["exports", "--recursive=true", "lib.so"],
+            &["exports", "--out=", "lib.so"],
+            &["diff", "--check-exports=true", "a.so", "b.so"],
+            &["diff", "--ignore-exports=1", "a.so", "b.so"],
         ];
 
         for case in invalid_cases {
