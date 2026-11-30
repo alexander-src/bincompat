@@ -1,10 +1,16 @@
 use std::collections::{BTreeMap, BTreeSet};
 use std::path::{Path, PathBuf};
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
-use crate::elf::{analyze_file, AttributedSymbol, BinaryAnalysis};
+use crate::elf::{
+    analyze_file, try_analyze_elf64_file, AnalyzeOptions, AttributedSymbol, BinaryAnalysis,
+};
 use crate::error::{BincompatError, Result};
 use crate::version::{Version, VersionTag};
-use crate::walk::{discover_targets, DiscoverOptions};
+use crate::walk::{collect_candidate_files, is_elf64_file, CandidatePath, DiscoverOptions};
+
+const DIFF_PARALLEL_THRESHOLD: usize = 16;
 
 /// Selective ignore filters for `bincompat diff`.
 #[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
@@ -451,14 +457,215 @@ pub fn diff_directories(
     discover_options: DiscoverOptions,
     diff_options: DiffOptions,
 ) -> Result<BatchDiffReport> {
-    let base_discovered =
-        discover_targets(&[baseline_dir.to_path_buf()], discover_options.clone())?;
-    let cand_discovered =
-        discover_targets(&[candidate_dir.to_path_buf()], discover_options.clone())?;
+    let base_candidates =
+        collect_candidate_files(&[baseline_dir.to_path_buf()], &discover_options)?;
+    let cand_candidates =
+        collect_candidate_files(&[candidate_dir.to_path_buf()], &discover_options)?;
+    let base_excluded = base_candidates.excluded;
+    let cand_excluded = cand_candidates.excluded;
 
-    if base_discovered.elf_files.is_empty() && cand_discovered.elf_files.is_empty() {
-        let skipped = base_discovered.skipped_non_elf + cand_discovered.skipped_non_elf;
-        let excluded = base_discovered.excluded + cand_discovered.excluded;
+    let base_map = index_candidates_by_relative_path(baseline_dir, base_candidates.files);
+    let cand_map = index_candidates_by_relative_path(candidate_dir, cand_candidates.files);
+
+    let mut all_rel: BTreeSet<&str> = BTreeSet::new();
+    all_rel.extend(base_map.keys().map(String::as_str));
+    all_rel.extend(cand_map.keys().map(String::as_str));
+
+    enum DiffWorkItem<'a> {
+        Pair(&'a str, &'a PathBuf, &'a PathBuf),
+        BaseOnly(&'a str, &'a PathBuf),
+        CandOnly(&'a str, &'a PathBuf),
+    }
+
+    let mut work_items: Vec<DiffWorkItem<'_>> = Vec::with_capacity(all_rel.len());
+    for rel in all_rel {
+        match (base_map.get(rel), cand_map.get(rel)) {
+            (Some(base_path), Some(cand_path)) => {
+                work_items.push(DiffWorkItem::Pair(rel, base_path, cand_path));
+            }
+            (Some(base_path), None) => {
+                work_items.push(DiffWorkItem::BaseOnly(rel, base_path));
+            }
+            (None, Some(cand_path)) => {
+                work_items.push(DiffWorkItem::CandOnly(rel, cand_path));
+            }
+            (None, None) => {}
+        }
+    }
+
+    #[derive(Default)]
+    struct DiffWorkerOutput {
+        entries: Vec<(usize, BatchDiffEntry)>,
+        added: Vec<(usize, String)>,
+        removed: Vec<(usize, String)>,
+        base_skipped: usize,
+        cand_skipped: usize,
+        err: Option<(usize, BincompatError)>,
+    }
+
+    let process_into =
+        |idx: usize, item: &DiffWorkItem<'_>, acc: &mut DiffWorkerOutput| -> Result<()> {
+            match *item {
+                DiffWorkItem::Pair(rel, base_path, cand_path) => {
+                    let no_syms = AnalyzeOptions {
+                        include_attributed_symbols: false,
+                    };
+                    let base_opt = try_analyze_elf64_file(base_path, no_syms)?;
+                    let cand_opt = try_analyze_elf64_file(cand_path, no_syms)?;
+                    match (base_opt, cand_opt) {
+                        (Some(base_analysis), Some(mut cand_analysis)) => {
+                            if candidate_needs_symbol_attribution(&base_analysis, &cand_analysis) {
+                                cand_analysis = analyze_file(cand_path)?;
+                            }
+                            let diff = diff_analyses_with_options(
+                                &base_analysis,
+                                &cand_analysis,
+                                diff_options,
+                            );
+                            acc.entries.push((
+                                idx,
+                                BatchDiffEntry {
+                                    relative_path: rel.to_string(),
+                                    baseline_path: base_path.display().to_string(),
+                                    candidate_path: cand_path.display().to_string(),
+                                    diff,
+                                },
+                            ));
+                        }
+                        (None, Some(_)) => {
+                            acc.base_skipped += 1;
+                            acc.added.push((idx, rel.to_string()));
+                        }
+                        (Some(_), None) => {
+                            acc.cand_skipped += 1;
+                            acc.removed.push((idx, rel.to_string()));
+                        }
+                        (None, None) => {
+                            acc.base_skipped += 1;
+                            acc.cand_skipped += 1;
+                        }
+                    }
+                }
+                DiffWorkItem::BaseOnly(rel, base_path) => {
+                    if is_elf64_file(base_path)? {
+                        acc.removed.push((idx, rel.to_string()));
+                    } else {
+                        acc.base_skipped += 1;
+                    }
+                }
+                DiffWorkItem::CandOnly(rel, cand_path) => {
+                    if is_elf64_file(cand_path)? {
+                        acc.added.push((idx, rel.to_string()));
+                    } else {
+                        acc.cand_skipped += 1;
+                    }
+                }
+            }
+            Ok(())
+        };
+
+    let workers = if work_items.len() >= DIFF_PARALLEL_THRESHOLD {
+        thread::available_parallelism()
+            .map(|n| n.get())
+            .unwrap_or(1)
+            .min(2)
+            .min(work_items.len())
+    } else {
+        1
+    };
+
+    let (entries, added, removed, base_skipped, cand_skipped) = if workers <= 1 {
+        let mut acc = DiffWorkerOutput::default();
+        for (idx, item) in work_items.iter().enumerate() {
+            process_into(idx, item, &mut acc)?;
+        }
+        (
+            acc.entries.into_iter().map(|(_, e)| e).collect::<Vec<_>>(),
+            acc.added.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+            acc.removed.into_iter().map(|(_, s)| s).collect::<Vec<_>>(),
+            acc.base_skipped,
+            acc.cand_skipped,
+        )
+    } else {
+        let next_idx = AtomicUsize::new(0);
+        let first_err = AtomicUsize::new(usize::MAX);
+        let run_worker = || {
+            let mut acc = DiffWorkerOutput::default();
+            loop {
+                let start = next_idx.fetch_add(16, Ordering::Relaxed);
+                if start >= work_items.len() || start >= first_err.load(Ordering::Relaxed) {
+                    break;
+                }
+                let end = (start + 16).min(work_items.len());
+                for (idx, item) in work_items.iter().enumerate().take(end).skip(start) {
+                    if idx >= first_err.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if let Err(err) = process_into(idx, item, &mut acc) {
+                        first_err.fetch_min(idx, Ordering::Relaxed);
+                        acc.err = Some((idx, err));
+                        break;
+                    }
+                }
+            }
+            acc
+        };
+
+        let worker_results: Vec<DiffWorkerOutput> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers - 1);
+            for _ in 0..(workers - 1) {
+                handles.push(scope.spawn(run_worker));
+            }
+            let main_output = run_worker();
+            let mut results = Vec::with_capacity(workers);
+            results.push(main_output);
+            for h in handles {
+                results.push(h.join().expect("diff worker panicked"));
+            }
+            results
+        });
+
+        drop(work_items);
+        drop(base_map);
+        drop(cand_map);
+
+        let mut earliest_err: Option<(usize, BincompatError)> = None;
+        let mut base_skipped = 0usize;
+        let mut cand_skipped = 0usize;
+        let total_entries: usize = worker_results.iter().map(|o| o.entries.len()).sum();
+        let mut indexed_entries = Vec::with_capacity(total_entries);
+        let mut indexed_added = Vec::new();
+        let mut indexed_removed = Vec::new();
+        for output in worker_results {
+            if let Some((idx, err)) = output.err {
+                if earliest_err.as_ref().map(|(e, _)| idx < *e).unwrap_or(true) {
+                    earliest_err = Some((idx, err));
+                }
+            }
+            base_skipped += output.base_skipped;
+            cand_skipped += output.cand_skipped;
+            indexed_entries.extend(output.entries);
+            indexed_added.extend(output.added);
+            indexed_removed.extend(output.removed);
+        }
+        if let Some((_, err)) = earliest_err {
+            return Err(err);
+        }
+        indexed_entries.sort_unstable_by_key(|(idx, _)| *idx);
+        indexed_added.sort_unstable_by_key(|(idx, _)| *idx);
+        indexed_removed.sort_unstable_by_key(|(idx, _)| *idx);
+        (
+            indexed_entries.into_iter().map(|(_, e)| e).collect(),
+            indexed_added.into_iter().map(|(_, s)| s).collect(),
+            indexed_removed.into_iter().map(|(_, s)| s).collect(),
+            base_skipped,
+            cand_skipped,
+        )
+    };
+
+    if entries.is_empty() && added.is_empty() && removed.is_empty() {
+        let skipped = base_skipped + cand_skipped;
+        let excluded = base_excluded + cand_excluded;
         let excl = if excluded > 0 {
             format!(", excluded {excluded} path(s)")
         } else {
@@ -476,40 +683,6 @@ pub fn diff_directories(
         )));
     }
 
-    let base_map = index_by_relative_path(baseline_dir, &base_discovered.elf_files);
-    let cand_map = index_by_relative_path(candidate_dir, &cand_discovered.elf_files);
-
-    let mut all_rel: BTreeSet<&str> = BTreeSet::new();
-    all_rel.extend(base_map.keys().map(String::as_str));
-    all_rel.extend(cand_map.keys().map(String::as_str));
-
-    let mut entries = Vec::new();
-    let mut added = Vec::new();
-    let mut removed = Vec::new();
-
-    for rel in all_rel {
-        match (base_map.get(rel), cand_map.get(rel)) {
-            (Some(base_path), Some(cand_path)) => {
-                let base_analysis = analyze_file(base_path)?;
-                let cand_analysis = analyze_file(cand_path)?;
-                let diff = diff_analyses_with_options(&base_analysis, &cand_analysis, diff_options);
-                entries.push(BatchDiffEntry {
-                    relative_path: rel.to_string(),
-                    baseline_path: base_path.display().to_string(),
-                    candidate_path: cand_path.display().to_string(),
-                    diff,
-                });
-            }
-            (None, Some(_)) => {
-                added.push(rel.to_string());
-            }
-            (Some(_), None) => {
-                removed.push(rel.to_string());
-            }
-            (None, None) => {}
-        }
-    }
-
     let passed = entries.iter().all(|e| e.diff.passed);
     Ok(BatchDiffReport {
         baseline_root: baseline_dir.display().to_string(),
@@ -518,22 +691,47 @@ pub fn diff_directories(
         entries,
         added,
         removed,
-        baseline_skipped_non_elf: base_discovered.skipped_non_elf,
-        candidate_skipped_non_elf: cand_discovered.skipped_non_elf,
-        baseline_excluded: base_discovered.excluded,
-        candidate_excluded: cand_discovered.excluded,
+        baseline_skipped_non_elf: base_skipped,
+        candidate_skipped_non_elf: cand_skipped,
+        baseline_excluded: base_excluded,
+        candidate_excluded: cand_excluded,
     })
 }
 
-fn index_by_relative_path(root: &Path, files: &[PathBuf]) -> BTreeMap<String, PathBuf> {
+fn candidate_needs_symbol_attribution(base: &BinaryAnalysis, cand: &BinaryAnalysis) -> bool {
+    for (family, cand_ver) in &cand.max_versions {
+        match base.max_versions.get(family) {
+            Some(base_ver) if cand_ver <= base_ver => {}
+            _ => return true,
+        }
+    }
+    for cand_tag in &cand.abi_tags {
+        let present_in_base = base
+            .abi_tags
+            .iter()
+            .any(|b| b.library == cand_tag.library && b.tag == cand_tag.tag);
+        if !present_in_base {
+            return true;
+        }
+    }
+    false
+}
+
+fn index_candidates_by_relative_path(
+    root: &Path,
+    files: Vec<CandidatePath>,
+) -> BTreeMap<String, PathBuf> {
     let mut map = BTreeMap::new();
-    for path in files {
-        let rel = path.strip_prefix(root).unwrap_or(path.as_path());
-        let parts: Vec<String> = rel
-            .components()
-            .map(|c| c.as_os_str().to_string_lossy().into_owned())
-            .collect();
-        map.insert(parts.join("/"), path.clone());
+    for cand in files {
+        let rel = cand.path.strip_prefix(root).unwrap_or(cand.path.as_path());
+        let mut joined = String::new();
+        for (i, comp) in rel.components().enumerate() {
+            if i > 0 {
+                joined.push('/');
+            }
+            joined.push_str(&comp.as_os_str().to_string_lossy());
+        }
+        map.insert(joined, cand.path);
     }
     map
 }

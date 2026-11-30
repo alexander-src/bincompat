@@ -1304,3 +1304,173 @@ fn directory_diff_recursive_excludes_ignore_flags_and_all_five_formats() {
 
     let _ = fs::remove_dir_all(&root);
 }
+
+#[test]
+fn parallel_batch_scan_check_diff_and_streaming_json_are_deterministic_and_exact() {
+    use bincompat::{
+        analyze_file, render_batch_check_with_report_options,
+        render_batch_scan_with_report_options, write_batch_check_with_report_options,
+        write_batch_scan_with_report_options, BatchCheckEntry, BatchReportOptions, BatchScanEntry,
+        OutputFormat, Policy,
+    };
+
+    let root =
+        std::env::temp_dir().join(format!("bincompat_parallel_batch_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&root);
+    let dir_a = root.join("release_a");
+    let dir_b = root.join("release_b");
+    fs::create_dir_all(&dir_a).unwrap();
+    fs::create_dir_all(&dir_b).unwrap();
+
+    let good_bytes = build_elf(FixtureOpts {
+        e_type: 3,
+        glibc_tag: "GLIBC_2.28",
+        glibc_sym: "openat64",
+        dt_relr: false,
+        textrel: false,
+    });
+    let bumped_bytes = build_elf(FixtureOpts {
+        e_type: 3,
+        glibc_tag: "GLIBC_2.36",
+        glibc_sym: "modern_call",
+        dt_relr: false,
+        textrel: false,
+    });
+
+    // Populate 24 binaries (>= 16 parallel threshold) plus non-ELF and excluded files.
+    let mut scan_entries = Vec::new();
+    let mut check_entries = Vec::new();
+    let mut policy = Policy::default();
+    policy.apply_distro_target("rhel-8").unwrap();
+    for i in 0..24usize {
+        let name = format!("bin_{i:02}.elf");
+        let bytes_a = if i == 19 { &bumped_bytes } else { &good_bytes };
+        let bytes_b = if i == 12 || i == 19 {
+            &bumped_bytes
+        } else {
+            &good_bytes
+        };
+        let path_a = dir_a.join(&name);
+        let path_b = dir_b.join(&name);
+        fs::write(&path_a, bytes_a).unwrap();
+        fs::write(&path_b, bytes_b).unwrap();
+
+        let analysis = analyze_file(&path_a).unwrap();
+        let evaluation = policy.evaluate(&analysis);
+        scan_entries.push(BatchScanEntry {
+            path: path_a.display().to_string(),
+            analysis: analysis.clone(),
+        });
+        check_entries.push(BatchCheckEntry {
+            path: path_a.display().to_string(),
+            analysis,
+            evaluation,
+        });
+    }
+    fs::write(dir_a.join("notes.txt"), b"not an elf\n").unwrap();
+    fs::write(dir_b.join("notes.txt"), b"not an elf\n").unwrap();
+    fs::write(dir_a.join("ignored.debug"), &good_bytes).unwrap();
+    fs::write(dir_b.join("ignored.debug"), &good_bytes).unwrap();
+
+    // 1. Streaming writer output must match in-memory renderer byte-for-byte across all formats.
+    let report_opts = BatchReportOptions {
+        skipped_non_elf: 1,
+        excluded: 1,
+        all_symbols: false,
+    };
+    for fmt in [
+        OutputFormat::Text,
+        OutputFormat::Json,
+        OutputFormat::Markdown,
+        OutputFormat::Sarif,
+        OutputFormat::Github,
+    ] {
+        let expected_scan = render_batch_scan_with_report_options(fmt, &scan_entries, report_opts);
+        let mut streamed_scan = Vec::new();
+        write_batch_scan_with_report_options(&mut streamed_scan, fmt, &scan_entries, report_opts)
+            .unwrap();
+        assert_eq!(
+            String::from_utf8(streamed_scan).unwrap(),
+            expected_scan,
+            "streamed batch scan diverged for {fmt:?}"
+        );
+
+        let expected_check =
+            render_batch_check_with_report_options(fmt, &check_entries, &policy, report_opts);
+        let mut streamed_check = Vec::new();
+        write_batch_check_with_report_options(
+            &mut streamed_check,
+            fmt,
+            &check_entries,
+            &policy,
+            report_opts,
+        )
+        .unwrap();
+        assert_eq!(
+            String::from_utf8(streamed_check).unwrap(),
+            expected_check,
+            "streamed batch check diverged for {fmt:?}"
+        );
+    }
+
+    // 2. CLI parallel scan/check/diff must be 100% deterministic across repeated runs
+    //    and preserve candidate symbol attribution on version bumps in directory diff.
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let scan_1 = Command::new(bin)
+        .args(["scan", "--exclude=*.debug", "--format=json"])
+        .arg(&dir_a)
+        .output()
+        .unwrap();
+    let scan_2 = Command::new(bin)
+        .args(["scan", "--exclude=*.debug", "--format=json"])
+        .arg(&dir_a)
+        .output()
+        .unwrap();
+    assert_eq!(scan_1.status.code(), Some(0));
+    assert_eq!(scan_1.stdout, scan_2.stdout);
+    assert_valid_json(std::str::from_utf8(&scan_1.stdout).unwrap());
+
+    let diff_out = Command::new(bin)
+        .args(["diff", "--exclude=*.debug", "--format=json"])
+        .arg(&dir_a)
+        .arg(&dir_b)
+        .output()
+        .unwrap();
+    assert_eq!(diff_out.status.code(), Some(1));
+    let diff_json = String::from_utf8(diff_out.stdout).unwrap();
+    assert_valid_json(&diff_json);
+    assert!(diff_json.contains("\"path\": \"bin_12.elf\""));
+    assert!(diff_json.contains("\"name\": \"modern_call\""));
+
+    // 3. Multi-error determinism in parallel batch: when both bin_05.elf and bin_18.elf
+    //    fail parsing/I/O, the lowest lexicographic error must always win.
+    fs::write(
+        dir_a.join("bin_05.elf"),
+        [0x7f, b'E', b'L', b'F', 2, 1, 1, 0],
+    )
+    .unwrap();
+    fs::write(
+        dir_a.join("bin_18.elf"),
+        [
+            0x7f, b'E', b'L', b'F', 2, 9, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+            0, 0, 0, 0, 0, 0, 0, 0, 0, 0,
+        ],
+    )
+    .unwrap();
+    for _ in 0..5 {
+        let err_run = Command::new(bin)
+            .args(["scan", "--exclude=*.debug"])
+            .arg(&dir_a)
+            .output()
+            .unwrap();
+        assert_eq!(err_run.status.code(), Some(2));
+        let stderr = String::from_utf8_lossy(&err_run.stderr);
+        assert!(
+            stderr.contains("smaller than 64-byte ELF64 header"),
+            "expected earliest corrupt ELF (bin_05.elf) error, got: {stderr}"
+        );
+    }
+
+    let _ = fs::remove_dir_all(&root);
+}

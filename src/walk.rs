@@ -26,6 +26,50 @@ pub struct DiscoveredTargets {
     pub excluded: usize,
 }
 
+/// A candidate file discovered before ELF64 header sniffing.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CandidatePath {
+    pub path: PathBuf,
+    /// True when passed directly as an explicit CLI file argument (skip magic sniffing).
+    pub explicit: bool,
+}
+
+/// Deterministic candidate file list produced by [`collect_candidate_files`].
+#[derive(Debug, Clone, Default, PartialEq, Eq)]
+pub struct CollectedCandidates {
+    pub files: Vec<CandidatePath>,
+    pub excluded: usize,
+}
+
+/// Collects sorted regular candidate files from explicit paths and directories
+/// without opening individual files for ELF magic sniffing yet.
+pub fn collect_candidate_files(
+    inputs: &[PathBuf],
+    options: &DiscoverOptions,
+) -> Result<CollectedCandidates> {
+    let mut out = CollectedCandidates::default();
+    let compiled_excludes: Vec<CompiledExclude> = options
+        .excludes
+        .iter()
+        .filter_map(|p| CompiledExclude::compile(p))
+        .collect();
+    for input in inputs {
+        let meta = fs::metadata(input).map_err(|source| BincompatError::Io {
+            path: input.clone(),
+            source,
+        })?;
+        if meta.is_dir() {
+            walk_dir_candidates(input, "", options.recursive, &compiled_excludes, &mut out)?;
+        } else {
+            out.files.push(CandidatePath {
+                path: input.clone(),
+                explicit: true,
+            });
+        }
+    }
+    Ok(out)
+}
+
 /// Discovers ELF64 binary targets from explicit file paths and directories.
 ///
 /// Explicit non-directory file arguments are returned directly without magic
@@ -34,16 +78,17 @@ pub struct DiscoveredTargets {
 /// `options.excludes`, and skip regular files that do not start with the 5-byte
 /// ELF64 header (`\x7fELF` + `EI_CLASS == 2`).
 pub fn discover_targets(inputs: &[PathBuf], options: DiscoverOptions) -> Result<DiscoveredTargets> {
-    let mut out = DiscoveredTargets::default();
-    for input in inputs {
-        let meta = fs::metadata(input).map_err(|source| BincompatError::Io {
-            path: input.clone(),
-            source,
-        })?;
-        if meta.is_dir() {
-            walk_dir(input, "", options.recursive, &options.excludes, &mut out)?;
+    let candidates = collect_candidate_files(inputs, &options)?;
+    let mut out = DiscoveredTargets {
+        elf_files: Vec::with_capacity(candidates.files.len()),
+        skipped_non_elf: 0,
+        excluded: candidates.excluded,
+    };
+    for cand in candidates.files {
+        if cand.explicit || is_elf64_file(&cand.path)? {
+            out.elf_files.push(cand.path);
         } else {
-            out.elf_files.push(input.clone());
+            out.skipped_non_elf += 1;
         }
     }
     Ok(out)
@@ -138,6 +183,9 @@ fn glob_segments_match(pat: &[&str], path: &[&str]) -> bool {
 }
 
 fn wildcard_segment_match(pattern: &str, text: &str) -> bool {
+    if pattern.is_ascii() && text.is_ascii() {
+        return wildcard_bytes_match(pattern.as_bytes(), text.as_bytes());
+    }
     let pat: Vec<char> = pattern.chars().collect();
     let txt: Vec<char> = text.chars().collect();
     let (mut pi, mut ti) = (0usize, 0usize);
@@ -166,64 +214,164 @@ fn wildcard_segment_match(pattern: &str, text: &str) -> bool {
     pi == pat.len()
 }
 
-fn is_excluded(excludes: &[String], rel_path: &str) -> bool {
-    excludes.iter().any(|pat| glob_matches(pat, rel_path))
+fn wildcard_bytes_match(pat: &[u8], txt: &[u8]) -> bool {
+    let (mut pi, mut ti) = (0usize, 0usize);
+    let mut star_pi: Option<usize> = None;
+    let mut star_ti = 0usize;
+
+    while ti < txt.len() {
+        if pi < pat.len() && (pat[pi] == b'?' || pat[pi] == txt[ti]) {
+            pi += 1;
+            ti += 1;
+        } else if pi < pat.len() && pat[pi] == b'*' {
+            star_pi = Some(pi);
+            pi += 1;
+            star_ti = ti;
+        } else if let Some(sp) = star_pi {
+            pi = sp + 1;
+            star_ti += 1;
+            ti = star_ti;
+        } else {
+            return false;
+        }
+    }
+    while pi < pat.len() && pat[pi] == b'*' {
+        pi += 1;
+    }
+    pi == pat.len()
 }
 
-fn walk_dir(
+enum CompiledExclude {
+    Basename(String),
+    PathSegments(Vec<String>),
+}
+
+impl CompiledExclude {
+    fn compile(pattern: &str) -> Option<Self> {
+        let pat_norm = pattern.replace('\\', "/");
+        let mut pat = pat_norm.as_str();
+        while let Some(stripped) = pat.strip_prefix("./") {
+            pat = stripped;
+        }
+        let pat = pat.trim_matches('/');
+        if pat.is_empty() {
+            return None;
+        }
+        if !pat.contains('/') {
+            Some(Self::Basename(pat.to_string()))
+        } else {
+            let segs = pat
+                .split('/')
+                .filter(|s| !s.is_empty())
+                .map(str::to_string)
+                .collect();
+            Some(Self::PathSegments(segs))
+        }
+    }
+
+    fn matches(&self, basename: &str, rel_path: &str) -> bool {
+        match self {
+            Self::Basename(pat) => wildcard_segment_match(pat, basename),
+            Self::PathSegments(pat_segs) => {
+                let rel_owned;
+                let rel_str = if rel_path.contains('\\') {
+                    rel_owned = rel_path.replace('\\', "/");
+                    rel_owned.as_str()
+                } else {
+                    rel_path
+                };
+                let mut rel = rel_str;
+                while let Some(stripped) = rel.strip_prefix("./") {
+                    rel = stripped;
+                }
+                let rel = rel.trim_matches('/');
+                if rel.is_empty() {
+                    return false;
+                }
+                let pat_refs: Vec<&str> = pat_segs.iter().map(String::as_str).collect();
+                let path_segs: Vec<&str> = rel.split('/').filter(|s| !s.is_empty()).collect();
+                glob_segments_match(&pat_refs, &path_segs)
+            }
+        }
+    }
+}
+
+fn is_excluded(excludes: &[CompiledExclude], basename: &str, rel_path: &str) -> bool {
+    excludes.iter().any(|pat| pat.matches(basename, rel_path))
+}
+
+fn walk_dir_candidates(
     dir: &Path,
     rel_prefix: &str,
     recursive: bool,
-    excludes: &[String],
-    out: &mut DiscoveredTargets,
+    excludes: &[CompiledExclude],
+    out: &mut CollectedCandidates,
 ) -> Result<()> {
     let read_dir = fs::read_dir(dir).map_err(|source| BincompatError::Io {
         path: dir.to_path_buf(),
         source,
     })?;
-    let mut entries: Vec<(OsString, PathBuf)> = Vec::new();
+    let mut entries: Vec<(OsString, fs::DirEntry)> = Vec::new();
     for entry_res in read_dir {
         let entry = entry_res.map_err(|source| BincompatError::Io {
             path: dir.to_path_buf(),
             source,
         })?;
-        entries.push((entry.file_name(), entry.path()));
+        entries.push((entry.file_name(), entry));
     }
-    entries.sort_by(|(a, _), (b, _)| a.cmp(b));
+    entries.sort_unstable_by(|(a, _), (b, _)| a.cmp(b));
 
-    for (file_name, path) in entries {
-        let meta = fs::symlink_metadata(&path).map_err(|source| BincompatError::Io {
-            path: path.clone(),
+    let has_excludes = !excludes.is_empty();
+    let needs_rel_path = excludes
+        .iter()
+        .any(|e| matches!(e, CompiledExclude::PathSegments(_)));
+
+    for (file_name, entry) in entries {
+        let ft = entry.file_type().map_err(|source| BincompatError::Io {
+            path: entry.path(),
             source,
         })?;
-        let ft = meta.file_type();
         if ft.is_symlink() {
             continue;
         }
-        let name_lossy = file_name.to_string_lossy();
-        let rel_path = if rel_prefix.is_empty() {
-            name_lossy.into_owned()
-        } else {
-            format!("{rel_prefix}/{name_lossy}")
-        };
         if ft.is_dir() {
-            if recursive {
-                if is_excluded(excludes, &rel_path) {
+            if !recursive {
+                continue;
+            }
+            let path = entry.path();
+            if has_excludes {
+                let name_lossy = file_name.to_string_lossy();
+                let rel_path = if rel_prefix.is_empty() {
+                    name_lossy.as_ref().to_string()
+                } else {
+                    format!("{rel_prefix}/{name_lossy}")
+                };
+                if is_excluded(excludes, name_lossy.as_ref(), &rel_path) {
                     out.excluded += 1;
                     continue;
                 }
-                walk_dir(&path, &rel_path, true, excludes, out)?;
+                walk_dir_candidates(&path, &rel_path, true, excludes, out)?;
+            } else {
+                walk_dir_candidates(&path, "", true, excludes, out)?;
             }
         } else if ft.is_file() {
-            if is_excluded(excludes, &rel_path) {
-                out.excluded += 1;
-                continue;
+            if has_excludes {
+                let name_lossy = file_name.to_string_lossy();
+                let excluded = if needs_rel_path && !rel_prefix.is_empty() {
+                    let rel_path = format!("{rel_prefix}/{name_lossy}");
+                    is_excluded(excludes, name_lossy.as_ref(), &rel_path)
+                } else {
+                    is_excluded(excludes, name_lossy.as_ref(), name_lossy.as_ref())
+                };
+                if excluded {
+                    out.excluded += 1;
+                    continue;
+                }
             }
-            if is_elf64_file(&path)? {
-                out.elf_files.push(path);
-            } else {
-                out.skipped_non_elf += 1;
-            }
+            out.files.push(CandidatePath {
+                path: entry.path(),
+                explicit: false,
+            });
         }
     }
     Ok(())

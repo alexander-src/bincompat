@@ -2,17 +2,24 @@
 
 use std::env;
 use std::fs;
+use std::io::{self, BufWriter, Write as _};
 use std::path::{Path, PathBuf};
 use std::process::ExitCode;
+use std::sync::atomic::{AtomicUsize, Ordering};
+use std::thread;
 
 use bincompat::{
-    analyze_file, diff_analyses_with_options, diff_directories, discover_targets,
-    load_policy_config, render_batch_check_with_report_options, render_batch_diff,
-    render_batch_scan_with_report_options, render_check_with_options, render_completions,
-    render_diff, render_manpage, render_scan_with_options, render_targets, BatchCheckEntry,
-    BatchReportOptions, BatchScanEntry, BincompatError, DiffOptions, DiscoverOptions, OutputFormat,
-    Policy, RelroStatus, Result, Shell, Version,
+    analyze_file, analyze_file_with_options, collect_candidate_files, diff_analyses_with_options,
+    diff_directories, discover_targets, load_policy_config, render_batch_diff,
+    render_check_with_options, render_completions, render_diff, render_manpage,
+    render_scan_with_options, render_targets, try_analyze_elf64_file,
+    write_batch_check_with_report_options, write_batch_scan_with_report_options, AnalyzeOptions,
+    BatchCheckEntry, BatchReportOptions, BatchScanEntry, BincompatError, CandidatePath,
+    DiffOptions, DiscoverOptions, OutputFormat, Policy, RelroStatus, Result, Shell, Version,
 };
+
+const BATCH_PARALLEL_THRESHOLD: usize = 16;
+const BATCH_PARALLEL_CHUNK: usize = 16;
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 
@@ -304,13 +311,40 @@ fn main() -> ExitCode {
 }
 
 fn emit_output(rendered: &str, out: Option<&Path>) -> Result<()> {
+    emit_stream(out, |w| w.write_all(rendered.as_bytes()))
+}
+
+fn emit_stream<F>(out: Option<&Path>, write_fn: F) -> Result<()>
+where
+    F: FnOnce(&mut dyn io::Write) -> io::Result<()>,
+{
     match out {
-        Some(path) => fs::write(path, rendered).map_err(|source| BincompatError::WriteIo {
-            path: path.to_path_buf(),
-            source,
-        }),
+        Some(path) => {
+            let file = fs::File::create(path).map_err(|source| BincompatError::WriteIo {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            let mut writer = BufWriter::with_capacity(64 * 1024, file);
+            write_fn(&mut writer).map_err(|source| BincompatError::WriteIo {
+                path: path.to_path_buf(),
+                source,
+            })?;
+            writer.flush().map_err(|source| BincompatError::WriteIo {
+                path: path.to_path_buf(),
+                source,
+            })
+        }
         None => {
-            print!("{rendered}");
+            let stdout = io::stdout();
+            let mut writer = BufWriter::with_capacity(64 * 1024, stdout.lock());
+            if let Err(err) = write_fn(&mut writer).and_then(|()| writer.flush()) {
+                if err.kind() != io::ErrorKind::BrokenPipe {
+                    return Err(BincompatError::WriteIo {
+                        path: PathBuf::from("<stdout>"),
+                        source: err,
+                    });
+                }
+            }
             Ok(())
         }
     }
@@ -337,6 +371,111 @@ fn no_elf_targets_error(
     };
     BincompatError::InvalidArgument(format!(
         "no ELF64 binaries found (skipped {skipped_non_elf} non-ELF file(s){excl}{hint})"
+    ))
+}
+
+fn batch_worker_count(total: usize) -> usize {
+    if total < BATCH_PARALLEL_THRESHOLD {
+        return 1;
+    }
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(total)
+}
+
+fn process_candidates<T, F>(candidates: &[CandidatePath], process_one: F) -> Result<(Vec<T>, usize)>
+where
+    T: Send,
+    F: Fn(&CandidatePath) -> Result<Option<T>> + Sync,
+{
+    let workers = batch_worker_count(candidates.len());
+    if workers <= 1 {
+        let mut results = Vec::with_capacity(candidates.len());
+        let mut skipped = 0usize;
+        for cand in candidates {
+            match process_one(cand)? {
+                Some(item) => results.push(item),
+                None => skipped += 1,
+            }
+        }
+        return Ok((results, skipped));
+    }
+
+    struct BatchWorkerOutput<T> {
+        items: Vec<(usize, T)>,
+        skipped: usize,
+        err: Option<(usize, BincompatError)>,
+    }
+
+    let next_idx = AtomicUsize::new(0);
+    let first_err = AtomicUsize::new(usize::MAX);
+    let run_worker = || {
+        let mut local_items = Vec::new();
+        let mut local_skipped = 0usize;
+        let mut local_err: Option<(usize, BincompatError)> = None;
+        loop {
+            let start = next_idx.fetch_add(BATCH_PARALLEL_CHUNK, Ordering::Relaxed);
+            if start >= candidates.len() || start >= first_err.load(Ordering::Relaxed) {
+                break;
+            }
+            let end = (start + BATCH_PARALLEL_CHUNK).min(candidates.len());
+            for (idx, cand) in candidates.iter().enumerate().take(end).skip(start) {
+                if idx >= first_err.load(Ordering::Relaxed) {
+                    break;
+                }
+                match process_one(cand) {
+                    Ok(Some(item)) => local_items.push((idx, item)),
+                    Ok(None) => local_skipped += 1,
+                    Err(err) => {
+                        first_err.fetch_min(idx, Ordering::Relaxed);
+                        local_err = Some((idx, err));
+                        break;
+                    }
+                }
+            }
+        }
+        BatchWorkerOutput {
+            items: local_items,
+            skipped: local_skipped,
+            err: local_err,
+        }
+    };
+
+    let worker_outputs: Vec<BatchWorkerOutput<T>> = thread::scope(|scope| {
+        let mut handles = Vec::with_capacity(workers - 1);
+        for _ in 0..(workers - 1) {
+            handles.push(scope.spawn(run_worker));
+        }
+        let main_output = run_worker();
+        let mut outputs = Vec::with_capacity(workers);
+        outputs.push(main_output);
+        for h in handles {
+            outputs.push(h.join().expect("batch worker panicked"));
+        }
+        outputs
+    });
+
+    let mut earliest_err: Option<(usize, BincompatError)> = None;
+    let mut skipped_total = 0usize;
+    let mut indexed = Vec::with_capacity(candidates.len());
+    for output in worker_outputs {
+        if let Some((idx, err)) = output.err {
+            if earliest_err.as_ref().map(|(e, _)| idx < *e).unwrap_or(true) {
+                earliest_err = Some((idx, err));
+            }
+        }
+        skipped_total += output.skipped;
+        indexed.extend(output.items);
+    }
+    if let Some((_, err)) = earliest_err {
+        return Err(err);
+    }
+    indexed.sort_unstable_by_key(|(idx, _)| *idx);
+    Ok((
+        indexed.into_iter().map(|(_, item)| item).collect(),
+        skipped_total,
     ))
 }
 
@@ -382,38 +521,42 @@ fn run(args: &[String]) -> Result<u8> {
                 return Ok(0);
             }
 
-            let discovered = discover_targets(
+            let collected = collect_candidate_files(
                 &paths,
-                DiscoverOptions {
+                &DiscoverOptions {
                     recursive,
                     excludes,
                 },
             )?;
-            if discovered.elf_files.is_empty() {
+            let analyze_opts = AnalyzeOptions {
+                include_attributed_symbols: matches!(format, OutputFormat::Json) || all_symbols,
+            };
+            let (entries, skipped_non_elf) = process_candidates(&collected.files, |cand| {
+                let maybe_analysis = if cand.explicit {
+                    Some(analyze_file_with_options(&cand.path, analyze_opts)?)
+                } else {
+                    try_analyze_elf64_file(&cand.path, analyze_opts)?
+                };
+                Ok(maybe_analysis.map(|analysis| BatchScanEntry {
+                    path: cand.path.display().to_string(),
+                    analysis,
+                }))
+            })?;
+            if entries.is_empty() {
                 return Err(no_elf_targets_error(
-                    discovered.skipped_non_elf,
-                    discovered.excluded,
+                    skipped_non_elf,
+                    collected.excluded,
                     recursive,
                 ));
             }
-            let mut entries = Vec::with_capacity(discovered.elf_files.len());
-            for path in discovered.elf_files {
-                let analysis = analyze_file(&path)?;
-                entries.push(BatchScanEntry {
-                    path: path.display().to_string(),
-                    analysis,
-                });
-            }
-            let rendered = render_batch_scan_with_report_options(
-                format,
-                &entries,
-                BatchReportOptions {
-                    skipped_non_elf: discovered.skipped_non_elf,
-                    excluded: discovered.excluded,
-                    all_symbols,
-                },
-            );
-            emit_output(&rendered, out.as_deref())?;
+            let report_opts = BatchReportOptions {
+                skipped_non_elf,
+                excluded: collected.excluded,
+                all_symbols,
+            };
+            emit_stream(out.as_deref(), |w| {
+                write_batch_scan_with_report_options(w, format, &entries, report_opts)
+            })?;
             Ok(0)
         }
         Command::Check {
@@ -446,50 +589,92 @@ fn run(args: &[String]) -> Result<u8> {
                 return Ok(if eval.passed { 0 } else { 1 });
             }
 
-            let discovered = discover_targets(
-                &paths,
-                DiscoverOptions {
-                    recursive,
-                    excludes,
-                },
-            )?;
-            if discovered.elf_files.is_empty() {
-                return Err(no_elf_targets_error(
-                    discovered.skipped_non_elf,
-                    discovered.excluded,
-                    recursive,
-                ));
-            }
-            let mut entries = Vec::with_capacity(discovered.elf_files.len());
-            let mut all_passed = true;
-            for path in discovered.elf_files {
-                let analysis = analyze_file(&path)?;
-                let evaluation = policy.evaluate(&analysis);
-                let passed = evaluation.passed;
-                entries.push(BatchCheckEntry {
-                    path: path.display().to_string(),
-                    analysis,
-                    evaluation,
-                });
-                if !passed {
-                    all_passed = false;
-                    if fail_fast {
+            let keep_requirements = matches!(format, OutputFormat::Json);
+            let (entries, skipped_non_elf, excluded, all_passed) = if fail_fast {
+                let discovered = discover_targets(
+                    &paths,
+                    DiscoverOptions {
+                        recursive,
+                        excludes,
+                    },
+                )?;
+                if discovered.elf_files.is_empty() {
+                    return Err(no_elf_targets_error(
+                        discovered.skipped_non_elf,
+                        discovered.excluded,
+                        recursive,
+                    ));
+                }
+                let mut entries = Vec::with_capacity(discovered.elf_files.len());
+                let mut all_passed = true;
+                for path in discovered.elf_files {
+                    let mut analysis = analyze_file(&path)?;
+                    let evaluation = policy.evaluate(&analysis);
+                    let passed = evaluation.passed;
+                    if !keep_requirements {
+                        analysis.requirements = Vec::new();
+                    }
+                    entries.push(BatchCheckEntry {
+                        path: path.display().to_string(),
+                        analysis,
+                        evaluation,
+                    });
+                    if !passed {
+                        all_passed = false;
                         break;
                     }
                 }
-            }
-            if !(quiet && all_passed && out.is_none()) {
-                let rendered = render_batch_check_with_report_options(
-                    format,
-                    &entries,
-                    &policy,
-                    BatchReportOptions {
-                        skipped_non_elf: discovered.skipped_non_elf,
-                        excluded: discovered.excluded,
-                        all_symbols,
+                (
+                    entries,
+                    discovered.skipped_non_elf,
+                    discovered.excluded,
+                    all_passed,
+                )
+            } else {
+                let collected = collect_candidate_files(
+                    &paths,
+                    &DiscoverOptions {
+                        recursive,
+                        excludes,
                     },
-                );
-                emit_output(&rendered, out.as_deref())?;
+                )?;
+                let (entries, skipped_non_elf) = process_candidates(&collected.files, |cand| {
+                    let maybe_analysis = if cand.explicit {
+                        Some(analyze_file(&cand.path)?)
+                    } else {
+                        try_analyze_elf64_file(&cand.path, AnalyzeOptions::default())?
+                    };
+                    Ok(maybe_analysis.map(|mut analysis| {
+                        let evaluation = policy.evaluate(&analysis);
+                        if !keep_requirements {
+                            analysis.requirements = Vec::new();
+                        }
+                        BatchCheckEntry {
+                            path: cand.path.display().to_string(),
+                            analysis,
+                            evaluation,
+                        }
+                    }))
+                })?;
+                if entries.is_empty() {
+                    return Err(no_elf_targets_error(
+                        skipped_non_elf,
+                        collected.excluded,
+                        recursive,
+                    ));
+                }
+                let all_passed = entries.iter().all(|e| e.evaluation.passed);
+                (entries, skipped_non_elf, collected.excluded, all_passed)
+            };
+            if !(quiet && all_passed && out.is_none()) {
+                let report_opts = BatchReportOptions {
+                    skipped_non_elf,
+                    excluded,
+                    all_symbols,
+                };
+                emit_stream(out.as_deref(), |w| {
+                    write_batch_check_with_report_options(w, format, &entries, &policy, report_opts)
+                })?;
             }
             Ok(if all_passed { 0 } else { 1 })
         }

@@ -1,3 +1,5 @@
+use std::sync::OnceLock;
+
 use crate::elf::BinaryAnalysis;
 use crate::version::Version;
 
@@ -223,6 +225,21 @@ pub(crate) fn detect_glibc_dependency(analysis: &BinaryAnalysis) -> Option<Strin
     None
 }
 
+fn parsed_baseline_versions() -> &'static [(Version, Version)] {
+    static PARSED: OnceLock<Vec<(Version, Version)>> = OnceLock::new();
+    PARSED.get_or_init(|| {
+        DISTRO_BASELINES
+            .iter()
+            .map(|b| {
+                (
+                    Version::parse(b.glibc).expect("valid static glibc version"),
+                    Version::parse(b.glibcxx).expect("valid static glibcxx version"),
+                )
+            })
+            .collect()
+    })
+}
+
 /// Evaluates an ELF64 binary analysis against all built-in Linux distribution baselines.
 pub fn evaluate_distro_matrix(analysis: &BinaryAnalysis) -> Vec<DistroCompatibility> {
     let has_dt_relr_tag = analysis
@@ -230,32 +247,34 @@ pub fn evaluate_distro_matrix(analysis: &BinaryAnalysis) -> Vec<DistroCompatibil
         .iter()
         .any(|t| t.tag == "GLIBC_ABI_DT_RELR");
     let has_dt_relr = has_dt_relr_tag || analysis.has_dt_relr;
-    let musl_detail = detect_dynamic_musl(analysis);
+    let musl_reason = detect_dynamic_musl(analysis)
+        .map(|detail| format!("dynamic musl binary ({detail}) incompatible with glibc target"));
     let req_glibc = analysis.max_versions.get("GLIBC");
     let req_glibcxx = analysis.max_versions.get("GLIBCXX");
+    let parsed_versions = parsed_baseline_versions();
+    let mut glibc_str: Option<String> = None;
+    let mut glibcxx_str: Option<String> = None;
 
     DISTRO_BASELINES
         .iter()
         .copied()
-        .map(|baseline| {
+        .zip(parsed_versions.iter())
+        .map(|(baseline, (max_glibc, max_glibcxx))| {
             let mut reasons = Vec::new();
-            let max_glibc = Version::parse(baseline.glibc).expect("valid static glibc version");
-            let max_glibcxx =
-                Version::parse(baseline.glibcxx).expect("valid static glibcxx version");
 
-            if let Some(detail) = &musl_detail {
-                reasons.push(format!(
-                    "dynamic musl binary ({detail}) incompatible with glibc target"
-                ));
+            if let Some(reason) = &musl_reason {
+                reasons.push(reason.clone());
             }
             if let Some(found) = req_glibc {
-                if found > &max_glibc {
-                    reasons.push(format!("GLIBC_{found} > {}", baseline.glibc));
+                if found > max_glibc {
+                    let found_str = glibc_str.get_or_insert_with(|| found.to_string());
+                    reasons.push(format!("GLIBC_{found_str} > {}", baseline.glibc));
                 }
             }
             if let Some(found) = req_glibcxx {
-                if found > &max_glibcxx {
-                    reasons.push(format!("GLIBCXX_{found} > {}", baseline.glibcxx));
+                if found > max_glibcxx {
+                    let found_str = glibcxx_str.get_or_insert_with(|| found.to_string());
+                    reasons.push(format!("GLIBCXX_{found_str} > {}", baseline.glibcxx));
                 }
             }
             if has_dt_relr && !baseline.supports_dt_relr {

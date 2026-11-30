@@ -2,8 +2,9 @@ use std::fs;
 use std::process::Command;
 
 use bincompat::{
-    analyze_bytes, analyze_file, BincompatError, Endianness, GnuProperties, NxStatus, PieStatus,
-    Policy, RelroStatus, Version, VersionTag, Violation,
+    analyze_bytes, analyze_file, analyze_file_with_options, try_analyze_elf64_file, AnalyzeOptions,
+    BincompatError, Endianness, GnuProperties, NxStatus, PieStatus, Policy, RelroStatus, Version,
+    VersionTag, Violation,
 };
 
 struct StrTab {
@@ -2757,4 +2758,263 @@ fn rejects_malformed_truncated_and_misaligned_gnu_property_notes_without_panicki
     for len in 0..valid_elf.len() {
         let _ = analyze_bytes(&valid_elf[..len]);
     }
+}
+
+#[test]
+fn analyze_options_and_try_analyze_match_across_large_dynstr_and_stripped_elfs() {
+    let dir = std::env::temp_dir().join(format!("bincompat_perf_equiv_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Build a large ELF64 (>24 KiB, spanning past the 16 KiB head cache) with
+    //    200 undefined versioned symbols, fortified imports, and a stack canary.
+    let large_dynsym_elf = {
+        let mut strtab = StrTab::new();
+        let s_libc = strtab.push("libc.so.6");
+        let s_glibc_234 = strtab.push("GLIBC_2.34");
+        let s_glibc_228 = strtab.push("GLIBC_2.28");
+        let s_relr = strtab.push("GLIBC_ABI_DT_RELR");
+        let s_canary = strtab.push("__stack_chk_fail");
+        let s_fortify = strtab.push("__memcpy_chk");
+        let mut sym_name_offs = Vec::new();
+        for i in 0..200usize {
+            sym_name_offs.push(strtab.push(&format!("sym_import_very_long_name_{i:04}")));
+        }
+
+        let mut dyn_sec = Vec::new();
+        put_i64(&mut dyn_sec, 1, true);
+        put_u64(&mut dyn_sec, u64::from(s_libc), true);
+        put_i64(&mut dyn_sec, 30, true);
+        put_u64(&mut dyn_sec, 0x8, true);
+        put_i64(&mut dyn_sec, 0, true);
+        put_u64(&mut dyn_sec, 0, true);
+
+        let mut verneed = Vec::new();
+        put_u16(&mut verneed, 1, true);
+        put_u16(&mut verneed, 3, true);
+        put_u32(&mut verneed, s_libc, true);
+        put_u32(&mut verneed, 16, true);
+        put_u32(&mut verneed, 0, true);
+        for (idx, &(tag_off, vna_other, next)) in [
+            (s_glibc_234, 2u16, 16u32),
+            (s_glibc_228, 3u16, 16u32),
+            (s_relr, 4u16, 0u32),
+        ]
+        .iter()
+        .enumerate()
+        {
+            let _ = idx;
+            put_u32(&mut verneed, 0, true);
+            put_u16(&mut verneed, 0, true);
+            put_u16(&mut verneed, vna_other, true);
+            put_u32(&mut verneed, tag_off, true);
+            put_u32(&mut verneed, next, true);
+        }
+
+        let mut dynsym = vec![0u8; 24];
+        let mut versym = Vec::new();
+        put_u16(&mut versym, 0, true);
+
+        // Push canary + fortify + 200 symbols (alternating weak/hidden and versions)
+        let mut push_sym = |name_off: u32, bind: u8, shndx: u16, vs: u16| {
+            put_u32(&mut dynsym, name_off, true);
+            dynsym.push((bind << 4) | 2);
+            dynsym.push(0);
+            put_u16(&mut dynsym, shndx, true);
+            put_u64(&mut dynsym, 0, true);
+            put_u64(&mut dynsym, 0, true);
+            put_u16(&mut versym, vs, true);
+        };
+        push_sym(s_canary, 1, 0, 2);
+        push_sym(s_fortify, 1, 0, 3);
+        for (i, &name_off) in sym_name_offs.iter().enumerate() {
+            let bind = if i % 5 == 0 { 2 } else { 1 };
+            let vs = match i % 3 {
+                0 => 2,
+                1 => 3 | 0x8000,
+                _ => 2,
+            };
+            push_sym(name_off, bind, 0, vs);
+        }
+
+        let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+        let mut elf = vec![0u8; 64 + 3 * 56];
+        let interp_off = elf.len() as u64;
+        elf.extend_from_slice(interp);
+        // Pad past 24 KiB so sections live well beyond the 16 KiB head cache
+        elf.resize(28 * 1024, 0x90);
+        let strtab_off = elf.len() as u64;
+        elf.extend_from_slice(&strtab.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dyn_off = elf.len() as u64;
+        elf.extend_from_slice(&dyn_sec);
+        let dynsym_off = elf.len() as u64;
+        elf.extend_from_slice(&dynsym);
+        let versym_off = elf.len() as u64;
+        elf.extend_from_slice(&versym);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let verneed_off = elf.len() as u64;
+        elf.extend_from_slice(&verneed);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let shoff = elf.len() as u64;
+
+        push_shdr(&mut elf, true, 0, 0, 0, 0, 0);
+        push_shdr(
+            &mut elf,
+            true,
+            3,
+            strtab_off,
+            strtab.bytes.len() as u64,
+            0,
+            0,
+        );
+        push_shdr(&mut elf, true, 6, dyn_off, dyn_sec.len() as u64, 1, 16);
+        push_shdr(&mut elf, true, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+        push_shdr(
+            &mut elf,
+            true,
+            0x6fff_ffff,
+            versym_off,
+            versym.len() as u64,
+            3,
+            2,
+        );
+        push_shdr(
+            &mut elf,
+            true,
+            0x6fff_fffe,
+            verneed_off,
+            verneed.len() as u64,
+            1,
+            0,
+        );
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3, true);
+        put_u16(&mut ehdr, 62, true);
+        put_u32(&mut ehdr, 1, true);
+        put_u64(&mut ehdr, 0x1000, true);
+        put_u64(&mut ehdr, 64, true);
+        put_u64(&mut ehdr, shoff, true);
+        put_u32(&mut ehdr, 0, true);
+        put_u16(&mut ehdr, 64, true);
+        put_u16(&mut ehdr, 56, true);
+        put_u16(&mut ehdr, 3, true);
+        put_u16(&mut ehdr, 64, true);
+        put_u16(&mut ehdr, 6, true);
+        put_u16(&mut ehdr, 0, true);
+        elf[0..64].copy_from_slice(&ehdr);
+
+        let mut write_phdr = |slot: usize, p_type: u32, p_flags: u32, off: u64, filesz: u64| {
+            let mut ph = Vec::with_capacity(56);
+            put_u32(&mut ph, p_type, true);
+            put_u32(&mut ph, p_flags, true);
+            put_u64(&mut ph, off, true);
+            put_u64(&mut ph, 0, true);
+            put_u64(&mut ph, 0, true);
+            put_u64(&mut ph, filesz, true);
+            put_u64(&mut ph, filesz, true);
+            put_u64(&mut ph, 8, true);
+            let start = 64 + slot * 56;
+            elf[start..start + 56].copy_from_slice(&ph);
+        };
+        write_phdr(0, 3, 4, interp_off, interp.len() as u64);
+        write_phdr(1, 0x6474_e552, 4, 0, 0);
+        write_phdr(2, 0x6474_e551, 6, 0, 0);
+        elf
+    };
+
+    let stripped_gnu = build_stripped_pt_dynamic_elf(true, HashKind::GnuWithExports);
+    let stripped_sysv = build_stripped_pt_dynamic_elf(false, HashKind::SysV);
+
+    for (name, bytes) in [
+        ("large_dynsym.elf", large_dynsym_elf),
+        ("stripped_gnu.elf", stripped_gnu),
+        ("stripped_sysv_be.elf", stripped_sysv),
+    ] {
+        let path = dir.join(name);
+        fs::write(&path, &bytes).unwrap();
+        let from_bytes = analyze_bytes(&bytes).unwrap();
+        let from_file = analyze_file(&path).unwrap();
+        let from_try = try_analyze_elf64_file(&path, AnalyzeOptions::default())
+            .unwrap()
+            .expect("valid ELF64 must return Some");
+        assert_eq!(from_file, from_bytes, "analyze_file mismatch on {name}");
+        assert_eq!(from_try, from_bytes, "try_analyze mismatch on {name}");
+
+        let no_syms = analyze_file_with_options(
+            &path,
+            AnalyzeOptions {
+                include_attributed_symbols: false,
+            },
+        )
+        .unwrap();
+        assert_eq!(no_syms.elf_type, from_bytes.elf_type);
+        assert_eq!(no_syms.machine, from_bytes.machine);
+        assert_eq!(no_syms.endianness, from_bytes.endianness);
+        assert_eq!(no_syms.is_dynamic, from_bytes.is_dynamic);
+        assert_eq!(no_syms.interpreter, from_bytes.interpreter);
+        assert_eq!(no_syms.soname, from_bytes.soname);
+        assert_eq!(no_syms.needed, from_bytes.needed);
+        assert_eq!(no_syms.rpath, from_bytes.rpath);
+        assert_eq!(no_syms.runpath, from_bytes.runpath);
+        assert_eq!(no_syms.has_dt_relr, from_bytes.has_dt_relr);
+        assert_eq!(no_syms.has_textrel, from_bytes.has_textrel);
+        assert_eq!(no_syms.hardening, from_bytes.hardening);
+        assert_eq!(no_syms.gnu_properties, from_bytes.gnu_properties);
+        assert_eq!(no_syms.fortified_symbols, from_bytes.fortified_symbols);
+        assert_eq!(no_syms.dynsym_count, from_bytes.dynsym_count);
+        assert_eq!(no_syms.max_versions, from_bytes.max_versions);
+        let full_tags: Vec<(&str, &str)> = from_bytes
+            .abi_tags
+            .iter()
+            .map(|t| (t.library.as_str(), t.tag.as_str()))
+            .collect();
+        let nosym_tags: Vec<(&str, &str)> = no_syms
+            .abi_tags
+            .iter()
+            .map(|t| (t.library.as_str(), t.tag.as_str()))
+            .collect();
+        assert_eq!(nosym_tags, full_tags);
+        assert!(no_syms.requirements.iter().all(|r| r.symbols.is_empty()));
+    }
+
+    // 2. Non-ELF, ELF32, tiny, and truncated ELF64 files in try_analyze_elf64_file
+    let script_path = dir.join("script.sh");
+    fs::write(&script_path, b"#!/bin/sh\necho hi\n").unwrap();
+    assert_eq!(
+        try_analyze_elf64_file(&script_path, AnalyzeOptions::default()).unwrap(),
+        None
+    );
+
+    let tiny_path = dir.join("tiny");
+    fs::write(&tiny_path, b"ab").unwrap();
+    assert_eq!(
+        try_analyze_elf64_file(&tiny_path, AnalyzeOptions::default()).unwrap(),
+        None
+    );
+
+    let elf32_path = dir.join("elf32.bin");
+    fs::write(&elf32_path, [0x7f, b'E', b'L', b'F', 1, 1, 1, 0]).unwrap();
+    assert_eq!(
+        try_analyze_elf64_file(&elf32_path, AnalyzeOptions::default()).unwrap(),
+        None
+    );
+
+    let trunc_elf64 = dir.join("trunc64.elf");
+    fs::write(&trunc_elf64, [0x7f, b'E', b'L', b'F', 2, 1, 1, 0]).unwrap();
+    assert!(matches!(
+        try_analyze_elf64_file(&trunc_elf64, AnalyzeOptions::default()),
+        Err(BincompatError::InvalidElf(_))
+    ));
+
+    let _ = fs::remove_dir_all(&dir);
 }
