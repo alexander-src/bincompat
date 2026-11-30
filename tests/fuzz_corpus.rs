@@ -1,6 +1,6 @@
 use std::fs;
 
-use bincompat::{analyze_bytes, analyze_file, parse_policy_config, Policy};
+use bincompat::{analyze_bytes, analyze_file, parse_policy_config, parse_scan_snapshot, Policy};
 
 struct XorShift64(u64);
 
@@ -791,6 +791,200 @@ GCC = \"4.2.0\"
             Err(_) => {
                 err_count += 1;
             }
+        }
+    }
+
+    assert_eq!(ok_count + err_count, 2_200);
+    assert!(err_count > 0);
+}
+
+#[test]
+fn deterministic_json_snapshot_fuzz_stress_corpus_never_panics() {
+    let seeds = [
+        r#"{
+  "path": "build/app",
+  "elf_type": "ET_DYN",
+  "machine": "x86-64",
+  "endianness": "ELF64-LE",
+  "is_dynamic": true,
+  "has_textrel": false,
+  "has_dt_relr": true,
+  "interpreter": "/lib64/ld-linux-x86-64.so.2",
+  "soname": null,
+  "rpath": null,
+  "runpath": "$ORIGIN/../lib",
+  "needed": ["libc.so.6", "libm.so.6"],
+  "hardening": {
+    "pie": "pie",
+    "relro": "full",
+    "nx": "enabled",
+    "stack_canary": true
+  },
+  "has_fortify_symbols": true,
+  "fortified_symbols": ["__memcpy_chk"],
+  "gnu_properties": {
+    "cet_ibt": true,
+    "cet_shstk": true,
+    "aarch64_bti": false,
+    "aarch64_pac": false,
+    "x86_isa_level": 2,
+    "x86_isa_needed": 3
+  },
+  "max_versions": {
+    "GLIBC": "2.34"
+  },
+  "abi_tags": [
+    {"library": "libc.so.6", "tag": "GLIBC_ABI_DT_RELR"}
+  ],
+  "requirements": [
+    {
+      "library": "libc.so.6",
+      "raw_tag": "GLIBC_2.34",
+      "symbols": [
+        {"name": "pthread_create", "weak": false, "hidden": false}
+      ]
+    },
+    {
+      "library": "libc.so.6",
+      "raw_tag": "GLIBC_ABI_DT_RELR",
+      "symbols": []
+    }
+  ]
+}"#,
+        r#"{
+  "summary": {"total": 1, "skipped_non_elf": 2, "excluded": 1},
+  "results": [
+    {
+      "path": "bin/alpha",
+      "elf_type": "ET_DYN",
+      "machine": "AArch64",
+      "is_dynamic": true,
+      "needed": ["libc.so.6"],
+      "hardening": {
+        "pie": "pie",
+        "relro": "partial",
+        "nx": "disabled",
+        "stack_canary": false
+      },
+      "max_versions": {"GLIBC": "2.28"},
+      "abi_tags": [],
+      "requirements": []
+    }
+  ]
+}"#,
+        r#"[{"path":"only.elf","elf_type":"ET_EXEC","machine":"x86-64","needed":["libc.so.6"],"max_versions":{"GLIBC":"2.17"}}]"#,
+    ];
+
+    for (idx, seed) in seeds.iter().enumerate() {
+        assert!(
+            parse_scan_snapshot(seed).is_ok(),
+            "JSON snapshot seed {idx} must parse cleanly"
+        );
+    }
+
+    // Explicit deep-nesting, invalid surrogate, and huge-number edge cases must error cleanly.
+    let deep_objects = format!(
+        "{}{}",
+        "{\"a\":".repeat(200),
+        "1".to_string() + &"}".repeat(200)
+    );
+    let deep_arrays = format!("{}{}", "[".repeat(200), "]".repeat(200));
+    let edge_cases = [
+        deep_objects.as_str(),
+        deep_arrays.as_str(),
+        "",
+        "   \n\t ",
+        "null",
+        "123",
+        "[]",
+        "{}",
+        r#"{"path":"a","elf":{"machine":"x86_64"},"bad":"\uD800"}"#,
+        r#"{"path":"a","elf":{"machine":"x86_64"},"bad":"\uD800\u0041"}"#,
+        r#"{"path":"a","elf":{"machine":"x86_64"},"bad":"\uDC00"}"#,
+        r#"{"path":"a","elf":{"machine":"x86_64"},"bad":"\uZZZZ"}"#,
+        r#"{"path":"a\uD83D\uDE00","elf":{"machine":"x86_64","x86_isa_level":"v999999999999999999999"}}"#,
+        r#"{"results":"not-an-array"}"#,
+        r#"{"results":[123]}"#,
+        r#"{"path":"a","elf":{"machine":"x86_64"},"max_versions":{"GLIBC":"not-a-ver"}}"#,
+        r#"{"path":"a","elf":{"machine":"x86_64"},"requirements":[{"library":"libc.so.6","tag":"GLIBC_2.34","symbols":[{"name":"f"}]}]} trailing"#,
+    ];
+    for case in &edge_cases {
+        let _ = parse_scan_snapshot(case);
+    }
+
+    const TOKENS: [&str; 20] = [
+        "{",
+        "}",
+        "[",
+        "]",
+        ":",
+        ",",
+        "\"",
+        "\\",
+        "true",
+        "false",
+        "null",
+        "0",
+        "-1e999",
+        "\"\\uD800\"",
+        "\"\\u0000\"",
+        "\"elf\"",
+        "\"results\"",
+        "\"max_versions\"",
+        "\"requirements\"",
+        "\n",
+    ];
+
+    let mut rng = XorShift64::new(0xface_b00c_9876_5432);
+    let mut ok_count = 0usize;
+    let mut err_count = 0usize;
+
+    for iter in 0..2_200usize {
+        let mutated = if iter % 8 == 7 {
+            let count = 1 + rng.next_usize(32);
+            let mut s = String::new();
+            for _ in 0..count {
+                s.push_str(TOKENS[rng.next_usize(TOKENS.len())]);
+                if rng.next_usize(3) == 0 {
+                    s.push(' ');
+                }
+            }
+            s
+        } else {
+            let mut chars: Vec<char> = seeds[iter % seeds.len()].chars().collect();
+            let ops = 1 + rng.next_usize(6);
+            for _ in 0..ops {
+                if chars.is_empty() {
+                    break;
+                }
+                match rng.next_usize(4) {
+                    0 => {
+                        let idx = rng.next_usize(chars.len());
+                        chars[idx] = (32 + rng.next_usize(95)) as u8 as char;
+                    }
+                    1 => {
+                        let idx = rng.next_usize(chars.len());
+                        let tok = TOKENS[rng.next_usize(TOKENS.len())];
+                        let tail = chars.split_off(idx);
+                        chars.extend(tok.chars());
+                        chars.extend(tail);
+                    }
+                    2 => {
+                        let new_len = rng.next_usize(chars.len());
+                        chars.truncate(new_len);
+                    }
+                    _ => {
+                        let idx = rng.next_usize(chars.len());
+                        chars.remove(idx);
+                    }
+                }
+            }
+            chars.into_iter().collect()
+        };
+
+        match parse_scan_snapshot(&mutated) {
+            Ok(_) => ok_count += 1,
+            Err(_) => err_count += 1,
         }
     }
 

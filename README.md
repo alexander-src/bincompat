@@ -51,13 +51,22 @@ bincompat check ./build/app \
 bincompat diff ./releases/v1/app ./build/app --quiet
 bincompat diff -r ./releases/v1 ./releases/v2 --exclude='*.debug' --ignore-rpath
 
+# Diff against a saved JSON baseline snapshot without keeping old release binaries in git
+bincompat scan ./releases/v1/app --format=json -o baseline.json
+bincompat diff baseline.json ./build/app --format=html -o diff-report.html
+
+# Explain any rule code (BC001..BC016, BC101..BC107) with compiler/linker fix flags
+bincompat explain BC002
+bincompat explain --list
+
 # Emit native GitHub Actions workflow annotations directly in CI
 bincompat check ./build/app --target=rhel-8 --format=github
 
-# Write SARIF directly to a file for GitHub Code Scanning uploads
+# Write SARIF or a self-contained dark/light HTML report for CI artifacts
 bincompat check ./build/app --target=rhel-8 --format=sarif -o bincompat.sarif
+bincompat check -r ./dist --target=rhel-8 --format=html -o bincompat-report.html
 
-# List built-in Linux distro baselines (text, json, markdown, or github)
+# List built-in Linux distro baselines (text, json, markdown, github, or html)
 bincompat targets
 
 # Generate shell completions (bash, zsh, fish) or a Unix man(1) roff page
@@ -65,7 +74,7 @@ bincompat completions bash > /etc/bash_completion.d/bincompat
 bincompat man -o /usr/local/share/man/man1/bincompat.1
 ```
 
-All report commands accept `--format text|json|markdown|sarif|github`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan`, `check`, and `diff` accept `-r` / `--recursive` and repeatable `--exclude <GLOB>` (`*`, `?`, `**`). `diff` also accepts `--ignore-needed`, `--ignore-rpath`, `--ignore-interp`, and `--ignore-hardening`. `scan` and `check` accept `--all-symbols`, and `check` and `diff` accept `-q` / `--quiet` to suppress stdout when a gate passes (exit `0`). SARIF 2.1.0 emits rules `BC001`..`BC016` for `check` and `BC101`..`BC107` for `diff`.
+All report commands accept `--format text|json|markdown|sarif|github|html`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan`, `check`, and `diff` accept `-r` / `--recursive` and repeatable `--exclude <GLOB>` (`*`, `?`, `**`). `diff` accepts live ELF64 binaries, directories, or saved `scan --format json` snapshots (single or batch) on either side, plus `--ignore-needed`, `--ignore-rpath`, `--ignore-interp`, and `--ignore-hardening`. `scan` and `check` accept `--all-symbols`, and `check` and `diff` accept `-q` / `--quiet` to suppress stdout when a gate passes (exit `0`). SARIF 2.1.0 and HTML findings emit rules `BC001`..`BC016` for `check` and `BC101`..`BC107` for `diff`; run `bincompat explain <RULE_ID>` or `bincompat explain --list` for ELF surface details and exact `gcc`/`clang`/`rustc`/`ld` fixes.
 
 Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `amazon-linux-2` (`al2`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `amazon-linux-2023` (`al2023`), `ubuntu-22.04` (`manylinux_2_35`), `debian-12` (`manylinux_2_36`), `ubuntu-24.04`, `rhel-10` (`rocky-10`), `debian-13`, `fedora-42`, `ubuntu-26.04`, and `alpine` (`musl`). Pass `-c` / `--config <FILE>` on `check` to load policy rules (`target`, `max_*`, `forbid_*`, `allow_*`, `require_*`, `ignore_weak_symbols`, `allow_symbols`, `exclude`, `[max_versions]`) from a TOML file; CLI flags override config settings.
 
