@@ -3,8 +3,9 @@ use std::path::PathBuf;
 use std::process::Command;
 
 use bincompat::{
-    all_rule_ids, lookup_rule, parse_scan_snapshot, render_explain_list, render_explain_rule,
-    OutputFormat, ScanSnapshot,
+    all_rule_ids, analyze_bytes, diff_analyses, lookup_rule, parse_scan_snapshot, render_check,
+    render_diff, render_explain_list, render_explain_rule, render_scan, OutputFormat, Policy,
+    ScanSnapshot,
 };
 
 struct StrTab {
@@ -635,10 +636,14 @@ fn cli_diff_accepts_batch_json_snapshot_against_directory_or_snapshot() {
 fn html_reports_render_across_all_commands_and_escape_xss_payloads() {
     let dir = temp_dir("html_xss");
     let clean_elf = dir.join("clean.elf");
-    let xss_name = "xss_<tag>&'q.elf";
+    // NTFS forbids `<`, `>`, `"`, `|`, `?`, `*`, `:` in on-disk filenames;
+    // `&` and `'` are valid on Linux, macOS, and Windows, while `<`/`>`/`"` path
+    // escaping is additionally verified below via JSON snapshot paths and in-memory renders.
+    let xss_name = "xss_&'q.elf";
     let xss_elf = dir.join(xss_name);
 
-    fs::write(&clean_elf, build_elf(&ElfSpec::default())).unwrap();
+    let clean_bytes = build_elf(&ElfSpec::default());
+    fs::write(&clean_elf, &clean_bytes).unwrap();
     let payload = "<script>alert(\"x&'y\")</script>";
     let xss_spec = ElfSpec {
         needed: vec!["libc.so.6", payload],
@@ -647,7 +652,8 @@ fn html_reports_render_across_all_commands_and_escape_xss_payloads() {
         glibc_sym: "arc4random",
         ..ElfSpec::default()
     };
-    fs::write(&xss_elf, build_elf(&xss_spec)).unwrap();
+    let xss_bytes = build_elf(&xss_spec);
+    fs::write(&xss_elf, &xss_bytes).unwrap();
 
     // 1. Single scan --format html --all-symbols
     let scan_out = bin()
@@ -663,7 +669,7 @@ fn html_reports_render_across_all_commands_and_escape_xss_payloads() {
     let scan_html = String::from_utf8(scan_out.stdout).unwrap();
     assert_valid_zero_js_html(&scan_html, "single scan html");
     assert!(scan_html.contains("&lt;script&gt;alert(&quot;x&amp;&#39;y&quot;)&lt;/script&gt;"));
-    assert!(scan_html.contains("xss_&lt;tag&gt;&amp;&#39;q.elf"));
+    assert!(scan_html.contains("xss_&amp;&#39;q.elf"));
     assert!(scan_html.contains("Distribution Compatibility"));
     assert!(scan_html.contains("arc4random"));
 
@@ -675,7 +681,7 @@ fn html_reports_render_across_all_commands_and_escape_xss_payloads() {
     assert_eq!(batch_scan_out.status.code(), Some(0));
     let batch_scan_html = String::from_utf8(batch_scan_out.stdout).unwrap();
     assert_valid_zero_js_html(&batch_scan_html, "batch scan html");
-    assert!(batch_scan_html.contains("xss_&lt;tag&gt;&amp;&#39;q.elf"));
+    assert!(batch_scan_html.contains("xss_&amp;&#39;q.elf"));
 
     // 3. Single check --format html (FAIL with BC001, BC003, BC009 remediation hints)
     let check_html_file = dir.join("check.html");
@@ -735,7 +741,7 @@ fn html_reports_render_across_all_commands_and_escape_xss_payloads() {
     assert_valid_zero_js_html(&batch_check_html, "batch check html");
     assert!(batch_check_html.contains("BC001"));
     assert!(batch_check_html.contains("BC003"));
-    assert!(batch_check_html.contains("xss_&lt;tag&gt;&amp;&#39;q.elf"));
+    assert!(batch_check_html.contains("xss_&amp;&#39;q.elf"));
 
     // 6. Single diff --format html
     let diff_out = bin()
@@ -755,7 +761,67 @@ fn html_reports_render_across_all_commands_and_escape_xss_payloads() {
     assert!(diff_html.contains("BC104"));
     assert!(diff_html.contains("&lt;script&gt;alert(&quot;x&amp;&#39;y&quot;)&lt;/script&gt;"));
 
-    // 7. Targets --format html
+    // 7. Cross-platform XSS escaping for `<`, `>`, `"`, `&`, `'` in path strings
+    //    via both JSON snapshot batch diff and in-memory HTML renderers.
+    let snap_a = dir.join("snap_a.json");
+    let snap_b = dir.join("snap_b.json");
+    fs::write(
+        &snap_a,
+        r#"[{"path":"bin/<svg onload=\"a&'1\">.elf","elf_type":"ET_DYN","machine":"x86-64","is_dynamic":true,"needed":["libc.so.6"],"max_versions":{"GLIBC":"2.28"}}]"#,
+    )
+    .unwrap();
+    fs::write(
+        &snap_b,
+        r#"[{"path":"bin/<svg onload=\"a&'1\">.elf","elf_type":"ET_DYN","machine":"x86-64","is_dynamic":true,"needed":["libc.so.6"],"max_versions":{"GLIBC":"2.36"}}]"#,
+    )
+    .unwrap();
+    let snap_diff_out = bin()
+        .args([
+            "diff",
+            snap_a.to_str().unwrap(),
+            snap_b.to_str().unwrap(),
+            "--format=html",
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(snap_diff_out.status.code(), Some(1));
+    let snap_diff_html = String::from_utf8(snap_diff_out.stdout).unwrap();
+    assert_valid_zero_js_html(&snap_diff_html, "snapshot path xss html");
+    assert!(!snap_diff_html.contains("<svg"));
+    assert!(snap_diff_html.contains("&lt;svg onload=&quot;a&amp;&#39;1&quot;&gt;.elf"));
+
+    let clean_analysis = analyze_bytes(&clean_bytes).unwrap();
+    let xss_analysis = analyze_bytes(&xss_bytes).unwrap();
+    let xss_path_label = "dir/<script>\"path&'x\"</script>.elf";
+    let escaped_path_label = "dir/&lt;script&gt;&quot;path&amp;&#39;x&quot;&lt;/script&gt;.elf";
+
+    let mem_scan = render_scan(OutputFormat::Html, xss_path_label, &xss_analysis);
+    assert_valid_zero_js_html(&mem_scan, "in-memory scan path xss html");
+    assert!(mem_scan.contains(escaped_path_label));
+
+    let mut policy = Policy::default();
+    policy.apply_distro_target("rhel-8").unwrap();
+    let eval = policy.evaluate(&xss_analysis);
+    let mem_check = render_check(
+        OutputFormat::Html,
+        xss_path_label,
+        &xss_analysis,
+        &policy,
+        &eval,
+    );
+    assert_valid_zero_js_html(&mem_check, "in-memory check path xss html");
+    assert!(mem_check.contains(escaped_path_label));
+
+    let mem_diff = render_diff(
+        OutputFormat::Html,
+        xss_path_label,
+        xss_path_label,
+        &diff_analyses(&clean_analysis, &xss_analysis),
+    );
+    assert_valid_zero_js_html(&mem_diff, "in-memory diff path xss html");
+    assert!(mem_diff.contains(escaped_path_label));
+
+    // 8. Targets --format html
     let targets_out = bin().args(["targets", "--format=html"]).output().unwrap();
     assert_eq!(targets_out.status.code(), Some(0));
     let targets_html = String::from_utf8(targets_out.stdout).unwrap();
