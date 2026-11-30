@@ -7,10 +7,10 @@ use std::process::ExitCode;
 
 use bincompat::{
     analyze_file, diff_analyses, discover_targets, load_policy_config,
-    render_batch_check_with_options, render_batch_scan_with_options, render_check_with_options,
-    render_completions, render_diff, render_scan_with_options, render_targets, BatchCheckEntry,
-    BatchScanEntry, BincompatError, DiscoverOptions, OutputFormat, Policy, RelroStatus, Result,
-    Shell, Version,
+    render_batch_check_with_report_options, render_batch_scan_with_report_options,
+    render_check_with_options, render_completions, render_diff, render_scan_with_options,
+    render_targets, BatchCheckEntry, BatchReportOptions, BatchScanEntry, BincompatError,
+    DiscoverOptions, OutputFormat, Policy, RelroStatus, Result, Shell, Version,
 };
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -36,6 +36,7 @@ All value-taking long options accept both `--flag value` and `--flag=value`.
 
 SCAN OPTIONS:
   -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
+  --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --all-symbols                Show all versioned and fortified symbols without truncation
 
 CHECK OPTIONS:
@@ -50,6 +51,8 @@ CHECK OPTIONS:
   --forbid-abi-tag <TAG>       Fail if ABI tag appears in .gnu.version_r (repeatable)
   --forbid-needed <SONAME>     Fail if DT_NEEDED matches SONAME or .so prefix (repeatable)
   --allow-needed <SONAME>      Fail if any DT_NEEDED is outside allowed SONAMEs (repeatable)
+  --allow-symbol <SYM[@TAG]>   Suppress matching symbol(s) from version checks (repeatable)
+  --ignore-weak-symbols        Suppress weak undefined symbols (STB_WEAK) from version checks
   --forbid-rpath               Fail if DT_RPATH or DT_RUNPATH is present
   --forbid-textrel             Fail if DT_TEXTREL or DF_TEXTREL text relocations are present
   --require-pie                Fail if binary is not position-independent (PIE/DSO)
@@ -63,6 +66,7 @@ CHECK OPTIONS:
   --max-x86-isa <LEVEL>        Fail if x86-64 ISA note exceeds LEVEL (v1, v2, v3, or v4)
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
   -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
+  --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --fail-fast                  Stop batch policy check after the first failing binary
   --all-symbols                Show all versioned and fortified symbols without truncation
   -q, --quiet                  Suppress stdout report when check passes (exit 0)
@@ -85,6 +89,7 @@ USAGE:
 OPTIONS:
   -r, --recursive              Descend recursively into subdirectories (default scans top-level
                                entries in directories; never follows symlinked directories)
+  --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --format <FMT>               Output format: text (default), json, markdown, sarif, github
   -o, --out <FILE>             Write report to FILE instead of stdout
   --all-symbols                Show all versioned and fortified symbols without truncation
@@ -113,6 +118,8 @@ OPTIONS:
   --forbid-abi-tag <TAG>       Fail if ABI tag appears in .gnu.version_r (repeatable)
   --forbid-needed <SONAME>     Fail if DT_NEEDED matches SONAME or .so prefix (repeatable)
   --allow-needed <SONAME>      Fail if any DT_NEEDED is outside allowed SONAMEs (repeatable)
+  --allow-symbol <SYM[@TAG]>   Suppress matching symbol(s) from version checks (repeatable)
+  --ignore-weak-symbols        Suppress weak undefined symbols (STB_WEAK) from version checks
   --forbid-rpath               Fail if DT_RPATH or DT_RUNPATH is present
   --forbid-textrel             Fail if DT_TEXTREL or DF_TEXTREL text relocations are present
   --require-pie                Fail if binary is not position-independent (PIE/DSO)
@@ -127,6 +134,7 @@ OPTIONS:
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
   -r, --recursive              Descend recursively into subdirectories (default scans top-level
                                entries in directories; never follows symlinked directories)
+  --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --fail-fast                  Stop batch policy check after the first failing binary
   --all-symbols                Show all versioned and fortified symbols without truncation
   --format <FMT>               Output format: text (default), json, markdown, sarif, github
@@ -224,6 +232,7 @@ enum Command {
         out: Option<PathBuf>,
         all_symbols: bool,
         recursive: bool,
+        excludes: Vec<String>,
     },
     Check {
         paths: Vec<PathBuf>,
@@ -234,6 +243,7 @@ enum Command {
         all_symbols: bool,
         recursive: bool,
         fail_fast: bool,
+        excludes: Vec<String>,
     },
     Diff {
         baseline: PathBuf,
@@ -272,14 +282,23 @@ fn is_existing_dir(path: &Path) -> bool {
     fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
 }
 
-fn no_elf_targets_error(skipped_non_elf: usize, recursive: bool) -> BincompatError {
+fn no_elf_targets_error(
+    skipped_non_elf: usize,
+    excluded: usize,
+    recursive: bool,
+) -> BincompatError {
     let hint = if recursive {
         ""
     } else {
         "; pass -r/--recursive to descend into subdirectories"
     };
+    let excl = if excluded > 0 {
+        format!(", excluded {excluded} path(s)")
+    } else {
+        String::new()
+    };
     BincompatError::InvalidArgument(format!(
-        "no ELF64 binaries found (skipped {skipped_non_elf} non-ELF file(s){hint})"
+        "no ELF64 binaries found (skipped {skipped_non_elf} non-ELF file(s){excl}{hint})"
     ))
 }
 
@@ -309,6 +328,7 @@ fn run(args: &[String]) -> Result<u8> {
             out,
             all_symbols,
             recursive,
+            excludes,
         } => {
             if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
                 let path = &paths[0];
@@ -319,9 +339,19 @@ fn run(args: &[String]) -> Result<u8> {
                 return Ok(0);
             }
 
-            let discovered = discover_targets(&paths, DiscoverOptions { recursive })?;
+            let discovered = discover_targets(
+                &paths,
+                DiscoverOptions {
+                    recursive,
+                    excludes,
+                },
+            )?;
             if discovered.elf_files.is_empty() {
-                return Err(no_elf_targets_error(discovered.skipped_non_elf, recursive));
+                return Err(no_elf_targets_error(
+                    discovered.skipped_non_elf,
+                    discovered.excluded,
+                    recursive,
+                ));
             }
             let mut entries = Vec::with_capacity(discovered.elf_files.len());
             for path in discovered.elf_files {
@@ -331,11 +361,14 @@ fn run(args: &[String]) -> Result<u8> {
                     analysis,
                 });
             }
-            let rendered = render_batch_scan_with_options(
+            let rendered = render_batch_scan_with_report_options(
                 format,
                 &entries,
-                discovered.skipped_non_elf,
-                all_symbols,
+                BatchReportOptions {
+                    skipped_non_elf: discovered.skipped_non_elf,
+                    excluded: discovered.excluded,
+                    all_symbols,
+                },
             );
             emit_output(&rendered, out.as_deref())?;
             Ok(0)
@@ -349,6 +382,7 @@ fn run(args: &[String]) -> Result<u8> {
             all_symbols,
             recursive,
             fail_fast,
+            excludes,
         } => {
             if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
                 let path = &paths[0];
@@ -369,9 +403,19 @@ fn run(args: &[String]) -> Result<u8> {
                 return Ok(if eval.passed { 0 } else { 1 });
             }
 
-            let discovered = discover_targets(&paths, DiscoverOptions { recursive })?;
+            let discovered = discover_targets(
+                &paths,
+                DiscoverOptions {
+                    recursive,
+                    excludes,
+                },
+            )?;
             if discovered.elf_files.is_empty() {
-                return Err(no_elf_targets_error(discovered.skipped_non_elf, recursive));
+                return Err(no_elf_targets_error(
+                    discovered.skipped_non_elf,
+                    discovered.excluded,
+                    recursive,
+                ));
             }
             let mut entries = Vec::with_capacity(discovered.elf_files.len());
             let mut all_passed = true;
@@ -392,12 +436,15 @@ fn run(args: &[String]) -> Result<u8> {
                 }
             }
             if !(quiet && all_passed && out.is_none()) {
-                let rendered = render_batch_check_with_options(
+                let rendered = render_batch_check_with_report_options(
                     format,
                     &entries,
                     &policy,
-                    discovered.skipped_non_elf,
-                    all_symbols,
+                    BatchReportOptions {
+                        skipped_non_elf: discovered.skipped_non_elf,
+                        excluded: discovered.excluded,
+                        all_symbols,
+                    },
                 );
                 emit_output(&rendered, out.as_deref())?;
             }
@@ -655,6 +702,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
     let mut out: Option<PathBuf> = None;
     let mut all_symbols = false;
     let mut recursive = false;
+    let mut excludes: Vec<String> = Vec::new();
     let mut after_sentinel = false;
     let mut idx = 0usize;
 
@@ -693,6 +741,11 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 recursive = true;
             }
+            "--exclude" => {
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--exclude", inline, "glob pattern")?;
+                excludes.push(raw.to_string());
+            }
             other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
                     "unknown option '{arg}'"
@@ -707,7 +760,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
 
     if paths.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat scan <path>... [-r|--recursive] [--format text|json|markdown|sarif|github] [--out <FILE>] [--all-symbols]"
+            "usage: bincompat scan <path>... [-r|--recursive] [--exclude <GLOB>] [--format text|json|markdown|sarif|github] [--out <FILE>] [--all-symbols]"
                 .to_string(),
         ));
     }
@@ -717,6 +770,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
         out,
         all_symbols,
         recursive,
+        excludes,
     })
 }
 
@@ -814,6 +868,9 @@ struct CliPolicyOverrides {
     forbid_abi_tags: Vec<String>,
     forbid_needed: Vec<String>,
     allow_needed: Vec<String>,
+    ignore_weak_symbols: bool,
+    allow_symbols: Vec<String>,
+    excludes: Vec<String>,
     forbid_rpath: bool,
     forbid_textrel: bool,
     require_pie: bool,
@@ -935,6 +992,21 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 let raw = take_non_empty_value(args, &mut idx, "--allow-needed", inline, "SONAME")?;
                 cli.allow_needed.push(raw.to_string());
             }
+            "--allow-symbol" => {
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--allow-symbol", inline, "symbol spec")?;
+                Policy::validate_allow_symbol_spec(raw)?;
+                cli.allow_symbols.push(raw.to_string());
+            }
+            "--ignore-weak-symbols" => {
+                reject_inline_value(flag, inline)?;
+                cli.ignore_weak_symbols = true;
+            }
+            "--exclude" => {
+                let raw =
+                    take_non_empty_value(args, &mut idx, "--exclude", inline, "glob pattern")?;
+                cli.excludes.push(raw.to_string());
+            }
             "--forbid-rpath" => {
                 reject_inline_value(flag, inline)?;
                 cli.forbid_rpath = true;
@@ -1001,10 +1073,13 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
 
     // Precedence: config target -> config overrides -> CLI --target -> CLI explicit overrides.
     let mut policy = Policy::default();
+    let mut excludes: Vec<String> = Vec::new();
     if let Some(cfg_path) = config_path {
         let cfg = load_policy_config(&cfg_path)?;
+        excludes.extend(cfg.exclude.iter().cloned());
         cfg.apply_to_policy(&mut policy, cli.targets.is_empty())?;
     }
+    excludes.extend(cli.excludes);
 
     if !cli.targets.is_empty() {
         let mut cli_target_policy = Policy::default();
@@ -1082,6 +1157,12 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     for lib in cli.allow_needed {
         policy.allow_needed.insert(lib);
     }
+    if cli.ignore_weak_symbols {
+        policy.ignore_weak_symbols = true;
+    }
+    for sym in cli.allow_symbols {
+        policy.allow_symbols.insert(sym);
+    }
     for (family, ver) in cli.explicit_max_versions {
         policy.set_max_version(family, ver);
     }
@@ -1106,6 +1187,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         all_symbols,
         recursive,
         fail_fast,
+        excludes,
     })
 }
 
@@ -1162,6 +1244,9 @@ mod tests {
         let cmd = parse_args(&strs(&[
             "scan",
             "-r",
+            "--exclude=*.debug",
+            "--exclude",
+            "tests/*",
             "--format=markdown",
             "--out=report.md",
             "--all-symbols",
@@ -1181,6 +1266,7 @@ mod tests {
                 out: Some(PathBuf::from("report.md")),
                 all_symbols: true,
                 recursive: true,
+                excludes: vec!["*.debug".to_string(), "tests/*".to_string()],
             }
         );
 
@@ -1191,6 +1277,7 @@ mod tests {
         assert!(parse_args(&strs(&["scan"])).is_err());
         assert!(parse_args(&strs(&["scan", "--recursive=true", "app"])).is_err());
         assert!(parse_args(&strs(&["scan", "--all-symbols=1", "app"])).is_err());
+        assert!(parse_args(&strs(&["scan", "--exclude=", "app"])).is_err());
         assert!(parse_args(&strs(&["scan", "--out=", "app"])).is_err());
     }
 
@@ -1202,7 +1289,7 @@ mod tests {
         let cfg_file = dir.join("gate.toml");
         fs::write(
             &cfg_file,
-            "target = \"rhel-8\"\nmax_glibc = \"2.31\"\nforbid_rpath = true\n",
+            "target = \"rhel-8\"\nmax_glibc = \"2.31\"\nforbid_rpath = true\nexclude = [\"*.debug\"]\nallow_symbols = [\"foo@GLIBC_2.34\"]\n",
         )
         .unwrap();
 
@@ -1218,6 +1305,9 @@ mod tests {
             "--forbid-abi-tag=GLIBC_ABI_DT_RELR",
             "--forbid-needed=libssl.so.1.1",
             "--allow-needed=libc.so.6",
+            "--allow-symbol=arc4random@GLIBC_2.36",
+            "--ignore-weak-symbols",
+            "--exclude=**/build/**",
             "--forbid-textrel",
             "--require-pie",
             "--require-relro=full",
@@ -1249,6 +1339,7 @@ mod tests {
             all_symbols,
             recursive,
             fail_fast,
+            excludes,
         } = cmd
         else {
             panic!("expected Command::Check");
@@ -1260,6 +1351,10 @@ mod tests {
         assert!(all_symbols);
         assert!(recursive);
         assert!(fail_fast);
+        assert_eq!(
+            excludes,
+            vec!["*.debug".to_string(), "**/build/**".to_string()]
+        );
         assert_eq!(
             policy.max_versions.get("GLIBC"),
             Version::parse("2.34").as_ref()
@@ -1290,6 +1385,9 @@ mod tests {
         assert_eq!(policy.max_x86_isa, Some(3));
         assert!(policy.forbid_needed.contains("libssl.so.1.1"));
         assert!(policy.allow_needed.contains("libc.so.6"));
+        assert!(policy.ignore_weak_symbols);
+        assert!(policy.allow_symbols.contains("foo@GLIBC_2.34"));
+        assert!(policy.allow_symbols.contains("arc4random@GLIBC_2.36"));
 
         let _ = fs::remove_dir_all(&dir);
     }
@@ -1360,6 +1458,28 @@ mod tests {
             &["check", "--require-pac=true", "app"],
             &["check", "--max-x86-isa=v5", "app"],
             &["check", "--max-x86-isa"],
+            &["check", "--ignore-weak-symbols", "app"], // modifier alone is empty policy
+            &["check", "--allow-symbol=arc4random", "app"], // modifier alone is empty policy
+            &[
+                "check",
+                "--ignore-weak-symbols=true",
+                "--target=rhel-8",
+                "app",
+            ],
+            &["check", "--allow-symbol=", "--target=rhel-8", "app"],
+            &[
+                "check",
+                "--allow-symbol=@GLIBC_2.36",
+                "--target=rhel-8",
+                "app",
+            ],
+            &[
+                "check",
+                "--allow-symbol=arc4random@",
+                "--target=rhel-8",
+                "app",
+            ],
+            &["check", "--exclude=", "--target=rhel-8", "app"],
             &["diff", "only-one.elf"],
             &["diff", "a.elf", "b.elf", "c.elf"],
             &["targets", "--format=sarif"],

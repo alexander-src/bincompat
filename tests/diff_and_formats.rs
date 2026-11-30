@@ -3913,3 +3913,315 @@ fn gnu_properties_policy_config_diff_and_all_five_formats() {
     assert_valid_json(&imp_json);
     assert!(imp_json.contains("\"lowered_x86_isa_note\": {\"baseline\": 4, \"candidate\": 2}"));
 }
+
+fn build_versioned_symbols_elf(
+    verneed_tags: &[(&str, u16)],
+    dynsyms: &[(&str, bool, u16)],
+) -> Vec<u8> {
+    let mut dynstr = StrTab::new();
+    let s_libc = dynstr.push("libc.so.6");
+    let tag_offs: Vec<(u32, u16)> = verneed_tags
+        .iter()
+        .map(|(tag, idx)| (dynstr.push(tag), *idx))
+        .collect();
+    let sym_offs: Vec<(u32, bool, u16)> = dynsyms
+        .iter()
+        .map(|(name, is_weak, vidx)| (dynstr.push(name), *is_weak, *vidx))
+        .collect();
+
+    let mut dynamic = Vec::new();
+    put_i64(&mut dynamic, 1); // DT_NEEDED
+    put_u64(&mut dynamic, u64::from(s_libc));
+    put_i64(&mut dynamic, 0x6fff_fffb);
+    put_u64(&mut dynamic, 0x0800_0001);
+    put_i64(&mut dynamic, 0);
+    put_u64(&mut dynamic, 0);
+
+    let mut dynsym = Vec::new();
+    let mut versym = Vec::new();
+    dynsym.extend_from_slice(&[0u8; 24]);
+    put_u16(&mut versym, 0);
+    for (name_off, is_weak, vidx) in sym_offs {
+        let bind: u8 = if is_weak { 2 } else { 1 };
+        put_u32(&mut dynsym, name_off);
+        dynsym.push((bind << 4) | 2);
+        dynsym.push(0);
+        put_u16(&mut dynsym, 0);
+        put_u64(&mut dynsym, 0);
+        put_u64(&mut dynsym, 0);
+        put_u16(&mut versym, vidx);
+    }
+
+    let mut verneed = Vec::new();
+    put_u16(&mut verneed, 1);
+    put_u16(&mut verneed, u16::try_from(tag_offs.len()).unwrap());
+    put_u32(&mut verneed, s_libc);
+    put_u32(&mut verneed, 16);
+    put_u32(&mut verneed, 0);
+    for (i, (tag_off, vidx)) in tag_offs.iter().enumerate() {
+        let next = if i + 1 < tag_offs.len() { 16u32 } else { 0u32 };
+        put_u32(&mut verneed, 0);
+        put_u16(&mut verneed, 0);
+        put_u16(&mut verneed, *vidx);
+        put_u32(&mut verneed, *tag_off);
+        put_u32(&mut verneed, next);
+    }
+
+    let interp = b"/lib64/ld-linux-x86-64.so.2\0";
+    let mut elf = vec![0u8; 64 + 3 * 56];
+    let interp_off = elf.len() as u64;
+    elf.extend_from_slice(interp);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynstr_off = elf.len() as u64;
+    elf.extend_from_slice(&dynstr.bytes);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let dynamic_off = elf.len() as u64;
+    elf.extend_from_slice(&dynamic);
+    let dynsym_off = elf.len() as u64;
+    elf.extend_from_slice(&dynsym);
+    let versym_off = elf.len() as u64;
+    elf.extend_from_slice(&versym);
+    while elf.len() % 8 != 0 {
+        elf.push(0);
+    }
+    let verneed_off = elf.len() as u64;
+    elf.extend_from_slice(&verneed);
+
+    let shoff = elf.len() as u64;
+    push_shdr(&mut elf, 0, 0, 0, 0, 0);
+    push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+    push_shdr(&mut elf, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+    push_shdr(&mut elf, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+    push_shdr(&mut elf, 0x6fff_ffff, versym_off, versym.len() as u64, 3, 2);
+    push_shdr(
+        &mut elf,
+        0x6fff_fffe,
+        verneed_off,
+        verneed.len() as u64,
+        1,
+        0,
+    );
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3);
+    put_u16(&mut ehdr, 62);
+    put_u32(&mut ehdr, 1);
+    put_u64(&mut ehdr, 0x1000);
+    put_u64(&mut ehdr, 64);
+    put_u64(&mut ehdr, shoff);
+    put_u32(&mut ehdr, 0);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 56);
+    put_u16(&mut ehdr, 3);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 6);
+    put_u16(&mut ehdr, 0);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    let mut write_phdr = |slot: usize, p_type: u32, p_flags: u32, off: u64, filesz: u64| {
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, p_type);
+        put_u32(&mut ph, p_flags);
+        put_u64(&mut ph, off);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, filesz);
+        put_u64(&mut ph, filesz);
+        put_u64(&mut ph, 8);
+        let start = 64 + slot * 56;
+        elf[start..start + 56].copy_from_slice(&ph);
+    };
+    write_phdr(0, 3, 4, interp_off, interp.len() as u64);
+    write_phdr(1, 0x6474_e552, 4, 0, 0);
+    write_phdr(2, 0x6474_e551, 6, 0, 0);
+    elf
+}
+
+#[test]
+fn symbol_suppressions_weak_scoped_non_abi_and_all_five_formats() {
+    let weak_only = analyze_bytes(&build_versioned_symbols_elf(
+        &[("GLIBC_2.28", 2), ("GLIBC_2.36", 3)],
+        &[("fcntl64", false, 2), ("arc4random", true, 3)],
+    ))
+    .unwrap();
+    let mixed = analyze_bytes(&build_versioned_symbols_elf(
+        &[("GLIBC_2.36", 2)],
+        &[("arc4random", true, 2), ("pidfd_open", false, 2)],
+    ))
+    .unwrap();
+    let multi_tag = analyze_bytes(&build_versioned_symbols_elf(
+        &[("GLIBC_2.36", 2), ("GLIBC_2.38", 3)],
+        &[("arc4random", false, 2), ("arc4random", false, 3)],
+    ))
+    .unwrap();
+    let with_relr = analyze_bytes(&build_versioned_symbols_elf(
+        &[("GLIBC_2.36", 2), ("GLIBC_ABI_DT_RELR", 3)],
+        &[("arc4random", true, 2)],
+    ))
+    .unwrap();
+
+    // 1. Weak-only requirement fails by default, passes with ignore_weak_symbols = true
+    let mut base_policy = Policy::default();
+    base_policy.apply_distro_target("rhel-8").unwrap();
+    assert!(!base_policy.evaluate(&weak_only).passed);
+
+    let mut weak_policy = base_policy.clone();
+    weak_policy.ignore_weak_symbols = true;
+    let weak_pass = weak_policy.evaluate(&weak_only);
+    assert!(weak_pass.passed);
+    assert!(weak_pass.violations.is_empty());
+    assert_eq!(weak_pass.suppressed_symbols, vec!["arc4random@GLIBC_2.36"]);
+
+    // 2. Mixed weak + strong requirement suppresses only the weak symbol and still fails on strong
+    let mixed_eval = weak_policy.evaluate(&mixed);
+    assert!(!mixed_eval.passed);
+    assert_eq!(mixed_eval.suppressed_symbols, vec!["arc4random@GLIBC_2.36"]);
+    assert_eq!(mixed_eval.violations.len(), 1);
+    match &mixed_eval.violations[0] {
+        Violation::VersionExceeded { symbols, .. } => {
+            assert_eq!(symbols.len(), 1);
+            assert_eq!(symbols[0].name, "pidfd_open");
+        }
+        other => panic!("expected VersionExceeded, got {other:?}"),
+    }
+
+    // 3. Version-scoped sym@TAG vs bare sym matching
+    let mut scoped_policy = base_policy.clone();
+    scoped_policy
+        .allow_symbols
+        .insert("arc4random@GLIBC_2.36".to_string());
+    let scoped_eval = scoped_policy.evaluate(&multi_tag);
+    assert!(!scoped_eval.passed);
+    assert_eq!(
+        scoped_eval.suppressed_symbols,
+        vec!["arc4random@GLIBC_2.36"]
+    );
+    assert_eq!(scoped_eval.violations.len(), 1);
+    match &scoped_eval.violations[0] {
+        Violation::VersionExceeded { raw_tag, .. } => assert_eq!(raw_tag, "GLIBC_2.38"),
+        other => panic!("expected GLIBC_2.38 VersionExceeded, got {other:?}"),
+    }
+
+    let mut bare_policy = base_policy.clone();
+    bare_policy.allow_symbols.insert("arc4random".to_string());
+    let bare_eval = bare_policy.evaluate(&multi_tag);
+    assert!(bare_eval.passed);
+    assert_eq!(
+        bare_eval.suppressed_symbols,
+        vec!["arc4random@GLIBC_2.36", "arc4random@GLIBC_2.38"]
+    );
+
+    // 4. Zero-symbol ABI tags (GLIBC_ABI_DT_RELR) are NEVER suppressed even by wildcards
+    let mut wildcard_policy = base_policy.clone();
+    wildcard_policy.ignore_weak_symbols = true;
+    wildcard_policy.allow_symbols.insert("*".to_string());
+    wildcard_policy.allow_symbols.insert("*@*".to_string());
+    let relr_eval = wildcard_policy.evaluate(&with_relr);
+    assert!(!relr_eval.passed);
+    assert_eq!(relr_eval.suppressed_symbols, vec!["arc4random@GLIBC_2.36"]);
+    assert_eq!(
+        relr_eval.violations,
+        vec![Violation::ForbiddenAbiTag {
+            library: "libc.so.6".to_string(),
+            tag: "GLIBC_ABI_DT_RELR".to_string(),
+            symbols: Vec::new(),
+        }]
+    );
+
+    // 5. Render suppressed symbols across all 5 formats (both PASS and FAIL)
+    let pass_txt = render_check(
+        OutputFormat::Text,
+        "weak.elf",
+        &weak_only,
+        &weak_policy,
+        &weak_pass,
+    );
+    assert!(pass_txt.contains("Policy Status: PASS"));
+    assert!(pass_txt.contains("suppressed: 1"));
+    assert!(pass_txt.contains("Suppressed Symbols (1):"));
+    assert!(pass_txt.contains("  - arc4random@GLIBC_2.36"));
+
+    let pass_md = render_check(
+        OutputFormat::Markdown,
+        "weak.elf",
+        &weak_only,
+        &weak_policy,
+        &weak_pass,
+    );
+    assert!(pass_md.contains("### Policy Status: PASS"));
+    assert!(pass_md.contains("### Suppressed Symbols (1)"));
+    assert!(pass_md.contains("- `arc4random@GLIBC_2.36`"));
+
+    let pass_json = render_check(
+        OutputFormat::Json,
+        "weak.elf",
+        &weak_only,
+        &weak_policy,
+        &weak_pass,
+    );
+    assert_valid_json(&pass_json);
+    assert!(pass_json.contains("\"passed\": true"));
+    assert!(pass_json.contains("\"suppressed_symbols\": [\"arc4random@GLIBC_2.36\"]"));
+
+    let pass_sarif = render_check(
+        OutputFormat::Sarif,
+        "weak.elf",
+        &weak_only,
+        &weak_policy,
+        &weak_pass,
+    );
+    assert_valid_json(&pass_sarif);
+    assert!(pass_sarif.contains("\"results\": []"));
+    assert!(pass_sarif.contains("\"suppressedSymbols\": [\"arc4random@GLIBC_2.36\"]"));
+
+    let pass_gh = render_check(
+        OutputFormat::Github,
+        "weak.elf",
+        &weak_only,
+        &weak_policy,
+        &weak_pass,
+    );
+    assert!(pass_gh.contains("1 suppressed symbol(s)"));
+
+    // FAIL with partial suppression
+    let fail_txt = render_check(
+        OutputFormat::Text,
+        "mixed.elf",
+        &mixed,
+        &weak_policy,
+        &mixed_eval,
+    );
+    assert!(fail_txt.contains("Policy Status: FAIL"));
+    assert!(fail_txt.contains("suppressed: 1"));
+    assert!(fail_txt.contains("pidfd_open@GLIBC_2.36"));
+    assert!(fail_txt.contains("Suppressed Symbols (1):"));
+
+    let fail_json = render_check(
+        OutputFormat::Json,
+        "mixed.elf",
+        &mixed,
+        &weak_policy,
+        &mixed_eval,
+    );
+    assert_valid_json(&fail_json);
+    assert!(fail_json.contains("\"passed\": false"));
+    assert!(fail_json.contains("\"suppressed_symbols\": [\"arc4random@GLIBC_2.36\"]"));
+    assert!(fail_json.contains("pidfd_open"));
+
+    let fail_sarif = render_check(
+        OutputFormat::Sarif,
+        "mixed.elf",
+        &mixed,
+        &weak_policy,
+        &mixed_eval,
+    );
+    assert_valid_json(&fail_sarif);
+    assert!(fail_sarif.contains("\"ruleId\": \"BC001\""));
+    assert!(fail_sarif.contains("\"suppressedSymbols\": [\"arc4random@GLIBC_2.36\"]"));
+}

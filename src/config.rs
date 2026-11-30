@@ -19,6 +19,9 @@ pub struct PolicyConfig {
     pub forbid_abi_tags: Vec<String>,
     pub forbid_needed: Vec<String>,
     pub allow_needed: Vec<String>,
+    pub ignore_weak_symbols: Option<bool>,
+    pub allow_symbols: Vec<String>,
+    pub exclude: Vec<String>,
     pub forbid_rpath: Option<bool>,
     pub forbid_textrel: Option<bool>,
     pub require_pie: Option<bool>,
@@ -91,6 +94,12 @@ impl PolicyConfig {
         }
         for lib in &self.allow_needed {
             policy.allow_needed.insert(lib.clone());
+        }
+        if let Some(v) = self.ignore_weak_symbols {
+            policy.ignore_weak_symbols = v;
+        }
+        for sym in &self.allow_symbols {
+            policy.allow_symbols.insert(sym.clone());
         }
         for (family, version) in &self.max_versions {
             policy.set_max_version(family.clone(), version.clone());
@@ -315,6 +324,40 @@ pub fn parse_policy_config(input: &str) -> Result<PolicyConfig> {
                             &mut idx,
                             line_no,
                             "allow_needed",
+                        )?;
+                    }
+                    "ignore_weak_symbols" => {
+                        cfg.ignore_weak_symbols = Some(parse_bool_value(
+                            val_trimmed,
+                            "ignore_weak_symbols",
+                            line_no,
+                        )?);
+                    }
+                    "allow_symbols" => {
+                        let items = parse_string_array_value(
+                            val_trimmed,
+                            &lines,
+                            &mut idx,
+                            line_no,
+                            "allow_symbols",
+                        )?;
+                        for item in &items {
+                            Policy::validate_allow_symbol_spec(item).map_err(|err| {
+                                config_err(
+                                    line_no,
+                                    &format!("invalid entry in 'allow_symbols': {err}"),
+                                )
+                            })?;
+                        }
+                        cfg.allow_symbols = items;
+                    }
+                    "exclude" => {
+                        cfg.exclude = parse_string_array_value(
+                            val_trimmed,
+                            &lines,
+                            &mut idx,
+                            line_no,
+                            "exclude",
                         )?;
                     }
                     other => {
@@ -671,6 +714,15 @@ allow_needed = [
   "libc.so.6",
   "libm.so.6",
 ]
+ignore_weak_symbols = true
+allow_symbols = [
+  "arc4random@GLIBC_2.36",
+  "pthread_*",
+]
+exclude = [
+  "*.debug",
+  "**/build/**",
+]
 
 [max_versions]
 GCC = "4.2.0"
@@ -696,6 +748,12 @@ GCC = "4.2.0"
         assert_eq!(cfg.forbid_abi_tags, vec!["GLIBC_ABI_DT_RELR"]);
         assert_eq!(cfg.forbid_needed, vec!["libssl.so.1.1", "libcrypto.so.1.1"]);
         assert_eq!(cfg.allow_needed, vec!["libc.so.6", "libm.so.6"]);
+        assert_eq!(cfg.ignore_weak_symbols, Some(true));
+        assert_eq!(
+            cfg.allow_symbols,
+            vec!["arc4random@GLIBC_2.36", "pthread_*"]
+        );
+        assert_eq!(cfg.exclude, vec!["*.debug", "**/build/**"]);
         assert_eq!(
             cfg.max_versions.get("GCC"),
             Version::parse("4.2.0").as_ref()
@@ -724,6 +782,9 @@ GCC = "4.2.0"
         assert_eq!(policy.max_x86_isa, Some(2));
         assert!(policy.forbid_needed.contains("libssl.so.1.1"));
         assert!(policy.allow_needed.contains("libc.so.6"));
+        assert!(policy.ignore_weak_symbols);
+        assert!(policy.allow_symbols.contains("arc4random@GLIBC_2.36"));
+        assert!(policy.allow_symbols.contains("pthread_*"));
     }
 
     #[test]
@@ -770,6 +831,26 @@ allow_needed = [\"lib#special.so.1\"]\n";
             (
                 "require_cet = \"yes\"\n",
                 "line 1: expected boolean (true or false) for 'require_cet'",
+            ),
+            (
+                "ignore_weak_symbols = \"yes\"\n",
+                "line 1: expected boolean (true or false) for 'ignore_weak_symbols'",
+            ),
+            (
+                "allow_symbols = [\"@GLIBC_2.36\"]\n",
+                "line 1: invalid entry in 'allow_symbols'",
+            ),
+            (
+                "allow_symbols = [\"arc4random@\"]\n",
+                "line 1: invalid entry in 'allow_symbols'",
+            ),
+            (
+                "exclude = \"*.debug\"\n",
+                "line 1: expected array '[...]' for 'exclude'",
+            ),
+            (
+                "exclude = [\"\"]\n",
+                "line 1: empty string entry not allowed in 'exclude'",
             ),
             (
                 "max_glibc = \"not-a-ver\"\n",
