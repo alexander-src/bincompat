@@ -59,6 +59,12 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B bincompat");
     let _ = writeln!(
         out,
+        ".B init\n[\\fIPATH\\fR] [\\fB\\-\\-target\\fR \\fIDISTRO\\fR] [\\fB\\-\\-force\\fR] [\\fB\\-\\-stdout\\fR]"
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
         ".B explain\n\\fIRULE_ID\\fR | \\fB\\-\\-list\\fR [\\fB\\-\\-format\\fR \\fItext|json\\fR] [\\fB\\-o\\fR \\fIFILE\\fR]"
     );
     let _ = writeln!(out, ".br");
@@ -424,10 +430,10 @@ pub fn render_manpage() -> String {
         "Exclude files or directories matching \\fIGLOB\\fR during directory scans (repeatable)."
     );
     let _ = writeln!(out, ".TP");
-    let _ = writeln!(out, ".BI \\-\\-format \" text|json|markdown|html\"");
+    let _ = writeln!(out, ".BI \\-\\-format \" text|json|markdown|html|csv\"");
     let _ = writeln!(
         out,
-        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR, or \\fBhtml\\fR (zero-JS offline compatibility grid)."
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR, \\fBhtml\\fR (zero-JS offline compatibility grid), or \\fBcsv\\fR (RFC 4180 table with path, arch, oldest_glibc_target, and per-target PASS/FAIL:<rules> cells)."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BI \\-\\-theme \" auto|dark|light\"");
@@ -609,6 +615,29 @@ pub fn render_manpage() -> String {
         "Select output format (\\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, or \\fBhtml\\fR) and optional output file."
     );
 
+    let _ = writeln!(out, ".SS init");
+    let _ = writeln!(
+        out,
+        "Generate an annotated, ready-to-use starter \\fIbincompat.toml\\fR policy configuration \
+        (default path: \\fI./bincompat.toml\\fR). Refuses to overwrite an existing file unless \
+        \\fB\\-\\-force\\fR is passed."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-target \" DISTRO\"");
+    let _ = writeln!(
+        out,
+        "Set the starter target Linux distribution baseline (default: \\fBrhel\\-8\\fR; accepts any built-in target or alias from \\fBbincompat targets\\fR)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-force");
+    let _ = writeln!(out, "Overwrite the output file if it already exists.");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-stdout");
+    let _ = writeln!(
+        out,
+        "Write the starter configuration to stdout instead of creating a file on disk."
+    );
+
     let _ = writeln!(out, ".SS explain");
     let _ = writeln!(
         out,
@@ -756,7 +785,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B 0");
     let _ = writeln!(
         out,
-        "Scan, matrix, exports, tree, explain, targets, completions, or manpage succeeded; policy check passed; or diff found zero regressions."
+        "Scan, matrix, exports, tree, init, explain, targets, completions, or manpage succeeded; policy check passed; or diff found zero regressions."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".B 1");
@@ -786,6 +815,11 @@ pub fn render_manpage() -> String {
         out,
         "bincompat matrix \\-r ./dist \\-\\-targets=centos\\-7,rhel\\-8,ubuntu\\-22.04,alpine \\-\\-format=html \\-o matrix.html"
     );
+    let _ = writeln!(
+        out,
+        "bincompat matrix \\-r ./dist \\-\\-format=csv \\-o matrix.csv"
+    );
+    let _ = writeln!(out, "bincompat init \\-\\-target=rhel\\-8");
     let _ = writeln!(
         out,
         "bincompat diff \\-r ./releases/v1 ./releases/v2 \\-\\-ignore\\-rpath \\-\\-format=sarif \\-o diff.sarif"
@@ -869,6 +903,7 @@ mod tests {
             "diff",
             "exports",
             "tree",
+            "init",
             "explain",
             "targets",
             "completions",

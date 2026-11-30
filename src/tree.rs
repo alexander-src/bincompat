@@ -1163,6 +1163,10 @@ pub fn render_tree(format: OutputFormat, tree: &DependencyTree) -> Result<String
             "tree does not support --format junit (expected text, json, markdown, or html)"
                 .to_string(),
         )),
+        OutputFormat::Csv => Err(BincompatError::InvalidArgument(
+            "tree does not support --format csv (expected text, json, markdown, or html)"
+                .to_string(),
+        )),
     }
 }
 

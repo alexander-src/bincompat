@@ -373,15 +373,7 @@ pub fn write_formatted_export_chunks<W: IoWrite + ?Sized>(
 }
 
 fn format_name(format: OutputFormat) -> &'static str {
-    match format {
-        OutputFormat::Text => "text",
-        OutputFormat::Json => "json",
-        OutputFormat::Markdown => "markdown",
-        OutputFormat::Sarif => "sarif",
-        OutputFormat::Github => "github",
-        OutputFormat::Html => "html",
-        OutputFormat::Junit => "junit",
-    }
+    format.as_str()
 }
 
 enum FilteredSyms<'a> {
