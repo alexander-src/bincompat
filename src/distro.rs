@@ -178,6 +178,56 @@ pub fn supported_target_ids() -> Vec<&'static str> {
     ids
 }
 
+/// Returns accepted CLI aliases for a canonical distribution target ID.
+pub fn target_aliases(id: &str) -> &'static [&'static str] {
+    match id {
+        "centos-7" => &[
+            "centos7",
+            "rhel-7",
+            "rhel7",
+            "el7",
+            "manylinux2014",
+            "manylinux-2-17",
+        ],
+        "amazon-linux-2" => &["al2", "amzn2"],
+        "rhel-8" => &[
+            "rhel8",
+            "rocky-8",
+            "rocky8",
+            "alma-8",
+            "el8",
+            "manylinux-2-28",
+        ],
+        "rhel-9" => &[
+            "rhel9",
+            "rocky-9",
+            "rocky9",
+            "alma-9",
+            "el9",
+            "manylinux-2-34",
+        ],
+        "amazon-linux-2023" => &["al2023", "amzn2023"],
+        "rhel-10" => &[
+            "rhel10",
+            "rocky-10",
+            "rocky10",
+            "alma-10",
+            "el10",
+            "manylinux-2-39",
+        ],
+        "ubuntu-20.04" => &["ubuntu20.04", "focal"],
+        "ubuntu-22.04" => &["ubuntu22.04", "jammy", "manylinux-2-35"],
+        "ubuntu-24.04" => &["ubuntu24.04", "noble"],
+        "ubuntu-26.04" => &["ubuntu26.04", "resolute"],
+        "debian-11" => &["debian11", "bullseye"],
+        "debian-12" => &["debian12", "bookworm", "manylinux-2-36"],
+        "debian-13" => &["debian13", "trixie"],
+        "fedora-42" => &["fedora42", "f42"],
+        "alpine" => &["musl", "alpine-linux"],
+        _ => &[],
+    }
+}
+
 /// Detects a dynamically linked musl binary from `PT_INTERP` (`ld-musl-*`) or
 /// `DT_NEEDED` (`libc.musl-*`). Returns `None` for genuinely static binaries.
 pub(crate) fn detect_dynamic_musl(analysis: &BinaryAnalysis) -> Option<String> {

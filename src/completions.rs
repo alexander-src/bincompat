@@ -39,13 +39,13 @@ impl Shell {
 const SUBCOMMANDS: &str =
     "scan check matrix diff exports tree init explain targets completions man help";
 const FORMAT_VALUES: &str = "text json markdown sarif github html junit csv";
-const DIFF_FORMAT_VALUES: &str = "text json markdown sarif github html junit";
+const DIFF_FORMAT_VALUES: &str = "text json markdown sarif github html junit csv";
 const MATRIX_FORMAT_VALUES: &str = "text json markdown html csv";
 const EXPORTS_FORMAT_VALUES: &str = "text json html csv markdown";
 const THEME_VALUES: &str = "auto dark light";
 const TREE_FORMAT_VALUES: &str = "text json markdown html dot";
-const TARGETS_FORMAT_VALUES: &str = "text json markdown github html";
-const EXPLAIN_FORMAT_VALUES: &str = "text json";
+const TARGETS_FORMAT_VALUES: &str = "text json markdown github html csv";
+const EXPLAIN_FORMAT_VALUES: &str = "text json markdown csv";
 const RELRO_VALUES: &str = "partial full";
 const X86_ISA_VALUES: &str = "v1 v2 v3 v4";
 const SHELL_VALUES: &str = "bash zsh fish powershell";

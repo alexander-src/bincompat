@@ -520,7 +520,10 @@ pub fn render_manpage() -> String {
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
-    let _ = writeln!(out, "Select output format and optional output file.");
+    let _ = writeln!(
+        out,
+        "Select output format (\\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, \\fBsarif\\fR, \\fBgithub\\fR, \\fBhtml\\fR, \\fBjunit\\fR, or \\fBcsv\\fR) and optional output file."
+    );
 
     let _ = writeln!(out, ".SS exports");
     let _ = writeln!(
@@ -662,14 +665,15 @@ pub fn render_manpage() -> String {
         "Print the ELF surface, portability/security impact, and gcc/clang/rustc/ld remediation \
         flags for any check, diff, or exported ABI rule ID (\\fBBC001\\fR..=\\fBBC016\\fR, \
         \\fBBC101\\fR..=\\fBBC107\\fR, \\fBBC201\\fR..=\\fBBC203\\fR, case-insensitive), or pass \
-        \\fB\\-\\-list\\fR to show all 26 rules in \\fBtext\\fR or \\fBjson\\fR format."
+        \\fB\\-\\-list\\fR to show all 26 rules in \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR \
+        (\\fBmd\\fR), or \\fBcsv\\fR format."
     );
 
     let _ = writeln!(out, ".SS targets");
     let _ = writeln!(
         out,
         "List built-in Linux distribution compatibility baselines in \\fBtext\\fR, \\fBjson\\fR, \
-        \\fBmarkdown\\fR, \\fBgithub\\fR, or \\fBhtml\\fR format."
+        \\fBmarkdown\\fR (\\fBmd\\fR), \\fBgithub\\fR, \\fBhtml\\fR, or \\fBcsv\\fR format."
     );
 
     let _ = writeln!(out, ".SS completions");
@@ -871,7 +875,8 @@ pub fn render_manpage() -> String {
         "bincompat exports \\-r /usr/lib \\-\\-summary \\-\\-format=csv \\-o exports-summary.csv"
     );
     let _ = writeln!(out, "bincompat explain BC002");
-    let _ = writeln!(out, "bincompat explain \\-\\-list \\-\\-format=json");
+    let _ = writeln!(out, "bincompat explain \\-\\-list \\-\\-format=csv");
+    let _ = writeln!(out, "bincompat targets \\-\\-format=csv");
     let _ = writeln!(
         out,
         "bincompat man \\-o /usr/local/share/man/man1/bincompat.1"
