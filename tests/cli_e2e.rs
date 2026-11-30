@@ -387,3 +387,264 @@ fn cli_quiet_out_determinism_and_exit_codes_zero_one_two() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_target_override_to_alpine_completions_relro_and_batch_all_symbols() {
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let dir = std::env::temp_dir().join(format!("bincompat_e2e_r3p1_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    // 1. Dynamic musl binary with DT_RELR passes `--target=rhel-8 --target=alpine`
+    //    (stale GLIBC_ABI_DT_RELR from rhel-8 must NOT leak into alpine target)
+    let musl_relr_bytes = {
+        let mut dynstr = StrTab::new();
+        let s_musl = dynstr.push("libc.musl-x86_64.so.1");
+        let mut dynamic = Vec::new();
+        put_i64(&mut dynamic, 1); // DT_NEEDED
+        put_u64(&mut dynamic, u64::from(s_musl));
+        put_i64(&mut dynamic, 36); // DT_RELR
+        put_u64(&mut dynamic, 0x2000);
+        put_i64(&mut dynamic, 0);
+        put_u64(&mut dynamic, 0);
+
+        let interp = b"/lib/ld-musl-x86_64.so.1\0";
+        let mut elf = vec![0u8; 64 + 56];
+        let interp_off = elf.len() as u64;
+        elf.extend_from_slice(interp);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynstr_off = elf.len() as u64;
+        elf.extend_from_slice(&dynstr.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dyn_off = elf.len() as u64;
+        elf.extend_from_slice(&dynamic);
+        let shoff = elf.len() as u64;
+        push_shdr(&mut elf, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+        push_shdr(&mut elf, 6, dyn_off, dynamic.len() as u64, 1, 16);
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3);
+        put_u16(&mut ehdr, 62);
+        put_u32(&mut ehdr, 1);
+        put_u64(&mut ehdr, 0x1000);
+        put_u64(&mut ehdr, 64);
+        put_u64(&mut ehdr, shoff);
+        put_u32(&mut ehdr, 0);
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 56);
+        put_u16(&mut ehdr, 1);
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 3);
+        put_u16(&mut ehdr, 0);
+        elf[0..64].copy_from_slice(&ehdr);
+
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, 3); // PT_INTERP
+        put_u32(&mut ph, 4);
+        put_u64(&mut ph, interp_off);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, 0);
+        put_u64(&mut ph, interp.len() as u64);
+        put_u64(&mut ph, interp.len() as u64);
+        put_u64(&mut ph, 8);
+        elf[64..120].copy_from_slice(&ph);
+        elf
+    };
+    let musl_path = dir.join("musl_relr.elf");
+    fs::write(&musl_path, &musl_relr_bytes).unwrap();
+
+    let override_alpine = Command::new(bin)
+        .args(["check", "--target=rhel-8", "--target=alpine"])
+        .arg(&musl_path)
+        .output()
+        .unwrap();
+    assert_eq!(
+        override_alpine.status.code(),
+        Some(0),
+        "stdout: {}\nstderr: {}",
+        String::from_utf8_lossy(&override_alpine.stdout),
+        String::from_utf8_lossy(&override_alpine.stderr)
+    );
+
+    let override_rhel = Command::new(bin)
+        .args(["check", "--target=alpine", "--target=rhel-8"])
+        .arg(&musl_path)
+        .output()
+        .unwrap();
+    assert_eq!(override_rhel.status.code(), Some(1));
+
+    // 2. Completions do not offer invalid `none` for --require-relro
+    for shell in ["bash", "zsh", "fish"] {
+        let out = Command::new(bin)
+            .args(["completions", shell])
+            .output()
+            .unwrap();
+        assert_eq!(out.status.code(), Some(0));
+        let script = String::from_utf8(out.stdout).unwrap();
+        assert!(script.contains("partial full"));
+        assert!(!script.contains("none partial full"));
+    }
+
+    // 3. Batch Markdown scan & batch text check honor --all-symbols consistently
+    let batch_dir = dir.join("batch");
+    fs::create_dir_all(&batch_dir).unwrap();
+    let many_bytes = {
+        let mut dynstr = StrTab::new();
+        let s_libc = dynstr.push("libc.so.6");
+        let s_tag = dynstr.push("GLIBC_2.36");
+        let names = [
+            "__fort01_chk",
+            "__fort02_chk",
+            "__fort03_chk",
+            "__fort04_chk",
+            "__fort05_chk",
+            "__fort06_chk",
+            "__fort07_chk",
+            "__fort08_chk",
+            "sym_01",
+            "sym_02",
+            "sym_03",
+            "sym_04",
+            "sym_05",
+            "sym_06",
+            "sym_07",
+            "sym_08",
+        ];
+        let sym_offs: Vec<u32> = names.iter().map(|n| dynstr.push(n)).collect();
+
+        let mut dynamic = Vec::new();
+        put_i64(&mut dynamic, 1);
+        put_u64(&mut dynamic, u64::from(s_libc));
+        put_i64(&mut dynamic, 0);
+        put_u64(&mut dynamic, 0);
+
+        let mut dynsym = Vec::new();
+        let mut versym = Vec::new();
+        dynsym.extend_from_slice(&[0u8; 24]);
+        put_u16(&mut versym, 0);
+        for off in sym_offs {
+            put_u32(&mut dynsym, off);
+            dynsym.push((1 << 4) | 2);
+            dynsym.push(0);
+            put_u16(&mut dynsym, 0);
+            put_u64(&mut dynsym, 0);
+            put_u64(&mut dynsym, 0);
+            put_u16(&mut versym, 2);
+        }
+
+        let mut verneed = Vec::new();
+        put_u16(&mut verneed, 1);
+        put_u16(&mut verneed, 1);
+        put_u32(&mut verneed, s_libc);
+        put_u32(&mut verneed, 16);
+        put_u32(&mut verneed, 0);
+        put_u32(&mut verneed, 0);
+        put_u16(&mut verneed, 0);
+        put_u16(&mut verneed, 2);
+        put_u32(&mut verneed, s_tag);
+        put_u32(&mut verneed, 0);
+
+        let mut elf = vec![0u8; 64];
+        let dynstr_off = elf.len() as u64;
+        elf.extend_from_slice(&dynstr.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dyn_off = elf.len() as u64;
+        elf.extend_from_slice(&dynamic);
+        let dynsym_off = elf.len() as u64;
+        elf.extend_from_slice(&dynsym);
+        let versym_off = elf.len() as u64;
+        elf.extend_from_slice(&versym);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let vn_off = elf.len() as u64;
+        elf.extend_from_slice(&verneed);
+
+        let shoff = elf.len() as u64;
+        push_shdr(&mut elf, 0, 0, 0, 0, 0);
+        push_shdr(&mut elf, 3, dynstr_off, dynstr.bytes.len() as u64, 0, 0);
+        push_shdr(&mut elf, 6, dyn_off, dynamic.len() as u64, 1, 16);
+        push_shdr(&mut elf, 11, dynsym_off, dynsym.len() as u64, 1, 24);
+        push_shdr(&mut elf, 0x6fff_ffff, versym_off, versym.len() as u64, 3, 2);
+        push_shdr(&mut elf, 0x6fff_fffe, vn_off, verneed.len() as u64, 1, 0);
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3);
+        put_u16(&mut ehdr, 62);
+        put_u32(&mut ehdr, 1);
+        put_u64(&mut ehdr, 0x1000);
+        put_u64(&mut ehdr, 0);
+        put_u64(&mut ehdr, shoff);
+        put_u32(&mut ehdr, 0);
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 56);
+        put_u16(&mut ehdr, 0);
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 6);
+        put_u16(&mut ehdr, 0);
+        elf[0..64].copy_from_slice(&ehdr);
+        elf
+    };
+    fs::write(batch_dir.join("many.elf"), &many_bytes).unwrap();
+    fs::write(
+        batch_dir.join("ok.elf"),
+        build_glibc_elf("GLIBC_2.28", "fcntl64"),
+    )
+    .unwrap();
+
+    // Batch scan Markdown: without --all-symbols has no Symbols section; with --all-symbols lists all
+    let scan_md_default = Command::new(bin)
+        .args(["scan", "--format=markdown"])
+        .arg(&batch_dir)
+        .output()
+        .unwrap();
+    assert_eq!(scan_md_default.status.code(), Some(0));
+    let scan_md_default_str = String::from_utf8(scan_md_default.stdout).unwrap();
+    assert!(!scan_md_default_str.contains("### Symbols:"));
+
+    let scan_md_all = Command::new(bin)
+        .args(["scan", "--format=markdown", "--all-symbols"])
+        .arg(&batch_dir)
+        .output()
+        .unwrap();
+    assert_eq!(scan_md_all.status.code(), Some(0));
+    let scan_md_all_str = String::from_utf8(scan_md_all.stdout).unwrap();
+    assert!(scan_md_all_str.contains("### Symbols:"));
+    assert!(scan_md_all_str.contains("__fort08_chk"));
+    assert!(scan_md_all_str.contains("sym_08"));
+
+    // Batch check text: default truncates after 6 symbols (+10 more); --all-symbols lists every symbol
+    let check_txt_default = Command::new(bin)
+        .args(["check", "--target=rhel-8"])
+        .arg(&batch_dir)
+        .output()
+        .unwrap();
+    assert_eq!(check_txt_default.status.code(), Some(1));
+    let check_txt_default_str = String::from_utf8(check_txt_default.stdout).unwrap();
+    assert!(check_txt_default_str.contains("+10 more"));
+    assert!(!check_txt_default_str.contains("sym_08@GLIBC_2.36"));
+
+    let check_txt_all = Command::new(bin)
+        .args(["check", "--target=rhel-8", "--all-symbols"])
+        .arg(&batch_dir)
+        .output()
+        .unwrap();
+    assert_eq!(check_txt_all.status.code(), Some(1));
+    let check_txt_all_str = String::from_utf8(check_txt_all.stdout).unwrap();
+    assert!(!check_txt_all_str.contains(" more"));
+    assert!(check_txt_all_str.contains("__fort08_chk@GLIBC_2.36"));
+    assert!(check_txt_all_str.contains("sym_08@GLIBC_2.36"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

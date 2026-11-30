@@ -155,7 +155,7 @@ pub fn render_batch_scan_with_options(
     match format {
         OutputFormat::Text => render_batch_scan_text(entries, skipped_non_elf, all_symbols),
         OutputFormat::Json => render_batch_scan_json(entries, skipped_non_elf),
-        OutputFormat::Markdown => render_batch_scan_markdown(entries, skipped_non_elf),
+        OutputFormat::Markdown => render_batch_scan_markdown(entries, skipped_non_elf, all_symbols),
         OutputFormat::Sarif => render_batch_scan_sarif(entries, skipped_non_elf),
         OutputFormat::Github => render_batch_scan_github(entries),
     }
@@ -185,7 +185,9 @@ pub fn render_batch_check_with_options(
         SAMPLE_SYMBOL_LIMIT
     };
     match format {
-        OutputFormat::Text => render_batch_check_text(entries, policy, skipped_non_elf),
+        OutputFormat::Text => {
+            render_batch_check_text(entries, policy, skipped_non_elf, symbol_limit)
+        }
         OutputFormat::Json => {
             render_batch_check_json(entries, policy, skipped_non_elf, symbol_limit)
         }
@@ -518,6 +520,10 @@ fn render_check_text_with_limit(
 }
 
 fn write_violation_text(out: &mut String, violation: &Violation) {
+    write_violation_text_with_limit(out, violation, usize::MAX);
+}
+
+fn write_violation_text_with_limit(out: &mut String, violation: &Violation, symbol_limit: usize) {
     match violation {
         Violation::VersionExceeded {
             library,
@@ -538,8 +544,15 @@ fn write_violation_text(out: &mut String, violation: &Violation) {
                     "    - (referenced in .gnu.version_r with no undefined .dynsym symbols)"
                 );
             } else {
-                for sym in symbols {
+                for sym in symbols.iter().take(symbol_limit) {
                     let _ = writeln!(out, "    - {}", format_symbol_entry(sym, raw_tag));
+                }
+                if symbols.len() > symbol_limit {
+                    let _ = writeln!(
+                        out,
+                        "    - ... (+{} more; pass --all-symbols to list all)",
+                        symbols.len() - symbol_limit
+                    );
                 }
             }
         }
@@ -553,8 +566,15 @@ fn write_violation_text(out: &mut String, violation: &Violation) {
                 "  [ABI-TAG] forbidden tag {tag} required by {library} ({} symbol(s))",
                 symbols.len()
             );
-            for sym in symbols {
+            for sym in symbols.iter().take(symbol_limit) {
                 let _ = writeln!(out, "    - {}", format_symbol_entry(sym, tag));
+            }
+            if symbols.len() > symbol_limit {
+                let _ = writeln!(
+                    out,
+                    "    - ... (+{} more; pass --all-symbols to list all)",
+                    symbols.len() - symbol_limit
+                );
             }
         }
         Violation::ForbiddenRpath { kind, value } => {
@@ -2049,6 +2069,7 @@ fn render_batch_check_text(
     entries: &[BatchCheckEntry],
     policy: &Policy,
     skipped_non_elf: usize,
+    symbol_limit: usize,
 ) -> String {
     let scanned = entries.len();
     let passed = entries.iter().filter(|e| e.evaluation.passed).count();
@@ -2116,7 +2137,7 @@ fn render_batch_check_text(
             );
             for violation in &entry.evaluation.violations {
                 let mut buf = String::new();
-                write_violation_text(&mut buf, violation);
+                write_violation_text_with_limit(&mut buf, violation, symbol_limit);
                 for line in buf.lines() {
                     let _ = writeln!(out, "  {line}");
                 }
@@ -2220,7 +2241,11 @@ fn render_batch_check_json(
     out
 }
 
-fn render_batch_scan_markdown(entries: &[BatchScanEntry], skipped_non_elf: usize) -> String {
+fn render_batch_scan_markdown(
+    entries: &[BatchScanEntry],
+    skipped_non_elf: usize,
+    all_symbols: bool,
+) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "## bincompat scan ({} binary/binaries)", entries.len());
     let _ = writeln!(out);
@@ -2247,6 +2272,34 @@ fn render_batch_scan_markdown(entries: &[BatchScanEntry], skipped_non_elf: usize
             md_escape(&hardening_short(&entry.analysis)),
             matrix.len()
         );
+    }
+    if all_symbols {
+        for entry in entries {
+            if entry.analysis.requirements.is_empty() && entry.analysis.fortified_symbols.is_empty()
+            {
+                continue;
+            }
+            let _ = writeln!(out);
+            let _ = writeln!(out, "### Symbols: {}", md_code(&entry.path));
+            let _ = writeln!(out);
+            if !entry.analysis.fortified_symbols.is_empty() {
+                let _ = writeln!(
+                    out,
+                    "- Fortify: {}",
+                    md_code(&entry.analysis.fortified_symbols.join(", "))
+                );
+            }
+            for req in &entry.analysis.requirements {
+                let syms = format_symbol_preview(&req.symbols, usize::MAX);
+                let _ = writeln!(
+                    out,
+                    "- {} {}: {}",
+                    md_code(&req.library),
+                    md_code(&req.raw_tag),
+                    md_code(&syms)
+                );
+            }
+        }
     }
     let _ = writeln!(out);
     let _ = writeln!(

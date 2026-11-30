@@ -65,6 +65,9 @@ impl Policy {
         if is_musl_target_spec(target) {
             self.target_libc = Some(TargetLibc::Musl);
             self.require_glibc_abi = false;
+            self.max_versions.remove("GLIBC");
+            self.max_versions.remove("GLIBCXX");
+            self.forbid_abi_tags.remove("GLIBC_ABI_DT_RELR");
             return Ok("alpine");
         }
         let baseline = lookup_distro(target).ok_or_else(|| {

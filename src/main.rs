@@ -981,10 +981,19 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     if !cli.targets.is_empty() {
         let mut cli_target_policy = Policy::default();
         for target in &cli.targets {
+            // Reset previous target-derived defaults so overriding e.g.
+            // `--target=rhel-8 --target=alpine` (or vice versa) never leaks stale
+            // glibc version floors, GLIBC_ABI_DT_RELR, or libc expectations.
+            cli_target_policy = Policy::default();
             cli_target_policy.apply_distro_target(target)?;
         }
         policy.target_libc = cli_target_policy.target_libc;
         policy.require_glibc_abi = cli_target_policy.require_glibc_abi;
+        if cli_target_policy.target_libc == Some(bincompat::TargetLibc::Musl) {
+            policy.max_versions.remove("GLIBC");
+            policy.max_versions.remove("GLIBCXX");
+            policy.forbid_abi_tags.remove("GLIBC_ABI_DT_RELR");
+        }
         for (family, ver) in cli_target_policy.max_versions {
             policy.set_max_version(family, ver);
         }
@@ -1314,5 +1323,78 @@ mod tests {
                 "expected invalid CLI args to error: {case:?}"
             );
         }
+    }
+
+    #[test]
+    fn overriding_target_between_glibc_and_alpine_resets_stale_constraints() {
+        let cmd_to_alpine = parse_args(&strs(&[
+            "check",
+            "--target=rhel-8",
+            "--target=alpine",
+            "app",
+        ]))
+        .unwrap();
+        let Command::Check { policy, .. } = cmd_to_alpine else {
+            panic!("expected Command::Check");
+        };
+        assert_eq!(policy.effective_target_libc(), Some(TargetLibc::Musl));
+        assert!(!policy.require_glibc_abi);
+        assert!(policy.max_versions.is_empty());
+        assert!(policy.forbid_abi_tags.is_empty());
+
+        let cmd_to_glibc = parse_args(&strs(&[
+            "check",
+            "--target=alpine",
+            "--target=rhel-8",
+            "app",
+        ]))
+        .unwrap();
+        let Command::Check { policy, .. } = cmd_to_glibc else {
+            panic!("expected Command::Check");
+        };
+        assert_eq!(policy.effective_target_libc(), Some(TargetLibc::Glibc));
+        assert!(policy.require_glibc_abi);
+        assert_eq!(
+            policy.max_versions.get("GLIBC"),
+            Version::parse("2.28").as_ref()
+        );
+        assert!(policy.forbid_abi_tags.contains("GLIBC_ABI_DT_RELR"));
+
+        // Invalid earlier target must still error even if followed by a valid target
+        assert!(parse_args(&strs(&[
+            "check",
+            "--target=bogus-os",
+            "--target=alpine",
+            "app"
+        ]))
+        .is_err());
+
+        // Config glibc target/max_glibc overridden by CLI --target=alpine drops stale glibc rules
+        let dir =
+            std::env::temp_dir().join(format!("bincompat_target_reset_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("rhel8.toml");
+        fs::write(
+            &cfg_file,
+            "target = \"rhel-8\"\nmax_glibc = \"2.28\"\nforbid_rpath = true\n",
+        )
+        .unwrap();
+        let cmd_cfg_alpine = parse_args(&strs(&[
+            "check",
+            "-c",
+            cfg_file.to_str().unwrap(),
+            "--target=alpine",
+            "app",
+        ]))
+        .unwrap();
+        let Command::Check { policy, .. } = cmd_cfg_alpine else {
+            panic!("expected Command::Check");
+        };
+        assert_eq!(policy.effective_target_libc(), Some(TargetLibc::Musl));
+        assert!(policy.max_versions.is_empty());
+        assert!(policy.forbid_abi_tags.is_empty());
+        assert!(policy.forbid_rpath);
+        let _ = fs::remove_dir_all(&dir);
     }
 }
