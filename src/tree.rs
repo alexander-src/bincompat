@@ -1,9 +1,10 @@
-use std::collections::{BTreeMap, BTreeSet};
+use std::collections::{BTreeMap, BTreeSet, HashMap};
 use std::env;
 use std::fmt::Write;
 use std::fs;
 use std::io::{ErrorKind, Read};
 use std::path::{Path, PathBuf};
+use std::sync::Arc;
 
 use crate::distro::{evaluate_distro_matrix, DistroCompatibility};
 use crate::elf::{
@@ -305,14 +306,6 @@ fn normalize_expanded_path(raw: &str) -> PathBuf {
     PathBuf::from(normalize_expanded_path_str(raw))
 }
 
-fn origin_dir_for(path: &Path) -> PathBuf {
-    let canonical = strip_windows_verbatim_path(&canonical_key(path));
-    match canonical.parent() {
-        Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
-        _ => PathBuf::from("."),
-    }
-}
-
 fn lib_dir_token(machine: &str) -> &'static str {
     match machine {
         "x86-64" | "aarch64" | "powerpc64" | "s390x" | "riscv" | "loongarch" => "lib64",
@@ -468,19 +461,196 @@ fn load_env_library_paths() -> Vec<PathBuf> {
     }
 }
 
+#[derive(Debug, Clone)]
+struct CachedDeps {
+    machine: String,
+    needed: Vec<String>,
+    rpath: Option<String>,
+    runpath: Option<String>,
+}
+
+impl CachedDeps {
+    fn from_analysis(analysis: &BinaryAnalysis) -> Self {
+        Self {
+            machine: analysis.machine.clone(),
+            needed: analysis.needed.clone(),
+            rpath: analysis.rpath.clone(),
+            runpath: analysis.runpath.clone(),
+        }
+    }
+}
+
+/// Shared canonical-path cache for ELF64 header probes, directory existence
+/// checks, path canonicalization, dependency edges, and parsed [`BinaryAnalysis`]
+/// instances across dependency-tree traversals (`bincompat tree`, `check --tree`,
+/// and `matrix --tree`).
+#[derive(Debug, Default)]
+pub struct TreeParseCache {
+    analyses: HashMap<(PathBuf, bool, bool), Arc<BinaryAnalysis>>,
+    deps_only: HashMap<PathBuf, Arc<CachedDeps>>,
+    arch_probes: HashMap<PathBuf, Option<Elf64Arch>>,
+    canonical_paths: HashMap<PathBuf, PathBuf>,
+    dir_exists_cache: HashMap<PathBuf, bool>,
+    hits: usize,
+    misses: usize,
+}
+
+impl TreeParseCache {
+    /// Creates an empty parse cache.
+    pub fn new() -> Self {
+        Self::default()
+    }
+
+    /// Number of ELF64 analysis or dependency-graph lookups served from the cache.
+    pub fn cache_hits(&self) -> usize {
+        self.hits
+    }
+
+    /// Number of ELF64 parses read from disk.
+    pub fn cache_misses(&self) -> usize {
+        self.misses
+    }
+
+    /// Number of distinct canonical paths with cached full analyses or dependency edges.
+    pub fn cached_analyses(&self) -> usize {
+        self.analyses.len().max(self.deps_only.len())
+    }
+
+    /// Clears all cached entries and resets hit/miss counters.
+    pub fn clear(&mut self) {
+        self.analyses.clear();
+        self.deps_only.clear();
+        self.arch_probes.clear();
+        self.canonical_paths.clear();
+        self.dir_exists_cache.clear();
+        self.hits = 0;
+        self.misses = 0;
+    }
+
+    fn canonical_key(&mut self, path: &Path) -> PathBuf {
+        if let Some(cached) = self.canonical_paths.get(path) {
+            return cached.clone();
+        }
+        let resolved = canonical_key(path);
+        self.canonical_paths
+            .insert(path.to_path_buf(), resolved.clone());
+        resolved
+    }
+
+    fn origin_dir_for(&mut self, path: &Path) -> PathBuf {
+        let canonical = strip_windows_verbatim_path(&self.canonical_key(path));
+        match canonical.parent() {
+            Some(parent) if !parent.as_os_str().is_empty() => parent.to_path_buf(),
+            _ => PathBuf::from("."),
+        }
+    }
+
+    fn dir_exists(&mut self, dir: &Path) -> bool {
+        if let Some(&exists) = self.dir_exists_cache.get(dir) {
+            return exists;
+        }
+        let exists = fs::metadata(dir).map(|m| m.is_dir()).unwrap_or(false);
+        self.dir_exists_cache.insert(dir.to_path_buf(), exists);
+        exists
+    }
+
+    fn probe_elf64_arch(&mut self, path: &Path) -> Option<Elf64Arch> {
+        if let Some(&cached) = self.arch_probes.get(path) {
+            return cached;
+        }
+        let probed = probe_elf64_arch(path);
+        self.arch_probes.insert(path.to_path_buf(), probed);
+        probed
+    }
+
+    fn analyze_shared(
+        &mut self,
+        path: &Path,
+        key: &Path,
+        include_attributed_symbols: bool,
+        include_exports: bool,
+    ) -> Result<Arc<BinaryAnalysis>> {
+        let cache_key = (
+            key.to_path_buf(),
+            include_attributed_symbols,
+            include_exports,
+        );
+        if let Some(existing) = self.analyses.get(&cache_key) {
+            self.hits += 1;
+            return Ok(Arc::clone(existing));
+        }
+        self.misses += 1;
+        let analysis = Arc::new(analyze_file_with_options(
+            path,
+            AnalyzeOptions {
+                include_attributed_symbols,
+                include_exports,
+            },
+        )?);
+        self.deps_only
+            .entry(key.to_path_buf())
+            .or_insert_with(|| Arc::new(CachedDeps::from_analysis(&analysis)));
+        self.analyses.insert(cache_key, Arc::clone(&analysis));
+        Ok(analysis)
+    }
+
+    fn lookup_deps_only(&mut self, key: &Path) -> Option<Arc<CachedDeps>> {
+        if let Some(existing) = self.deps_only.get(key) {
+            self.hits += 1;
+            return Some(Arc::clone(existing));
+        }
+        None
+    }
+
+    fn analyze_owned_and_record_deps(
+        &mut self,
+        path: &Path,
+        key: &Path,
+        include_attributed_symbols: bool,
+        include_exports: bool,
+    ) -> Result<(BinaryAnalysis, Arc<CachedDeps>)> {
+        let cache_key = (
+            key.to_path_buf(),
+            include_attributed_symbols,
+            include_exports,
+        );
+        if let Some(existing) = self.analyses.get(&cache_key) {
+            self.hits += 1;
+            let deps = self
+                .deps_only
+                .entry(key.to_path_buf())
+                .or_insert_with(|| Arc::new(CachedDeps::from_analysis(existing)))
+                .clone();
+            return Ok(((**existing).clone(), deps));
+        }
+        self.misses += 1;
+        let analysis = analyze_file_with_options(
+            path,
+            AnalyzeOptions {
+                include_attributed_symbols,
+                include_exports,
+            },
+        )?;
+        let deps = Arc::new(CachedDeps::from_analysis(&analysis));
+        self.deps_only.insert(key.to_path_buf(), Arc::clone(&deps));
+        Ok((analysis, deps))
+    }
+}
+
 struct CachedLibrary {
     path: PathBuf,
     source: ResolutionSource,
-    analysis: BinaryAnalysis,
+    analysis: Arc<BinaryAnalysis>,
 }
 
-struct ResolverState<'a> {
+struct ResolverState<'a, 'c> {
     options: &'a TreeOptions,
+    parse_cache: &'c mut TreeParseCache,
     include_attributed_symbols: bool,
     include_exports: bool,
     root_arch: Elf64Arch,
     lib_token: &'static str,
-    env_paths: Vec<PathBuf>,
+    env_paths: &'a [PathBuf],
     default_paths: Vec<PathBuf>,
     active_stack: Vec<PathBuf>,
     inherited_rpaths: Vec<Vec<PathBuf>>,
@@ -492,7 +662,184 @@ struct ResolverState<'a> {
     depth_limited_count: usize,
 }
 
-impl<'a> ResolverState<'a> {
+#[allow(clippy::too_many_arguments)]
+fn try_search_dirs<'d>(
+    dirs: &'d [PathBuf],
+    source: ResolutionSource,
+    needed: &str,
+    root_arch: Elf64Arch,
+    build_searched: bool,
+    parse_cache: &mut TreeParseCache,
+    candidate_buf: &mut PathBuf,
+    seen_dirs: &mut Vec<&'d Path>,
+    searched: &mut Vec<PathBuf>,
+) -> Option<(PathBuf, ResolutionSource)> {
+    for dir in dirs {
+        let dir_path = dir.as_path();
+        if seen_dirs.contains(&dir_path) {
+            continue;
+        }
+        if parse_cache.dir_exists(dir_path) {
+            candidate_buf.clear();
+            candidate_buf.push(dir_path);
+            candidate_buf.push(needed);
+            if parse_cache.probe_elf64_arch(candidate_buf) == Some(root_arch) {
+                return Some((candidate_buf.clone(), source));
+            }
+        }
+        seen_dirs.push(dir_path);
+        if build_searched {
+            searched.push(dir.clone());
+        }
+    }
+    None
+}
+
+#[allow(clippy::too_many_arguments)]
+fn find_candidate_shared<'d>(
+    options: &'d TreeOptions,
+    parse_cache: &mut TreeParseCache,
+    root_arch: Elf64Arch,
+    lib_token: &'static str,
+    env_paths: &'d [PathBuf],
+    default_paths: &'d [PathBuf],
+    inherited_rpaths: &'d [Vec<PathBuf>],
+    build_searched: bool,
+    needed: &str,
+    origin_dir: &Path,
+    parent_has_runpath: bool,
+    own_rpath: Option<&'d [PathBuf]>,
+    own_runpath: &'d [PathBuf],
+) -> (Option<(PathBuf, ResolutionSource)>, Vec<PathBuf>) {
+    // Direct path in DT_NEEDED (contains '/') bypasses search directories per ld.so(8).
+    if needed.contains('/') {
+        let started_with_slash = needed.starts_with('/');
+        let expanded = expand_elf_tokens(needed, origin_dir, lib_token);
+        let candidate = if started_with_slash {
+            match options.sysroot.as_deref() {
+                Some(root) => rebase_under_sysroot(root, &expanded),
+                None => normalize_expanded_path(&expanded),
+            }
+        } else {
+            normalize_expanded_path(&expanded)
+        };
+        if parse_cache.probe_elf64_arch(&candidate) == Some(root_arch) {
+            return (Some((candidate, ResolutionSource::DirectPath)), Vec::new());
+        }
+        let searched = if build_searched {
+            vec![candidate]
+        } else {
+            Vec::new()
+        };
+        return (None, searched);
+    }
+
+    let mut seen_dirs: Vec<&'d Path> = Vec::with_capacity(12);
+    let mut searched: Vec<PathBuf> = Vec::new();
+    let mut candidate_buf = PathBuf::with_capacity(64);
+
+    // 1. DT_RPATH (own + inherited ancestors) when referencing object has no DT_RUNPATH.
+    if !parent_has_runpath {
+        if let Some(rpath_dirs) = own_rpath {
+            if let Some(hit) = try_search_dirs(
+                rpath_dirs,
+                ResolutionSource::Rpath,
+                needed,
+                root_arch,
+                build_searched,
+                parse_cache,
+                &mut candidate_buf,
+                &mut seen_dirs,
+                &mut searched,
+            ) {
+                return (Some(hit), Vec::new());
+            }
+        }
+        for ancestor_rpath in inherited_rpaths.iter().rev() {
+            if let Some(hit) = try_search_dirs(
+                ancestor_rpath,
+                ResolutionSource::Rpath,
+                needed,
+                root_arch,
+                build_searched,
+                parse_cache,
+                &mut candidate_buf,
+                &mut seen_dirs,
+                &mut searched,
+            ) {
+                return (Some(hit), Vec::new());
+            }
+        }
+    }
+
+    // 2. Explicit CLI --search-path directories.
+    if let Some(hit) = try_search_dirs(
+        &options.search_paths,
+        ResolutionSource::SearchPath,
+        needed,
+        root_arch,
+        build_searched,
+        parse_cache,
+        &mut candidate_buf,
+        &mut seen_dirs,
+        &mut searched,
+    ) {
+        return (Some(hit), Vec::new());
+    }
+
+    // 3. LD_LIBRARY_PATH (only when --use-env is explicitly enabled).
+    if options.use_env {
+        if let Some(hit) = try_search_dirs(
+            env_paths,
+            ResolutionSource::LdLibraryPath,
+            needed,
+            root_arch,
+            build_searched,
+            parse_cache,
+            &mut candidate_buf,
+            &mut seen_dirs,
+            &mut searched,
+        ) {
+            return (Some(hit), Vec::new());
+        }
+    }
+
+    // 4. Referencing object's own DT_RUNPATH (never inherited).
+    if let Some(hit) = try_search_dirs(
+        own_runpath,
+        ResolutionSource::Runpath,
+        needed,
+        root_arch,
+        build_searched,
+        parse_cache,
+        &mut candidate_buf,
+        &mut seen_dirs,
+        &mut searched,
+    ) {
+        return (Some(hit), Vec::new());
+    }
+
+    // 5. Standard system library directories (prefixed by --sysroot if set; skipped by --no-default-paths).
+    if !options.no_default_paths {
+        if let Some(hit) = try_search_dirs(
+            default_paths,
+            ResolutionSource::DefaultPath,
+            needed,
+            root_arch,
+            build_searched,
+            parse_cache,
+            &mut candidate_buf,
+            &mut seen_dirs,
+            &mut searched,
+        ) {
+            return (Some(hit), Vec::new());
+        }
+    }
+
+    (None, searched)
+}
+
+impl<'a, 'c> ResolverState<'a, 'c> {
     fn resolve_children(
         &mut self,
         parent_path: &Path,
@@ -503,7 +850,7 @@ impl<'a> ResolverState<'a> {
             return Ok(Vec::new());
         }
 
-        let origin_dir = origin_dir_for(parent_path);
+        let origin_dir = self.parse_cache.origin_dir_for(parent_path);
         let parent_has_runpath = parent_analysis.runpath.is_some();
 
         let own_rpath = if !parent_has_runpath {
@@ -546,91 +893,6 @@ impl<'a> ResolverState<'a> {
         Ok(nodes)
     }
 
-    fn find_candidate(
-        &self,
-        needed: &str,
-        origin_dir: &Path,
-        parent_has_runpath: bool,
-        own_rpath: Option<&[PathBuf]>,
-        own_runpath: &[PathBuf],
-    ) -> (Option<(PathBuf, ResolutionSource)>, Vec<PathBuf>) {
-        let mut searched = Vec::new();
-        let mut seen_dirs = BTreeSet::new();
-
-        // Direct path in DT_NEEDED (contains '/') bypasses search directories per ld.so(8).
-        if needed.contains('/') {
-            let started_with_slash = needed.starts_with('/');
-            let expanded = expand_elf_tokens(needed, origin_dir, self.lib_token);
-            let candidate = if started_with_slash {
-                match self.options.sysroot.as_deref() {
-                    Some(root) => rebase_under_sysroot(root, &expanded),
-                    None => normalize_expanded_path(&expanded),
-                }
-            } else {
-                normalize_expanded_path(&expanded)
-            };
-            if probe_elf64_arch(&candidate) == Some(self.root_arch) {
-                return (Some((candidate, ResolutionSource::DirectPath)), Vec::new());
-            }
-            searched.push(candidate);
-            return (None, searched);
-        }
-
-        let mut try_dirs = |dirs: &[PathBuf], source: ResolutionSource| {
-            for dir in dirs {
-                if !seen_dirs.insert(dir.clone()) {
-                    continue;
-                }
-                let candidate = dir.join(needed);
-                if probe_elf64_arch(&candidate) == Some(self.root_arch) {
-                    return Some((candidate, source));
-                }
-                searched.push(dir.clone());
-            }
-            None
-        };
-
-        // 1. DT_RPATH (own + inherited ancestors) when referencing object has no DT_RUNPATH.
-        if !parent_has_runpath {
-            if let Some(rpath_dirs) = own_rpath {
-                if let Some(hit) = try_dirs(rpath_dirs, ResolutionSource::Rpath) {
-                    return (Some(hit), Vec::new());
-                }
-            }
-            for ancestor_rpath in self.inherited_rpaths.iter().rev() {
-                if let Some(hit) = try_dirs(ancestor_rpath, ResolutionSource::Rpath) {
-                    return (Some(hit), Vec::new());
-                }
-            }
-        }
-
-        // 2. Explicit CLI --search-path directories.
-        if let Some(hit) = try_dirs(&self.options.search_paths, ResolutionSource::SearchPath) {
-            return (Some(hit), Vec::new());
-        }
-
-        // 3. LD_LIBRARY_PATH (only when --use-env is explicitly enabled).
-        if self.options.use_env {
-            if let Some(hit) = try_dirs(&self.env_paths, ResolutionSource::LdLibraryPath) {
-                return (Some(hit), Vec::new());
-            }
-        }
-
-        // 4. Referencing object's own DT_RUNPATH (never inherited).
-        if let Some(hit) = try_dirs(own_runpath, ResolutionSource::Runpath) {
-            return (Some(hit), Vec::new());
-        }
-
-        // 5. Standard system library directories (prefixed by --sysroot if set; skipped by --no-default-paths).
-        if !self.options.no_default_paths {
-            if let Some(hit) = try_dirs(&self.default_paths, ResolutionSource::DefaultPath) {
-                return (Some(hit), Vec::new());
-            }
-        }
-
-        (None, searched)
-    }
-
     fn resolve_one(
         &mut self,
         needed: &str,
@@ -640,7 +902,15 @@ impl<'a> ResolverState<'a> {
         own_runpath: &[PathBuf],
         depth: usize,
     ) -> Result<DependencyNode> {
-        let (found, searched_paths) = self.find_candidate(
+        let (found, searched_paths) = find_candidate_shared(
+            self.options,
+            self.parse_cache,
+            self.root_arch,
+            self.lib_token,
+            self.env_paths,
+            &self.default_paths,
+            &self.inherited_rpaths,
+            true,
             needed,
             origin_dir,
             parent_has_runpath,
@@ -664,49 +934,31 @@ impl<'a> ResolverState<'a> {
             });
         };
 
-        let key = canonical_key(&resolved_path);
+        let key = self.parse_cache.canonical_key(&resolved_path);
 
-        // Ensure analysis is cached for this resolved library (excluding root if it cycles back to root).
-        let (soname, max_versions, rpath, runpath, has_needed) =
-            if let Some(cached) = self.cache.get(&key) {
-                (
-                    cached.analysis.soname.clone(),
-                    cached.analysis.max_versions.clone(),
-                    cached.analysis.rpath.clone(),
-                    cached.analysis.runpath.clone(),
-                    !cached.analysis.needed.is_empty(),
-                )
-            } else {
-                let analysis = analyze_file_with_options(
-                    &resolved_path,
-                    AnalyzeOptions {
-                        include_attributed_symbols: self.include_attributed_symbols,
-                        include_exports: self.include_exports,
+        let analysis = if let Some(cached) = self.cache.get(&key) {
+            Arc::clone(&cached.analysis)
+        } else {
+            let analysis = self.parse_cache.analyze_shared(
+                &resolved_path,
+                &key,
+                self.include_attributed_symbols,
+                self.include_exports,
+            )?;
+            if self.active_stack.first() != Some(&key) {
+                self.resolved_order.push(key.clone());
+                self.cache.insert(
+                    key.clone(),
+                    CachedLibrary {
+                        path: resolved_path.clone(),
+                        source,
+                        analysis: Arc::clone(&analysis),
                     },
-                )?;
-                let meta = (
-                    analysis.soname.clone(),
-                    analysis.max_versions.clone(),
-                    analysis.rpath.clone(),
-                    analysis.runpath.clone(),
-                    !analysis.needed.is_empty(),
                 );
-                // Do not insert root itself into resolved shared libraries if it cycled back to root.
-                if self.active_stack.first() != Some(&key) {
-                    self.resolved_order.push(key.clone());
-                    self.cache.insert(
-                        key.clone(),
-                        CachedLibrary {
-                            path: resolved_path.clone(),
-                            source,
-                            analysis,
-                        },
-                    );
-                }
-                meta
-            };
+            }
+            analysis
+        };
 
-        // 1. Active ancestor check -> circular dependency.
         if self.active_stack.contains(&key) {
             self.cycle_count += 1;
             return Ok(DependencyNode {
@@ -715,15 +967,14 @@ impl<'a> ResolverState<'a> {
                 resolved_path: Some(resolved_path),
                 source: Some(source),
                 searched_paths: Vec::new(),
-                soname,
-                max_versions,
-                rpath,
-                runpath,
+                soname: analysis.soname.clone(),
+                max_versions: analysis.max_versions.clone(),
+                rpath: analysis.rpath.clone(),
+                runpath: analysis.runpath.clone(),
                 children: Vec::new(),
             });
         }
 
-        // 2. Already expanded earlier in the tree -> deduplicated reference.
         if self.expanded.contains(&key) {
             return Ok(DependencyNode {
                 needed: needed.to_string(),
@@ -731,16 +982,15 @@ impl<'a> ResolverState<'a> {
                 resolved_path: Some(resolved_path),
                 source: Some(source),
                 searched_paths: Vec::new(),
-                soname,
-                max_versions,
-                rpath,
-                runpath,
+                soname: analysis.soname.clone(),
+                max_versions: analysis.max_versions.clone(),
+                rpath: analysis.rpath.clone(),
+                runpath: analysis.runpath.clone(),
                 children: Vec::new(),
             });
         }
 
-        // 3. Depth limit check (only marks DepthLimit if the library actually has transitive deps).
-        if depth >= self.options.max_depth && has_needed {
+        if depth >= self.options.max_depth && !analysis.needed.is_empty() {
             self.depth_limited_count += 1;
             return Ok(DependencyNode {
                 needed: needed.to_string(),
@@ -748,25 +998,19 @@ impl<'a> ResolverState<'a> {
                 resolved_path: Some(resolved_path),
                 source: Some(source),
                 searched_paths: Vec::new(),
-                soname,
-                max_versions,
-                rpath,
-                runpath,
+                soname: analysis.soname.clone(),
+                max_versions: analysis.max_versions.clone(),
+                rpath: analysis.rpath.clone(),
+                runpath: analysis.runpath.clone(),
                 children: Vec::new(),
             });
         }
 
-        // 4. First expansion: recurse into transitive DT_NEEDED entries.
         self.expanded.insert(key.clone());
-        let child_analysis = self
-            .cache
-            .get(&key)
-            .map(|c| c.analysis.clone())
-            .expect("cached analysis present");
 
-        let pushed_rpath = if child_analysis.runpath.is_none() {
-            if let Some(raw_rpath) = child_analysis.rpath.as_deref() {
-                let child_origin = origin_dir_for(&resolved_path);
+        let pushed_rpath = if analysis.runpath.is_none() {
+            if let Some(raw_rpath) = analysis.rpath.as_deref() {
+                let child_origin = self.parse_cache.origin_dir_for(&resolved_path);
                 let expanded_rpath = expand_search_list(
                     raw_rpath,
                     &child_origin,
@@ -783,7 +1027,7 @@ impl<'a> ResolverState<'a> {
         };
 
         self.active_stack.push(key);
-        let children = self.resolve_children(&resolved_path, &child_analysis, depth + 1)?;
+        let children = self.resolve_children(&resolved_path, &analysis, depth + 1)?;
         self.active_stack.pop();
         if pushed_rpath {
             self.inherited_rpaths.pop();
@@ -795,19 +1039,210 @@ impl<'a> ResolverState<'a> {
             resolved_path: Some(resolved_path),
             source: Some(source),
             searched_paths: Vec::new(),
-            soname,
-            max_versions,
-            rpath,
-            runpath,
+            soname: analysis.soname.clone(),
+            max_versions: analysis.max_versions.clone(),
+            rpath: analysis.rpath.clone(),
+            runpath: analysis.runpath.clone(),
             children,
         })
+    }
+}
+
+/// Lean closure walker used by `check_dependency_trees` and `collect_dependency_tree_analyses`:
+/// never retains duplicate `BinaryAnalysis` copies in `TreeParseCache` for already-emitted
+/// libraries, keeping only lightweight `CachedDeps` edge lists in memory.
+struct ClosureWalker<'a, 'c, 's> {
+    options: &'a TreeOptions,
+    parse_cache: &'c mut TreeParseCache,
+    emitted_keys: &'s mut BTreeSet<PathBuf>,
+    include_attributed_symbols: bool,
+    include_exports: bool,
+    root_arch: Elf64Arch,
+    lib_token: &'static str,
+    env_paths: &'a [PathBuf],
+    default_paths: Vec<PathBuf>,
+    active_stack: Vec<PathBuf>,
+    inherited_rpaths: Vec<Vec<PathBuf>>,
+    expanded: BTreeSet<PathBuf>,
+    newly_resolved: Vec<(PathBuf, BinaryAnalysis)>,
+    resolved_any: bool,
+    missing_libraries: BTreeSet<String>,
+    cycle_count: usize,
+    depth_limited_count: usize,
+}
+
+impl<'a, 'c, 's> ClosureWalker<'a, 'c, 's> {
+    fn walk_children(&mut self, parent_path: &Path, deps: &CachedDeps, depth: usize) -> Result<()> {
+        if deps.needed.is_empty() {
+            return Ok(());
+        }
+
+        let origin_dir = self.parse_cache.origin_dir_for(parent_path);
+        let parent_has_runpath = deps.runpath.is_some();
+
+        let own_rpath = if !parent_has_runpath {
+            deps.rpath.as_deref().map(|raw| {
+                expand_search_list(
+                    raw,
+                    &origin_dir,
+                    self.lib_token,
+                    self.options.sysroot.as_deref(),
+                )
+            })
+        } else {
+            None
+        };
+        let own_runpath = deps
+            .runpath
+            .as_deref()
+            .map(|raw| {
+                expand_search_list(
+                    raw,
+                    &origin_dir,
+                    self.lib_token,
+                    self.options.sysroot.as_deref(),
+                )
+            })
+            .unwrap_or_default();
+
+        for needed in &deps.needed {
+            self.walk_one(
+                needed,
+                &origin_dir,
+                parent_has_runpath,
+                own_rpath.as_deref(),
+                &own_runpath,
+                depth,
+            )?;
+        }
+        Ok(())
+    }
+
+    fn walk_one(
+        &mut self,
+        needed: &str,
+        origin_dir: &Path,
+        parent_has_runpath: bool,
+        own_rpath: Option<&[PathBuf]>,
+        own_runpath: &[PathBuf],
+        depth: usize,
+    ) -> Result<()> {
+        let (found, _) = find_candidate_shared(
+            self.options,
+            self.parse_cache,
+            self.root_arch,
+            self.lib_token,
+            self.env_paths,
+            &self.default_paths,
+            &self.inherited_rpaths,
+            false,
+            needed,
+            origin_dir,
+            parent_has_runpath,
+            own_rpath,
+            own_runpath,
+        );
+
+        let Some((resolved_path, _source)) = found else {
+            self.missing_libraries.insert(needed.to_string());
+            return Ok(());
+        };
+
+        let key = self.parse_cache.canonical_key(&resolved_path);
+        let is_root = self.active_stack.first() == Some(&key);
+        if !is_root {
+            self.resolved_any = true;
+        }
+
+        if self.active_stack.contains(&key) {
+            self.cycle_count += 1;
+            return Ok(());
+        }
+
+        if self.expanded.contains(&key) {
+            return Ok(());
+        }
+
+        let deps = if self.emitted_keys.contains(&key) {
+            if let Some(d) = self.parse_cache.lookup_deps_only(&key) {
+                d
+            } else {
+                let (_analysis, d) = self.parse_cache.analyze_owned_and_record_deps(
+                    &resolved_path,
+                    &key,
+                    self.include_attributed_symbols,
+                    self.include_exports,
+                )?;
+                d
+            }
+        } else {
+            let (analysis, d) = self.parse_cache.analyze_owned_and_record_deps(
+                &resolved_path,
+                &key,
+                self.include_attributed_symbols,
+                self.include_exports,
+            )?;
+            if !is_root && self.emitted_keys.insert(key.clone()) {
+                self.newly_resolved.push((resolved_path.clone(), analysis));
+            }
+            d
+        };
+
+        if depth >= self.options.max_depth && !deps.needed.is_empty() {
+            self.depth_limited_count += 1;
+            return Ok(());
+        }
+
+        self.expanded.insert(key.clone());
+
+        let pushed_rpath = if deps.runpath.is_none() {
+            if let Some(raw_rpath) = deps.rpath.as_deref() {
+                let child_origin = self.parse_cache.origin_dir_for(&resolved_path);
+                let expanded_rpath = expand_search_list(
+                    raw_rpath,
+                    &child_origin,
+                    self.lib_token,
+                    self.options.sysroot.as_deref(),
+                );
+                self.inherited_rpaths.push(expanded_rpath);
+                true
+            } else {
+                false
+            }
+        } else {
+            false
+        };
+
+        self.active_stack.push(key);
+        self.walk_children(&resolved_path, &deps, depth + 1)?;
+        self.active_stack.pop();
+        if pushed_rpath {
+            self.inherited_rpaths.pop();
+        }
+        Ok(())
     }
 }
 
 /// Statically resolves the ELF64 `DT_NEEDED` dependency tree for `root_path` without
 /// executing the binary or invoking any dynamic linker.
 pub fn resolve_dependency_tree(root_path: &Path, options: &TreeOptions) -> Result<DependencyTree> {
-    resolve_dependency_tree_inner(root_path, options, false, false).map(|(tree, _)| tree)
+    let mut cache = TreeParseCache::new();
+    resolve_dependency_tree_with_cache(root_path, options, &mut cache)
+}
+
+/// Statically resolves the ELF64 `DT_NEEDED` dependency tree for `root_path`,
+/// reusing `cache` to avoid re-probing or re-parsing shared libraries across calls.
+pub fn resolve_dependency_tree_with_cache(
+    root_path: &Path,
+    options: &TreeOptions,
+    cache: &mut TreeParseCache,
+) -> Result<DependencyTree> {
+    let env_paths = if options.use_env {
+        load_env_library_paths()
+    } else {
+        Vec::new()
+    };
+    resolve_dependency_tree_inner(root_path, options, &env_paths, cache, false, false)
 }
 
 /// Resolves `root_path` and every unique transitive `DT_NEEDED` shared library, then
@@ -836,10 +1271,37 @@ pub fn check_dependency_trees(
     fail_on_missing: bool,
     fail_fast: bool,
 ) -> Result<TreeCheckReport> {
+    let mut cache = TreeParseCache::new();
+    check_dependency_trees_with_cache(
+        roots,
+        policy,
+        options,
+        fail_on_missing,
+        fail_fast,
+        &mut cache,
+    )
+}
+
+/// Resolves one or more root ELF64 binaries and all unique transitive `DT_NEEDED` shared
+/// libraries using a caller-supplied [`TreeParseCache`], parsing each canonical shared
+/// library at most once across the entire multi-binary sweep.
+pub fn check_dependency_trees_with_cache(
+    roots: &[PathBuf],
+    policy: &Policy,
+    options: &TreeOptions,
+    fail_on_missing: bool,
+    fail_fast: bool,
+    cache: &mut TreeParseCache,
+) -> Result<TreeCheckReport> {
     let include_exports = policy.exports_baseline.is_some();
+    let env_paths = if options.use_env {
+        load_env_library_paths()
+    } else {
+        Vec::new()
+    };
     let mut seen_keys: BTreeSet<PathBuf> = BTreeSet::new();
     let mut missing_set: BTreeSet<String> = BTreeSet::new();
-    let mut entries: Vec<BatchCheckEntry> = Vec::new();
+    let mut entries: Vec<BatchCheckEntry> = Vec::with_capacity(roots.len());
     let mut cycle_count = 0usize;
     let mut depth_limited_count = 0usize;
     let mut any_failed = false;
@@ -847,18 +1309,25 @@ pub fn check_dependency_trees(
     let mut stopped_early = false;
 
     'outer: for root in roots {
-        let (tree, resolved) = resolve_dependency_tree_inner(root, options, true, include_exports)?;
-        cycle_count += tree.summary.cycle_count;
-        depth_limited_count += tree.summary.depth_limited_count;
-        missing_set.extend(tree.summary.missing_libraries);
+        let closure = resolve_closure_with_cache(
+            root,
+            options,
+            &env_paths,
+            cache,
+            &mut seen_keys,
+            true,
+            include_exports,
+        )?;
+        cycle_count += closure.cycle_count;
+        depth_limited_count += closure.depth_limited_count;
+        missing_set.extend(closure.missing_libraries);
 
-        let root_key = canonical_key(root);
-        if seen_keys.insert(root_key) {
+        if let Some(root_analysis) = closure.root_analysis {
             let path_label = root.display().to_string();
             let (evaluation, matched) = policy.evaluate_with_path(
                 Some(&path_label),
-                &tree.root_analysis,
-                roots.len() == 1 && resolved.is_empty(),
+                &root_analysis,
+                roots.len() == 1 && !closure.resolved_any,
             );
             if matched {
                 matched_baseline_any = true;
@@ -868,7 +1337,7 @@ pub fn check_dependency_trees(
             }
             entries.push(BatchCheckEntry {
                 path: path_label,
-                analysis: tree.root_analysis,
+                analysis: root_analysis,
                 evaluation,
             });
             if fail_fast && any_failed {
@@ -877,10 +1346,7 @@ pub fn check_dependency_trees(
             }
         }
 
-        for (key, path, analysis) in resolved {
-            if !seen_keys.insert(key) {
-                continue;
-            }
+        for (path, analysis) in closure.newly_resolved {
             let path_label = strip_windows_verbatim_path(&path).display().to_string();
             let (evaluation, matched) =
                 policy.evaluate_with_path(Some(&path_label), &analysis, false);
@@ -946,27 +1412,48 @@ pub fn collect_dependency_tree_analyses(
     roots: &[PathBuf],
     options: &TreeOptions,
 ) -> Result<TreeCollectedAnalyses> {
+    let mut cache = TreeParseCache::new();
+    collect_dependency_tree_analyses_with_cache(roots, options, &mut cache)
+}
+
+/// Resolves one or more root ELF64 binaries and every unique transitive `DT_NEEDED`
+/// shared library using a caller-supplied [`TreeParseCache`], parsing each canonical
+/// binary at most once across the entire multi-binary closure.
+pub fn collect_dependency_tree_analyses_with_cache(
+    roots: &[PathBuf],
+    options: &TreeOptions,
+    cache: &mut TreeParseCache,
+) -> Result<TreeCollectedAnalyses> {
+    let env_paths = if options.use_env {
+        load_env_library_paths()
+    } else {
+        Vec::new()
+    };
     let mut seen_keys: BTreeSet<PathBuf> = BTreeSet::new();
     let mut missing_set: BTreeSet<String> = BTreeSet::new();
-    let mut entries: Vec<(String, BinaryAnalysis)> = Vec::new();
+    let mut entries: Vec<(String, BinaryAnalysis)> = Vec::with_capacity(roots.len());
     let mut cycle_count = 0usize;
     let mut depth_limited_count = 0usize;
 
     for root in roots {
-        let (tree, resolved) = resolve_dependency_tree_inner(root, options, true, false)?;
-        cycle_count += tree.summary.cycle_count;
-        depth_limited_count += tree.summary.depth_limited_count;
-        missing_set.extend(tree.summary.missing_libraries);
+        let closure = resolve_closure_with_cache(
+            root,
+            options,
+            &env_paths,
+            cache,
+            &mut seen_keys,
+            true,
+            false,
+        )?;
+        cycle_count += closure.cycle_count;
+        depth_limited_count += closure.depth_limited_count;
+        missing_set.extend(closure.missing_libraries);
 
-        let root_key = canonical_key(root);
-        if seen_keys.insert(root_key) {
-            entries.push((root.display().to_string(), tree.root_analysis));
+        if let Some(root_analysis) = closure.root_analysis {
+            entries.push((root.display().to_string(), root_analysis));
         }
 
-        for (key, path, analysis) in resolved {
-            if !seen_keys.insert(key) {
-                continue;
-            }
+        for (path, analysis) in closure.newly_resolved {
             let path_label = strip_windows_verbatim_path(&path).display().to_string();
             entries.push((path_label, analysis));
         }
@@ -980,28 +1467,131 @@ pub fn collect_dependency_tree_analyses(
     })
 }
 
-type ResolvedAnalysisList = Vec<(PathBuf, PathBuf, BinaryAnalysis)>;
+struct ResolvedClosure {
+    root_analysis: Option<BinaryAnalysis>,
+    newly_resolved: Vec<(PathBuf, BinaryAnalysis)>,
+    resolved_any: bool,
+    missing_libraries: BTreeSet<String>,
+    cycle_count: usize,
+    depth_limited_count: usize,
+}
+
+fn resolve_closure_with_cache(
+    root_path: &Path,
+    options: &TreeOptions,
+    env_paths: &[PathBuf],
+    parse_cache: &mut TreeParseCache,
+    emitted_keys: &mut BTreeSet<PathBuf>,
+    include_attributed_symbols: bool,
+    include_exports: bool,
+) -> Result<ResolvedClosure> {
+    let root_key = parse_cache.canonical_key(root_path);
+    let (root_analysis, root_deps) = if emitted_keys.contains(&root_key) {
+        if let Some(d) = parse_cache.lookup_deps_only(&root_key) {
+            (None, d)
+        } else {
+            let (_analysis, d) = parse_cache.analyze_owned_and_record_deps(
+                root_path,
+                &root_key,
+                include_attributed_symbols,
+                include_exports,
+            )?;
+            (None, d)
+        }
+    } else {
+        let (analysis, d) = parse_cache.analyze_owned_and_record_deps(
+            root_path,
+            &root_key,
+            include_attributed_symbols,
+            include_exports,
+        )?;
+        emitted_keys.insert(root_key.clone());
+        (Some(analysis), d)
+    };
+    let root_arch = parse_cache.probe_elf64_arch(root_path).ok_or_else(|| {
+        BincompatError::InvalidElf("unable to read ELF64 architecture header".to_string())
+    })?;
+
+    let lib_token = lib_dir_token(&root_deps.machine);
+    let root_origin = parse_cache.origin_dir_for(root_path);
+
+    let mut inherited_rpaths = Vec::new();
+    if root_deps.runpath.is_none() {
+        if let Some(raw_rpath) = root_deps.rpath.as_deref() {
+            inherited_rpaths.push(expand_search_list(
+                raw_rpath,
+                &root_origin,
+                lib_token,
+                options.sysroot.as_deref(),
+            ));
+        }
+    }
+
+    let default_paths = if options.no_default_paths {
+        Vec::new()
+    } else {
+        default_system_dirs(&root_deps.machine, options.sysroot.as_deref())
+    };
+
+    let mut walker = ClosureWalker {
+        options,
+        parse_cache,
+        emitted_keys,
+        include_attributed_symbols,
+        include_exports,
+        root_arch,
+        lib_token,
+        env_paths,
+        default_paths,
+        active_stack: vec![root_key],
+        inherited_rpaths,
+        expanded: BTreeSet::new(),
+        newly_resolved: Vec::new(),
+        resolved_any: false,
+        missing_libraries: BTreeSet::new(),
+        cycle_count: 0,
+        depth_limited_count: 0,
+    };
+
+    if options.max_depth == 0 {
+        if !root_deps.needed.is_empty() {
+            walker.depth_limited_count += 1;
+        }
+    } else {
+        walker.walk_children(root_path, &root_deps, 1)?;
+    }
+
+    Ok(ResolvedClosure {
+        root_analysis,
+        newly_resolved: walker.newly_resolved,
+        resolved_any: walker.resolved_any,
+        missing_libraries: walker.missing_libraries,
+        cycle_count: walker.cycle_count,
+        depth_limited_count: walker.depth_limited_count,
+    })
+}
 
 fn resolve_dependency_tree_inner(
     root_path: &Path,
     options: &TreeOptions,
+    env_paths: &[PathBuf],
+    parse_cache: &mut TreeParseCache,
     include_attributed_symbols: bool,
     include_exports: bool,
-) -> Result<(DependencyTree, ResolvedAnalysisList)> {
-    let root_analysis = analyze_file_with_options(
+) -> Result<DependencyTree> {
+    let root_key = parse_cache.canonical_key(root_path);
+    let root_analysis = parse_cache.analyze_shared(
         root_path,
-        AnalyzeOptions {
-            include_attributed_symbols,
-            include_exports,
-        },
+        &root_key,
+        include_attributed_symbols,
+        include_exports,
     )?;
-    let root_arch = probe_elf64_arch(root_path).ok_or_else(|| {
+    let root_arch = parse_cache.probe_elf64_arch(root_path).ok_or_else(|| {
         BincompatError::InvalidElf("unable to read ELF64 architecture header".to_string())
     })?;
 
     let lib_token = lib_dir_token(&root_analysis.machine);
-    let root_key = canonical_key(root_path);
-    let root_origin = origin_dir_for(root_path);
+    let root_origin = parse_cache.origin_dir_for(root_path);
 
     let mut inherited_rpaths = Vec::new();
     if root_analysis.runpath.is_none() {
@@ -1015,11 +1605,6 @@ fn resolve_dependency_tree_inner(
         }
     }
 
-    let env_paths = if options.use_env {
-        load_env_library_paths()
-    } else {
-        Vec::new()
-    };
     let default_paths = if options.no_default_paths {
         Vec::new()
     } else {
@@ -1028,6 +1613,7 @@ fn resolve_dependency_tree_inner(
 
     let mut state = ResolverState {
         options,
+        parse_cache,
         include_attributed_symbols,
         include_exports,
         root_arch,
@@ -1094,15 +1680,6 @@ fn resolve_dependency_tree_inner(
     }
     resolved_libraries.sort_by(|a, b| a.path.cmp(&b.path));
 
-    let mut resolved_analyses = Vec::with_capacity(state.resolved_order.len());
-    if include_attributed_symbols {
-        for key in state.resolved_order {
-            if let Some(cached) = state.cache.remove(&key) {
-                resolved_analyses.push((key, cached.path, cached.analysis));
-            }
-        }
-    }
-
     let abi_tags: Vec<AbiTagRequirement> = merged_abi_tags
         .into_iter()
         .map(|(library, tag)| AbiTagRequirement {
@@ -1112,7 +1689,7 @@ fn resolve_dependency_tree_inner(
         })
         .collect();
 
-    let mut merged_analysis = root_analysis.clone();
+    let mut merged_analysis = (*root_analysis).clone();
     merged_analysis.max_versions = merged_max_versions.clone();
     merged_analysis.abi_tags = abi_tags.clone();
     merged_analysis.has_dt_relr = merged_has_dt_relr;
@@ -1132,16 +1709,13 @@ fn resolve_dependency_tree_inner(
         distro_matrix,
     };
 
-    Ok((
-        DependencyTree {
-            root_path: root_path.to_path_buf(),
-            root_analysis,
-            root_children,
-            resolved_libraries,
-            summary,
-        },
-        resolved_analyses,
-    ))
+    Ok(DependencyTree {
+        root_path: root_path.to_path_buf(),
+        root_analysis: (*root_analysis).clone(),
+        root_children,
+        resolved_libraries,
+        summary,
+    })
 }
 
 /// Renders a resolved ELF64 dependency tree in `text`, `json`, `markdown`, or `html` format.

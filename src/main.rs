@@ -1421,6 +1421,7 @@ fn run(args: &[String]) -> Result<u8> {
             };
 
             let report = evaluate_matrix(&analyzed, &policy, &targets, metadata);
+            drop(analyzed);
             let rendered = render_matrix(format, &report, MatrixRenderOptions { theme })?;
             emit_output(&rendered, out.as_deref())?;
             Ok(0)
