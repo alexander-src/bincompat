@@ -4,8 +4,9 @@ use std::io::{ErrorKind, Read};
 use std::path::Path;
 
 use crate::elf::{
-    AbiTagRequirement, AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties,
-    HardeningReport, NxStatus, PieStatus, RelroStatus, VersionRequirement,
+    AbiTagRequirement, AttributedSymbol, BinaryAnalysis, Endianness, ExportedSymbol, GnuProperties,
+    HardeningReport, NxStatus, PieStatus, RelroStatus, SymbolBinding, SymbolType, SymbolVisibility,
+    VersionDefinition, VersionRequirement,
 };
 use crate::error::{BincompatError, Result};
 use crate::version::{Version, VersionTag};
@@ -18,6 +19,14 @@ const ELF_MAGIC: [u8; 4] = [0x7f, b'E', b'L', b'F'];
 pub struct SnapshotEntry {
     pub path: String,
     pub analysis: BinaryAnalysis,
+}
+
+/// Whether a loaded JSON snapshot contains full `scan`/`check` analysis data
+/// or only `bincompat exports --format json` data (`verdefs` and `exported_symbols`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum SnapshotKind {
+    Full,
+    ExportsOnly,
 }
 
 /// Parsed `bincompat scan --format json` snapshot representing either a single
@@ -90,13 +99,19 @@ fn strip_bom_and_ws_bytes(mut bytes: &[u8]) -> &[u8] {
     bytes
 }
 
-/// Reads and parses a `bincompat scan --format json` snapshot file from disk.
+/// Reads and parses a `bincompat scan --format json` (or `exports --format json`) snapshot file from disk.
 pub fn load_scan_snapshot(path: &Path) -> Result<ScanSnapshot> {
+    load_scan_snapshot_with_kind(path).map(|(snap, _)| snap)
+}
+
+/// Reads and parses a JSON snapshot file from disk, also reporting whether it is
+/// a full `scan`/`check` snapshot or an `exports`-only snapshot.
+pub fn load_scan_snapshot_with_kind(path: &Path) -> Result<(ScanSnapshot, SnapshotKind)> {
     let raw = fs::read_to_string(path).map_err(|source| BincompatError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    parse_scan_snapshot(&raw).map_err(|err| match err {
+    parse_scan_snapshot_with_kind(&raw).map_err(|err| match err {
         BincompatError::InvalidArgument(msg) => BincompatError::InvalidArgument(format!(
             "invalid JSON snapshot '{}': {msg}",
             path.display()
@@ -108,6 +123,11 @@ pub fn load_scan_snapshot(path: &Path) -> Result<ScanSnapshot> {
 /// Parses a `bincompat scan --format json` snapshot string (single binary,
 /// batch scan object with `"results"`, or bare JSON array of binary objects).
 pub fn parse_scan_snapshot(input: &str) -> Result<ScanSnapshot> {
+    parse_scan_snapshot_with_kind(input).map(|(snap, _)| snap)
+}
+
+/// Parses a JSON snapshot string and also reports whether it came from `bincompat exports`.
+pub fn parse_scan_snapshot_with_kind(input: &str) -> Result<(ScanSnapshot, SnapshotKind)> {
     let cleaned = input.strip_prefix('\u{feff}').unwrap_or(input);
     let value = parse_json(cleaned)?;
     match value {
@@ -122,18 +142,25 @@ pub fn parse_scan_snapshot(input: &str) -> Result<ScanSnapshot> {
                 let (path, analysis) = decode_analysis_object(obj, &format!("results[{idx}]"))?;
                 entries.push(SnapshotEntry { path, analysis });
             }
-            Ok(ScanSnapshot::Batch {
-                entries,
-                skipped_non_elf: 0,
-                excluded: 0,
-            })
+            Ok((
+                ScanSnapshot::Batch {
+                    entries,
+                    skipped_non_elf: 0,
+                    excluded: 0,
+                },
+                SnapshotKind::Full,
+            ))
         }
         JsonValue::Object(ref fields) => {
+            let mut kind = SnapshotKind::Full;
             if let Some(cmd) = get_opt_str(fields, "command")? {
-                if cmd == "diff" || cmd == "targets" || cmd == "explain" {
+                if cmd == "diff" || cmd == "targets" || cmd == "explain" || cmd == "tree" {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "JSON document has command '{cmd}', expected a 'scan' (or 'check') snapshot"
+                        "JSON document has command '{cmd}', expected a 'scan', 'check', or 'exports' snapshot"
                     )));
+                }
+                if cmd == "exports" {
+                    kind = SnapshotKind::ExportsOnly;
                 }
             }
             if let Some(results_val) = obj_get(fields, "results") {
@@ -162,17 +189,23 @@ pub fn parse_scan_snapshot(input: &str) -> Result<ScanSnapshot> {
                 } else {
                     (0, 0)
                 };
-                Ok(ScanSnapshot::Batch {
-                    entries,
-                    skipped_non_elf,
-                    excluded,
-                })
+                Ok((
+                    ScanSnapshot::Batch {
+                        entries,
+                        skipped_non_elf,
+                        excluded,
+                    },
+                    kind,
+                ))
             } else {
                 let (path, analysis) = decode_analysis_object(fields, "root")?;
-                Ok(ScanSnapshot::Single {
-                    path,
-                    analysis: Box::new(analysis),
-                })
+                Ok((
+                    ScanSnapshot::Single {
+                        path,
+                        analysis: Box::new(analysis),
+                    },
+                    kind,
+                ))
             }
         }
         _ => Err(BincompatError::InvalidArgument(
@@ -198,6 +231,8 @@ fn decode_analysis_object(
         "rpath",
         "runpath",
         "gnu_properties",
+        "verdefs",
+        "exported_symbols",
     ];
     let has_any = RECOGNIZED_KEYS.iter().any(|k| obj_get(fields, k).is_some());
     if !has_any {
@@ -491,10 +526,106 @@ fn decode_analysis_object(
     abi_tags.sort_unstable();
     abi_tags.dedup();
 
+    let mut verdefs: Vec<VersionDefinition> = Vec::new();
+    if let Some(vds_val) = obj_get(fields, "verdefs") {
+        let vds_arr = vds_val.as_array().ok_or_else(|| {
+            BincompatError::InvalidArgument(format!("{ctx}: 'verdefs' must be a JSON array"))
+        })?;
+        for (vi, vd_val) in vds_arr.iter().enumerate() {
+            let vd_obj = vd_val.as_object().ok_or_else(|| {
+                BincompatError::InvalidArgument(format!(
+                    "{ctx}: verdefs[{vi}] must be a JSON object"
+                ))
+            })?;
+            let index = get_opt_u32(vd_obj, "index")?
+                .and_then(|v| u16::try_from(v).ok())
+                .unwrap_or(0);
+            let name = get_opt_str(vd_obj, "name")?.ok_or_else(|| {
+                BincompatError::InvalidArgument(format!(
+                    "{ctx}: verdefs[{vi}] missing string field 'name'"
+                ))
+            })?;
+            let parents = get_opt_str_array(vd_obj, "parents", ctx)?;
+            let is_base = get_opt_bool(vd_obj, "is_base")?.unwrap_or(false);
+            let is_weak = get_opt_bool(vd_obj, "is_weak")?.unwrap_or(false);
+            let hash = get_opt_u32(vd_obj, "hash")?.unwrap_or(0);
+            verdefs.push(VersionDefinition {
+                index,
+                name,
+                parents,
+                is_base,
+                is_weak,
+                hash,
+            });
+        }
+    }
+    verdefs.sort_unstable();
+
+    let mut exported_symbols: Vec<ExportedSymbol> = Vec::new();
+    if let Some(syms_val) = obj_get(fields, "exported_symbols") {
+        let syms_arr = syms_val.as_array().ok_or_else(|| {
+            BincompatError::InvalidArgument(format!(
+                "{ctx}: 'exported_symbols' must be a JSON array"
+            ))
+        })?;
+        for (si, sym_val) in syms_arr.iter().enumerate() {
+            let sym_obj = sym_val.as_object().ok_or_else(|| {
+                BincompatError::InvalidArgument(format!(
+                    "{ctx}: exported_symbols[{si}] must be a JSON object"
+                ))
+            })?;
+            let name = get_opt_str(sym_obj, "name")?.ok_or_else(|| {
+                BincompatError::InvalidArgument(format!(
+                    "{ctx}: exported_symbols[{si}] missing string field 'name'"
+                ))
+            })?;
+            let version = get_opt_str(sym_obj, "version")?;
+            let is_default_version = get_opt_bool(sym_obj, "is_default_version")?.unwrap_or(true);
+            let binding = match get_opt_str(sym_obj, "binding")? {
+                Some(raw) => SymbolBinding::parse(&raw).ok_or_else(|| {
+                    BincompatError::InvalidArgument(format!(
+                        "{ctx}: exported_symbols[{si}] unknown binding '{raw}'"
+                    ))
+                })?,
+                None => SymbolBinding::Global,
+            };
+            let sym_type = match get_opt_str(sym_obj, "type")? {
+                Some(raw) => SymbolType::parse(&raw).ok_or_else(|| {
+                    BincompatError::InvalidArgument(format!(
+                        "{ctx}: exported_symbols[{si}] unknown symbol type '{raw}'"
+                    ))
+                })?,
+                None => SymbolType::Func,
+            };
+            let visibility = match get_opt_str(sym_obj, "visibility")? {
+                Some(raw) => SymbolVisibility::parse(&raw).ok_or_else(|| {
+                    BincompatError::InvalidArgument(format!(
+                        "{ctx}: exported_symbols[{si}] unknown visibility '{raw}'"
+                    ))
+                })?,
+                None => SymbolVisibility::Default,
+            };
+            let size = get_opt_u64(sym_obj, "size")?.unwrap_or(0);
+            exported_symbols.push(ExportedSymbol {
+                name,
+                version,
+                is_default_version,
+                binding,
+                sym_type,
+                visibility,
+                size,
+            });
+        }
+    }
+    exported_symbols.sort_unstable();
+    exported_symbols.dedup();
+
     let is_dynamic = get_opt_bool(fields, "is_dynamic")?.unwrap_or_else(|| {
         !needed.is_empty()
             || interpreter.is_some()
             || !requirements.is_empty()
+            || !verdefs.is_empty()
+            || !exported_symbols.is_empty()
             || has_dt_relr
             || has_textrel
     });
@@ -522,6 +653,8 @@ fn decode_analysis_object(
             requirements,
             max_versions,
             abi_tags,
+            verdefs,
+            exported_symbols,
         },
     ))
 }
@@ -587,6 +720,18 @@ fn get_opt_u32(fields: &[(String, JsonValue)], key: &str) -> Result<Option<u32>>
     match obj_get(fields, key) {
         None | Some(JsonValue::Null) => Ok(None),
         Some(JsonValue::Number(raw)) => raw.parse::<u32>().map(Some).map_err(|_| {
+            BincompatError::InvalidArgument(format!("field '{key}' must be an unsigned integer"))
+        }),
+        Some(_) => Err(BincompatError::InvalidArgument(format!(
+            "field '{key}' must be an unsigned integer or null"
+        ))),
+    }
+}
+
+fn get_opt_u64(fields: &[(String, JsonValue)], key: &str) -> Result<Option<u64>> {
+    match obj_get(fields, key) {
+        None | Some(JsonValue::Null) => Ok(None),
+        Some(JsonValue::Number(raw)) => raw.parse::<u64>().map(Some).map_err(|_| {
             BincompatError::InvalidArgument(format!("field '{key}' must be an unsigned integer"))
         }),
         Some(_) => Err(BincompatError::InvalidArgument(format!(
@@ -1021,6 +1166,23 @@ mod tests {
                 library: "libc.so.6".to_string(),
                 tag: "GLIBC_ABI_DT_RELR".to_string(),
                 symbol_count: 0,
+            }],
+            verdefs: vec![VersionDefinition {
+                index: 2,
+                name: "LIBDEMO_1.0".to_string(),
+                parents: Vec::new(),
+                is_base: false,
+                is_weak: false,
+                hash: 0x1234,
+            }],
+            exported_symbols: vec![ExportedSymbol {
+                name: "demo_init".to_string(),
+                version: Some("LIBDEMO_1.0".to_string()),
+                is_default_version: true,
+                binding: SymbolBinding::Global,
+                sym_type: SymbolType::Func,
+                visibility: SymbolVisibility::Default,
+                size: 48,
             }],
         }
     }

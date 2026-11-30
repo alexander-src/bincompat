@@ -13,6 +13,7 @@ pub enum BincompatError {
     CorruptSection(String),
     CorruptDynamic(String),
     CorruptVerneed(String),
+    CorruptVerdef(String),
     InvalidArgument(String),
 }
 
@@ -41,6 +42,7 @@ impl fmt::Display for BincompatError {
             Self::CorruptSection(msg) => write!(f, "corrupt ELF section table: {msg}"),
             Self::CorruptDynamic(msg) => write!(f, "corrupt ELF dynamic section: {msg}"),
             Self::CorruptVerneed(msg) => write!(f, "corrupt GNU version-need table: {msg}"),
+            Self::CorruptVerdef(msg) => write!(f, "corrupt GNU version-definition table: {msg}"),
             Self::InvalidArgument(msg) => write!(f, "invalid argument: {msg}"),
         }
     }

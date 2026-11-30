@@ -2,8 +2,10 @@ use std::fmt::Write;
 
 use crate::diff::{BatchDiffReport, BinaryDiff, DiffImprovements, DiffRegression};
 use crate::distro::{evaluate_distro_matrix, DistroCompatibility, DISTRO_BASELINES};
-use crate::elf::{BinaryAnalysis, NxStatus, PieStatus, RelroStatus};
+use crate::elf::{BinaryAnalysis, ExportedSymbol, NxStatus, PieStatus, RelroStatus};
+use crate::error::{BincompatError, Result};
 use crate::explain::lookup_rule;
+use crate::exports::{export_symbol_matches_glob, BatchExportEntry, ExportReportOptions};
 use crate::policy::{Policy, PolicyEvaluation, Violation};
 use crate::report::{
     canary_label, diff_improvement_count, endian_label, format_symbol_preview,
@@ -16,8 +18,37 @@ use crate::tree::{
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 
-const HTML_CSS: &str = r#"
-:root {
+/// Color theme mode for self-contained HTML reports (`--theme auto|dark|light`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub enum HtmlTheme {
+    #[default]
+    Auto,
+    Dark,
+    Light,
+}
+
+impl HtmlTheme {
+    pub fn parse(raw: &str) -> Result<Self> {
+        match raw.trim().to_ascii_lowercase().as_str() {
+            "auto" => Ok(Self::Auto),
+            "dark" => Ok(Self::Dark),
+            "light" => Ok(Self::Light),
+            _ => Err(BincompatError::InvalidArgument(format!(
+                "unknown HTML theme '{raw}' (expected auto, dark, or light)"
+            ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Auto => "auto",
+            Self::Dark => "dark",
+            Self::Light => "light",
+        }
+    }
+}
+
+const HTML_LIGHT_VARS: &str = r#"
   --bg: #f8fafc;
   --surface: #ffffff;
   --surface-alt: #f1f5f9;
@@ -33,26 +64,27 @@ const HTML_CSS: &str = r#"
   --info-bg: #e0f2fe;
   --info-fg: #075985;
   --code-bg: #f1f5f9;
-}
-@media (prefers-color-scheme: dark) {
-  :root {
-    --bg: #0b1120;
-    --surface: #111827;
-    --surface-alt: #1e293b;
-    --border: #334155;
-    --text: #f1f5f9;
-    --muted: #94a3b8;
-    --ok-bg: #14532d;
-    --ok-fg: #bbf7d0;
-    --fail-bg: #7f1d1d;
-    --fail-fg: #fecaca;
-    --warn-bg: #78350f;
-    --warn-fg: #fde68a;
-    --info-bg: #0c4a6e;
-    --info-fg: #bae6fd;
-    --code-bg: #1e293b;
-  }
-}
+"#;
+
+const HTML_DARK_VARS: &str = r#"
+  --bg: #0b1120;
+  --surface: #111827;
+  --surface-alt: #1e293b;
+  --border: #334155;
+  --text: #f1f5f9;
+  --muted: #94a3b8;
+  --ok-bg: #14532d;
+  --ok-fg: #bbf7d0;
+  --fail-bg: #7f1d1d;
+  --fail-fg: #fecaca;
+  --warn-bg: #78350f;
+  --warn-fg: #fde68a;
+  --info-bg: #0c4a6e;
+  --info-fg: #bae6fd;
+  --code-bg: #1e293b;
+"#;
+
+const HTML_BASE_CSS: &str = r#"
 * { box-sizing: border-box; }
 body {
   margin: 0;
@@ -194,13 +226,42 @@ pub(crate) fn push_html_escaped(out: &mut String, input: &str) {
 }
 
 fn push_html_doc_start(out: &mut String, title: &str, subtitle: &str, status: Option<bool>) {
+    push_html_doc_start_themed(out, title, subtitle, status, HtmlTheme::Auto);
+}
+
+fn push_html_doc_start_themed(
+    out: &mut String,
+    title: &str,
+    subtitle: &str,
+    status: Option<bool>,
+    theme: HtmlTheme,
+) {
     out.push_str("<!DOCTYPE html>\n<html lang=\"en\">\n<head>\n");
     out.push_str("<meta charset=\"utf-8\">\n");
     out.push_str("<meta name=\"viewport\" content=\"width=device-width, initial-scale=1\">\n");
     out.push_str("<title>");
     push_html_escaped(out, title);
-    out.push_str("</title>\n<style>");
-    out.push_str(HTML_CSS);
+    out.push_str("</title>\n<style>\n");
+    match theme {
+        HtmlTheme::Auto => {
+            out.push_str(":root {");
+            out.push_str(HTML_LIGHT_VARS);
+            out.push_str("}\n@media (prefers-color-scheme: dark) {\n:root {");
+            out.push_str(HTML_DARK_VARS);
+            out.push_str("}\n}");
+        }
+        HtmlTheme::Dark => {
+            out.push_str(":root {\n  color-scheme: dark;");
+            out.push_str(HTML_DARK_VARS);
+            out.push('}');
+        }
+        HtmlTheme::Light => {
+            out.push_str(":root {\n  color-scheme: light;");
+            out.push_str(HTML_LIGHT_VARS);
+            out.push('}');
+        }
+    }
+    out.push_str(HTML_BASE_CSS);
     out.push_str("</style>\n</head>\n<body>\n<main>\n<header>\n<div><h1>");
     push_html_escaped(out, title);
     out.push_str("</h1><div class=\"meta\">");
@@ -810,6 +871,12 @@ fn push_improvements_rows(out: &mut String, path_col: Option<&str>, imp: &DiffIm
             format!("x86-64 ISA requirement lowered (x86-64-v{before} -> {next})"),
         );
     }
+    for ver in &imp.added_verdefs {
+        emit("added_verdef", format!("added version definition: {ver}"));
+    }
+    for sym in &imp.added_exports {
+        emit("added_export", format!("added exported symbol: {sym}"));
+    }
 }
 
 pub(crate) fn render_diff_html(
@@ -1163,6 +1230,234 @@ pub(crate) fn render_tree_html(tree: &DependencyTree) -> String {
     }
 
     push_distro_matrix_section(&mut out, &tree.summary.distro_matrix);
+    push_html_doc_end(&mut out);
+    out
+}
+
+fn push_exported_symbol_row(out: &mut String, path_col: Option<&str>, sym: &ExportedSymbol) {
+    out.push_str("<tr>");
+    if let Some(path) = path_col {
+        out.push_str("<td><code>");
+        push_html_escaped(out, path);
+        out.push_str("</code></td>");
+    }
+    out.push_str("<td><code>");
+    push_html_escaped(out, &sym.qualified_name());
+    out.push_str("</code></td><td>");
+    match &sym.version {
+        Some(ver) if sym.is_default_version => {
+            push_badge(out, "badge-ok", &format!("@@{ver}"));
+        }
+        Some(ver) => {
+            push_badge(out, "badge-warn", &format!("@{ver} (compat)"));
+        }
+        None => {
+            push_badge(out, "badge-info", "unversioned");
+        }
+    }
+    out.push_str("</td><td><code>");
+    push_html_escaped(out, &sym.sym_type.to_string());
+    out.push_str("</code></td><td><code>");
+    push_html_escaped(out, sym.binding.as_str());
+    out.push_str("</code></td><td><code>");
+    push_html_escaped(out, sym.visibility.as_str());
+    let _ = writeln!(out, "</code></td><td>{}</td></tr>", sym.size);
+}
+
+pub(crate) fn render_exports_html(
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    options: ExportReportOptions<'_>,
+) -> String {
+    let filtered: Vec<&ExportedSymbol> = analysis
+        .exported_symbols
+        .iter()
+        .filter(|sym| {
+            options
+                .filter
+                .map_or(true, |pat| export_symbol_matches_glob(pat, sym))
+        })
+        .collect();
+    let non_base_verdefs = analysis.verdefs.iter().filter(|vd| !vd.is_base).count();
+    let versioned_count = filtered.iter().filter(|s| s.version.is_some()).count();
+
+    let mut out = String::with_capacity(6 * 1024 + filtered.len() * 140);
+    push_html_doc_start_themed(
+        &mut out,
+        "bincompat ABI exports report",
+        path_label,
+        None,
+        options.theme,
+    );
+    out.push_str("<section class=\"cards\">\n");
+    push_card(
+        &mut out,
+        "ELF Format",
+        &format!(
+            "{} ({}, {})",
+            analysis.elf_type,
+            analysis.machine,
+            endian_label(analysis.endianness)
+        ),
+    );
+    push_card(
+        &mut out,
+        "SONAME",
+        analysis.soname.as_deref().unwrap_or("(none)"),
+    );
+    push_card(
+        &mut out,
+        "Version Definitions",
+        &non_base_verdefs.to_string(),
+    );
+    push_card(
+        &mut out,
+        "Exported Symbols",
+        &if options.filter.is_some() {
+            format!("{} / {}", filtered.len(), analysis.exported_symbols.len())
+        } else {
+            filtered.len().to_string()
+        },
+    );
+    push_card(&mut out, "Versioned Exports", &versioned_count.to_string());
+    out.push_str("</section>\n");
+
+    if let Some(pat) = options.filter {
+        out.push_str("<p class=\"meta\">Filter: <code>");
+        push_html_escaped(&mut out, pat);
+        out.push_str("</code></p>\n");
+    }
+
+    if !analysis.verdefs.is_empty() {
+        out.push_str(
+            "<h2>Version Definitions (DT_VERDEF)</h2>\n<div class=\"table-wrap\"><table>\n",
+        );
+        out.push_str("<thead><tr><th>Index</th><th>Name</th><th>Flags</th><th>Parents</th></tr></thead>\n<tbody>\n");
+        for vd in &analysis.verdefs {
+            let _ = write!(out, "<tr><td>{}</td><td><code>", vd.index);
+            push_html_escaped(&mut out, &vd.name);
+            out.push_str("</code></td><td>");
+            if vd.is_base {
+                push_badge(&mut out, "badge-info", "BASE");
+            } else if vd.is_weak {
+                push_badge(&mut out, "badge-warn", "WEAK");
+            } else {
+                push_badge(&mut out, "badge-ok", "VERSION");
+            }
+            out.push_str("</td><td>");
+            if vd.parents.is_empty() {
+                out.push_str("<span class=\"hint\">(root)</span>");
+            } else {
+                out.push_str("<code>");
+                push_html_escaped(&mut out, &vd.parents.join(", "));
+                out.push_str("</code>");
+            }
+            out.push_str("</td></tr>\n");
+        }
+        out.push_str("</tbody></table></div>\n");
+    }
+
+    out.push_str("<h2>Exported Dynamic Symbols</h2>\n");
+    if filtered.is_empty() {
+        out.push_str("<p class=\"hint\">(no matching exported dynamic symbols)</p>\n");
+    } else {
+        out.push_str("<div class=\"table-wrap\"><table>\n");
+        out.push_str("<thead><tr><th>Symbol</th><th>Version</th><th>Type</th><th>Binding</th><th>Visibility</th><th>Size</th></tr></thead>\n<tbody>\n");
+        for sym in filtered {
+            push_exported_symbol_row(&mut out, None, sym);
+        }
+        out.push_str("</tbody></table></div>\n");
+    }
+
+    push_html_doc_end(&mut out);
+    out
+}
+
+pub(crate) fn render_batch_exports_html(
+    entries: &[BatchExportEntry],
+    skipped_non_elf: usize,
+    excluded: usize,
+    options: ExportReportOptions<'_>,
+) -> String {
+    let total_verdefs: usize = entries
+        .iter()
+        .map(|e| e.analysis.verdefs.iter().filter(|v| !v.is_base).count())
+        .sum();
+    let total_exports: usize = entries
+        .iter()
+        .map(|e| {
+            e.analysis
+                .exported_symbols
+                .iter()
+                .filter(|s| {
+                    options
+                        .filter
+                        .map_or(true, |pat| export_symbol_matches_glob(pat, s))
+                })
+                .count()
+        })
+        .sum();
+
+    let mut out = String::with_capacity(6 * 1024 + total_exports * 120);
+    push_html_doc_start_themed(
+        &mut out,
+        "bincompat batch ABI exports report",
+        &format!("{} binary/binaries scanned", entries.len()),
+        None,
+        options.theme,
+    );
+    out.push_str("<section class=\"cards\">\n");
+    push_card(&mut out, "Scanned", &entries.len().to_string());
+    push_card(&mut out, "Version Definitions", &total_verdefs.to_string());
+    push_card(&mut out, "Exported Symbols", &total_exports.to_string());
+    push_card(&mut out, "Skipped Non-ELF", &skipped_non_elf.to_string());
+    push_card(&mut out, "Excluded", &excluded.to_string());
+    out.push_str("</section>\n");
+
+    if let Some(pat) = options.filter {
+        out.push_str("<p class=\"meta\">Filter: <code>");
+        push_html_escaped(&mut out, pat);
+        out.push_str("</code></p>\n");
+    }
+
+    out.push_str("<h2>Libraries Summary</h2>\n<div class=\"table-wrap\"><table>\n");
+    out.push_str("<thead><tr><th>Path</th><th>SONAME</th><th>Verdefs</th><th>Exports</th></tr></thead>\n<tbody>\n");
+    for entry in entries {
+        let vd_cnt = entry.analysis.verdefs.iter().filter(|v| !v.is_base).count();
+        let sym_cnt = entry
+            .analysis
+            .exported_symbols
+            .iter()
+            .filter(|s| {
+                options
+                    .filter
+                    .map_or(true, |pat| export_symbol_matches_glob(pat, s))
+            })
+            .count();
+        out.push_str("<tr><td><code>");
+        push_html_escaped(&mut out, &entry.path);
+        out.push_str("</code></td><td><code>");
+        push_html_escaped(&mut out, entry.analysis.soname.as_deref().unwrap_or("-"));
+        let _ = writeln!(out, "</code></td><td>{vd_cnt}</td><td>{sym_cnt}</td></tr>");
+    }
+    out.push_str("</tbody></table></div>\n");
+
+    if total_exports > 0 {
+        out.push_str("<h2>Exported Dynamic Symbols</h2>\n<div class=\"table-wrap\"><table>\n");
+        out.push_str("<thead><tr><th>Binary</th><th>Symbol</th><th>Version</th><th>Type</th><th>Binding</th><th>Visibility</th><th>Size</th></tr></thead>\n<tbody>\n");
+        for entry in entries {
+            for sym in &entry.analysis.exported_symbols {
+                if options
+                    .filter
+                    .map_or(true, |pat| export_symbol_matches_glob(pat, sym))
+                {
+                    push_exported_symbol_row(&mut out, Some(&entry.path), sym);
+                }
+            }
+        }
+        out.push_str("</tbody></table></div>\n");
+    }
+
     push_html_doc_end(&mut out);
     out
 }

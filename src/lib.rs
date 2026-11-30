@@ -7,6 +7,7 @@ pub mod distro;
 pub mod elf;
 pub mod error;
 pub mod explain;
+pub mod exports;
 mod html;
 pub mod manpage;
 pub mod policy;
@@ -20,8 +21,9 @@ pub use completions::{render_completions, Shell};
 pub use config::{load_policy_config, parse_policy_config, PolicyConfig};
 pub use diff::{
     diff_analyses, diff_analyses_with_options, diff_directories, diff_directory_and_snapshot,
-    diff_snapshot_and_directory, diff_snapshots, BatchDiffEntry, BatchDiffReport, BinaryDiff,
-    DiffImprovements, DiffOptions, DiffRegression,
+    diff_directory_and_snapshot_with_mode, diff_exported_abi_only, diff_snapshot_and_directory,
+    diff_snapshot_and_directory_with_mode, diff_snapshots, diff_snapshots_with_mode,
+    BatchDiffEntry, BatchDiffReport, BinaryDiff, DiffImprovements, DiffOptions, DiffRegression,
 };
 pub use distro::{
     evaluate_distro_matrix, is_musl_target_spec, lookup_distro, supported_target_ids,
@@ -29,13 +31,20 @@ pub use distro::{
 };
 pub use elf::{
     analyze_bytes, analyze_file, analyze_file_with_options, try_analyze_elf64_file,
-    AbiTagRequirement, AnalyzeOptions, AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties,
-    HardeningReport, NxStatus, PieStatus, RelroStatus, VersionRequirement,
+    AbiTagRequirement, AnalyzeOptions, AttributedSymbol, BinaryAnalysis, Endianness,
+    ExportedSymbol, GnuProperties, HardeningReport, NxStatus, PieStatus, RelroStatus,
+    SymbolBinding, SymbolType, SymbolVisibility, VersionDefinition, VersionRequirement,
+    VER_FLG_BASE, VER_FLG_WEAK,
 };
 pub use error::{BincompatError, Result};
 pub use explain::{
     all_rule_ids, lookup_rule, render_explain_list, render_explain_rule, RuleDoc, RULE_DOCS,
 };
+pub use exports::{
+    export_symbol_matches_glob, render_batch_exports, render_exports, BatchExportEntry,
+    ExportReportOptions,
+};
+pub use html::HtmlTheme;
 pub use manpage::render_manpage;
 pub use policy::{Policy, PolicyEvaluation, Violation};
 pub use report::{
@@ -48,7 +57,8 @@ pub use report::{
     OutputFormat,
 };
 pub use snapshot::{
-    is_json_snapshot_file, load_scan_snapshot, parse_scan_snapshot, ScanSnapshot, SnapshotEntry,
+    is_json_snapshot_file, load_scan_snapshot, load_scan_snapshot_with_kind, parse_scan_snapshot,
+    parse_scan_snapshot_with_kind, ScanSnapshot, SnapshotEntry, SnapshotKind,
 };
 pub use tree::{
     render_tree, resolve_dependency_tree, DependencyNode, DependencyStatus, DependencyTree,

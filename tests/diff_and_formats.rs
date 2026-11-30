@@ -4559,6 +4559,7 @@ fn diff_options_ignore_needed_rpath_interp_and_hardening_individually_and_combin
         ignore_rpath: true,
         ignore_interp: true,
         ignore_hardening: true,
+        ..DiffOptions::default()
     };
     let pass_all = diff_analyses_with_options(&base, &cand_same, all_ignored);
     assert!(pass_all.passed);

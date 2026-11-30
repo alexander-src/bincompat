@@ -18,7 +18,8 @@ pub struct RuleDoc {
     pub cli_flags: &'static str,
 }
 
-/// Complete catalog of all policy check (`BC001..BC016`) and diff (`BC101..BC107`) rules.
+/// Complete catalog of all policy check (`BC001..BC016`), diff (`BC101..BC107`),
+/// and exported ABI (`BC201..BC203`) rules.
 pub const RULE_DOCS: &[RuleDoc] = &[
     RuleDoc {
         id: "BC001",
@@ -250,9 +251,39 @@ pub const RULE_DOCS: &[RuleDoc] = &[
         remediation: "Pin -march=x86-64 / -march=x86-64-v2 (or rustc -C target-cpu=x86-64) across all C/C++/Rust objects and dependencies, or pass --ignore-hardening.",
         cli_flags: "bincompat diff --ignore-hardening",
     },
+    RuleDoc {
+        id: "BC201",
+        name: "RemovedExportedSymbol",
+        category: "diff",
+        summary: "Candidate shared library removed a previously exported dynamic symbol.",
+        elf_surface: "SHT_DYNSYM defined GLOBAL/WEAK/UNIQUE symbols (STV_DEFAULT/STV_PROTECTED) paired with SHT_GNU_VERSYM and SHT_GNU_VERDEF / DT_VERDEF",
+        why: "Removing an exported symbol (or changing its version tag without keeping a backward-compatible @VER entry) breaks existing executables and libraries at dynamic link time with undefined symbol errors.",
+        remediation: "Restore the symbol or keep a compatibility wrapper under the original version node via a linker version script (-Wl,--version-script=exports.map) and .symver directive, or bump the library SONAME (for example libfoo.so.1 -> libfoo.so.2).",
+        cli_flags: "bincompat diff --check-exports, bincompat diff --ignore-exports, bincompat exports",
+    },
+    RuleDoc {
+        id: "BC202",
+        name: "ExportedVersionDefChanged",
+        category: "diff",
+        summary: "Candidate shared library removed or altered an exported DT_VERDEF symbol version definition.",
+        elf_surface: "SHT_GNU_VERDEF (0x6ffffffd) / DT_VERDEF (0x6ffffffc) Elf64_Verdef and Elf64_Verdaux parent chains",
+        why: "Consumers bound against a removed version tag fail to start with 'version not found' errors even when symbol names still exist, and breaking parent version inheritance alters linker version resolution.",
+        remediation: "Preserve all published version nodes and their parent inheritance lines in your linker version script (-Wl,--version-script=exports.map), or bump the shared library SONAME when making a breaking major release.",
+        cli_flags: "bincompat diff --check-exports, bincompat diff --ignore-exports, bincompat exports",
+    },
+    RuleDoc {
+        id: "BC203",
+        name: "IncompatibleExportChange",
+        category: "diff",
+        summary: "Candidate shared library changed an exported symbol's type, visibility, or default @@VER status.",
+        elf_surface: "Elf64_Sym st_info (STT_FUNC/STT_OBJECT/STT_TLS/STT_GNU_IFUNC), st_other (STV_DEFAULT/STV_PROTECTED), and SHT_GNU_VERSYM 0x8000 hidden bit",
+        why: "Changing a symbol's ELF type (such as FUNC to OBJECT), altering DEFAULT/PROTECTED visibility, or demoting a default @@VER export to a hidden @VER entry breaks downstream ABI contracts and relocations.",
+        remediation: "Restore the original symbol signature, visibility attribute (__attribute__((visibility(\"default\")))), or default @@VER binding in your version script, or introduce a new version node while keeping the old compatibility symbol intact.",
+        cli_flags: "bincompat diff --check-exports, bincompat diff --ignore-exports, bincompat exports",
+    },
 ];
 
-/// Looks up a rule explanation by rule ID (case-insensitive, for example `BC001` or `bc107`).
+/// Looks up a rule explanation by rule ID (case-insensitive, for example `BC001` or `bc201`).
 pub fn lookup_rule(id: &str) -> Option<&'static RuleDoc> {
     let normalized = id.trim();
     RULE_DOCS
@@ -260,7 +291,7 @@ pub fn lookup_rule(id: &str) -> Option<&'static RuleDoc> {
         .find(|r| r.id.eq_ignore_ascii_case(normalized))
 }
 
-/// Returns all canonical rule IDs (`BC001..BC016`, `BC101..BC107`).
+/// Returns all canonical rule IDs (`BC001..BC016`, `BC101..BC107`, `BC201..BC203`).
 pub fn all_rule_ids() -> Vec<&'static str> {
     RULE_DOCS.iter().map(|r| r.id).collect()
 }
@@ -427,8 +458,8 @@ mod tests {
     use super::*;
 
     #[test]
-    fn catalog_covers_all_23_check_and_diff_rules_case_insensitively() {
-        assert_eq!(RULE_DOCS.len(), 23);
+    fn catalog_covers_all_26_check_and_diff_rules_case_insensitively() {
+        assert_eq!(RULE_DOCS.len(), 26);
         for num in 1..=16 {
             let id = format!("BC{num:03}");
             let doc = lookup_rule(&id).unwrap_or_else(|| panic!("missing {id}"));
@@ -439,7 +470,7 @@ mod tests {
             assert!(!doc.why.is_empty());
             assert!(!doc.remediation.is_empty());
         }
-        for num in 101..=107 {
+        for num in [101, 102, 103, 104, 105, 106, 107, 201, 202, 203] {
             let id = format!("BC{num}");
             let doc = lookup_rule(&id).unwrap_or_else(|| panic!("missing {id}"));
             assert_eq!(doc.id, id);
@@ -465,14 +496,17 @@ mod tests {
         assert!(json.contains("\"id\": \"BC002\""));
 
         let list_text = render_explain_list(OutputFormat::Text).unwrap();
-        assert!(list_text.contains("23 rules"));
+        assert!(list_text.contains("26 rules"));
         assert!(list_text.contains("BC001"));
         assert!(list_text.contains("BC107"));
+        assert!(list_text.contains("BC201"));
+        assert!(list_text.contains("BC203"));
 
         let list_json = render_explain_list(OutputFormat::Json).unwrap();
         assert!(list_json.contains("\"rules\": ["));
         assert!(list_json.contains("\"BC016\""));
         assert!(list_json.contains("\"BC107\""));
+        assert!(list_json.contains("\"BC203\""));
 
         assert!(render_explain_rule(OutputFormat::Html, bc002).is_err());
         assert!(render_explain_list(OutputFormat::Sarif).is_err());

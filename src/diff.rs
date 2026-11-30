@@ -4,7 +4,8 @@ use std::sync::atomic::{AtomicUsize, Ordering};
 use std::thread;
 
 use crate::elf::{
-    analyze_file, try_analyze_elf64_file, AnalyzeOptions, AttributedSymbol, BinaryAnalysis,
+    analyze_file_with_options, try_analyze_elf64_file, AnalyzeOptions, AttributedSymbol,
+    BinaryAnalysis, ExportedSymbol, PieStatus, VersionDefinition,
 };
 use crate::error::{BincompatError, Result};
 use crate::snapshot::SnapshotEntry;
@@ -28,12 +29,23 @@ pub struct DiffOptions {
     /// fortify, textrel, CET, BTI, PAC) and `GNU_PROPERTY_X86_ISA_1_NEEDED`
     /// (`BC107`) regressions and improvements.
     pub ignore_hardening: bool,
+    /// Explicitly audit exported dynamic symbols and `DT_VERDEF` version definitions
+    /// (`BC201`, `BC202`, `BC203`) even when inputs are not both shared libraries.
+    pub check_exports: bool,
+    /// Skip exported dynamic symbol and `DT_VERDEF` auditing (`BC201`, `BC202`, `BC203`)
+    /// even when comparing shared libraries (`ET_DYN` DSOs).
+    pub ignore_exports: bool,
 }
 
 impl DiffOptions {
-    /// Returns true when no ignore filters are active.
+    /// Returns true when no ignore or explicit export flags are active.
     pub fn is_default(self) -> bool {
-        !self.ignore_needed && !self.ignore_rpath && !self.ignore_interp && !self.ignore_hardening
+        !self.ignore_needed
+            && !self.ignore_rpath
+            && !self.ignore_interp
+            && !self.ignore_hardening
+            && !self.check_exports
+            && !self.ignore_exports
     }
 }
 
@@ -111,6 +123,20 @@ pub enum DiffRegression {
         before: Option<u8>,
         after: u8,
     },
+    /// `BC201`: Exported dynamic symbol present in baseline was removed in candidate.
+    RemovedExportedSymbol {
+        symbol: String,
+    },
+    /// `BC202`: Exported `DT_VERDEF` version definition node was removed or changed inheritance.
+    ExportedVersionDefChanged {
+        version: String,
+        detail: String,
+    },
+    /// `BC203`: Retained exported dynamic symbol changed type, visibility, or default `@@VER` status.
+    IncompatibleExportChange {
+        symbol: String,
+        detail: String,
+    },
 }
 
 /// Non-failing improvements or dependency removals observed between baseline and candidate.
@@ -122,6 +148,8 @@ pub struct DiffImprovements {
     pub removed_rpath: Vec<(String, String)>,
     pub hardening_improved: Vec<(String, String, String)>,
     pub lowered_x86_isa_note: Option<(u8, Option<u8>)>,
+    pub added_exports: Vec<String>,
+    pub added_verdefs: Vec<String>,
 }
 
 impl DiffImprovements {
@@ -132,6 +160,8 @@ impl DiffImprovements {
             && self.removed_rpath.is_empty()
             && self.hardening_improved.is_empty()
             && self.lowered_x86_isa_note.is_none()
+            && self.added_exports.is_empty()
+            && self.added_verdefs.is_empty()
     }
 }
 
@@ -441,10 +471,162 @@ pub fn diff_analyses_with_options(
         }
     }
 
+    // 8. Exported ABI audit (DT_VERDEF and exported dynamic symbols: BC201..BC203)
+    let audit_exports = if options.ignore_exports {
+        false
+    } else if options.check_exports {
+        true
+    } else {
+        baseline.hardening.pie == PieStatus::Dso
+            && candidate.hardening.pie == PieStatus::Dso
+            && (!baseline.verdefs.is_empty()
+                || !baseline.exported_symbols.is_empty()
+                || !candidate.verdefs.is_empty()
+                || !candidate.exported_symbols.is_empty())
+    };
+    if audit_exports {
+        diff_exported_abi(baseline, candidate, &mut regressions, &mut improvements);
+    }
+
     BinaryDiff {
         passed: regressions.is_empty(),
         regressions,
         improvements,
+    }
+}
+
+/// Compares only exported ABI (`DT_VERDEF` version definitions and exported dynamic symbols,
+/// `BC201`..`BC203`), used when diffing against an `exports --format json` snapshot that does not
+/// record imported requirements or `DT_NEEDED`.
+pub fn diff_exported_abi_only(
+    baseline: &BinaryAnalysis,
+    candidate: &BinaryAnalysis,
+    options: DiffOptions,
+) -> BinaryDiff {
+    let mut regressions = Vec::new();
+    let mut improvements = DiffImprovements::default();
+    if !options.ignore_exports {
+        diff_exported_abi(baseline, candidate, &mut regressions, &mut improvements);
+    }
+    BinaryDiff {
+        passed: regressions.is_empty(),
+        regressions,
+        improvements,
+    }
+}
+
+fn diff_exported_abi(
+    baseline: &BinaryAnalysis,
+    candidate: &BinaryAnalysis,
+    regressions: &mut Vec<DiffRegression>,
+    improvements: &mut DiffImprovements,
+) {
+    // Compare non-base DT_VERDEF version definition nodes (BC202).
+    let base_defs: BTreeMap<&str, &VersionDefinition> = baseline
+        .verdefs
+        .iter()
+        .filter(|vd| !vd.is_base)
+        .map(|vd| (vd.name.as_str(), vd))
+        .collect();
+    let cand_defs: BTreeMap<&str, &VersionDefinition> = candidate
+        .verdefs
+        .iter()
+        .filter(|vd| !vd.is_base)
+        .map(|vd| (vd.name.as_str(), vd))
+        .collect();
+
+    for (ver_name, base_vd) in &base_defs {
+        match cand_defs.get(ver_name) {
+            None => {
+                regressions.push(DiffRegression::ExportedVersionDefChanged {
+                    version: (*ver_name).to_string(),
+                    detail: "removed version definition node".to_string(),
+                });
+            }
+            Some(cand_vd) => {
+                if base_vd.parents != cand_vd.parents {
+                    let before = if base_vd.parents.is_empty() {
+                        "none".to_string()
+                    } else {
+                        base_vd.parents.join(", ")
+                    };
+                    let after = if cand_vd.parents.is_empty() {
+                        "none".to_string()
+                    } else {
+                        cand_vd.parents.join(", ")
+                    };
+                    regressions.push(DiffRegression::ExportedVersionDefChanged {
+                        version: (*ver_name).to_string(),
+                        detail: format!("parent version inheritance changed ({before} -> {after})"),
+                    });
+                }
+            }
+        }
+    }
+    for ver_name in cand_defs.keys() {
+        if !base_defs.contains_key(ver_name) {
+            improvements.added_verdefs.push((*ver_name).to_string());
+        }
+    }
+
+    // Compare exported dynamic symbols keyed by (name, version) (BC201, BC203).
+    let base_syms: BTreeMap<(&str, Option<&str>), &ExportedSymbol> = baseline
+        .exported_symbols
+        .iter()
+        .map(|sym| ((sym.name.as_str(), sym.version.as_deref()), sym))
+        .collect();
+    let cand_syms: BTreeMap<(&str, Option<&str>), &ExportedSymbol> = candidate
+        .exported_symbols
+        .iter()
+        .map(|sym| ((sym.name.as_str(), sym.version.as_deref()), sym))
+        .collect();
+
+    for (key, base_sym) in &base_syms {
+        match cand_syms.get(key) {
+            None => {
+                regressions.push(DiffRegression::RemovedExportedSymbol {
+                    symbol: base_sym.qualified_name(),
+                });
+            }
+            Some(cand_sym) => {
+                if base_sym.sym_type != cand_sym.sym_type {
+                    regressions.push(DiffRegression::IncompatibleExportChange {
+                        symbol: base_sym.qualified_name(),
+                        detail: format!(
+                            "symbol type changed ({} -> {})",
+                            base_sym.sym_type, cand_sym.sym_type
+                        ),
+                    });
+                }
+                if base_sym.visibility != cand_sym.visibility {
+                    regressions.push(DiffRegression::IncompatibleExportChange {
+                        symbol: base_sym.qualified_name(),
+                        detail: format!(
+                            "symbol visibility changed ({} -> {})",
+                            base_sym.visibility, cand_sym.visibility
+                        ),
+                    });
+                }
+                if base_sym.version.is_some()
+                    && base_sym.is_default_version
+                    && !cand_sym.is_default_version
+                {
+                    regressions.push(DiffRegression::IncompatibleExportChange {
+                        symbol: base_sym.qualified_name(),
+                        detail: format!(
+                            "default version demoted to hidden compatibility symbol ({} -> {})",
+                            base_sym.qualified_name(),
+                            cand_sym.qualified_name()
+                        ),
+                    });
+                }
+            }
+        }
+    }
+    for (key, cand_sym) in &cand_syms {
+        if !base_syms.contains_key(key) {
+            improvements.added_exports.push(cand_sym.qualified_name());
+        }
     }
 }
 
@@ -510,15 +692,38 @@ pub fn diff_directories(
         |idx: usize, item: &DiffWorkItem<'_>, acc: &mut DiffWorkerOutput| -> Result<()> {
             match *item {
                 DiffWorkItem::Pair(rel, base_path, cand_path) => {
-                    let no_syms = AnalyzeOptions {
+                    let initial_opts = AnalyzeOptions {
                         include_attributed_symbols: false,
+                        include_exports: diff_options.check_exports,
                     };
-                    let base_opt = try_analyze_elf64_file(base_path, no_syms)?;
-                    let cand_opt = try_analyze_elf64_file(cand_path, no_syms)?;
+                    let base_opt = try_analyze_elf64_file(base_path, initial_opts)?;
+                    let cand_opt = try_analyze_elf64_file(cand_path, initial_opts)?;
                     match (base_opt, cand_opt) {
-                        (Some(base_analysis), Some(mut cand_analysis)) => {
-                            if candidate_needs_symbol_attribution(&base_analysis, &cand_analysis) {
-                                cand_analysis = analyze_file(cand_path)?;
+                        (Some(mut base_analysis), Some(mut cand_analysis)) => {
+                            let need_dso_exports = !diff_options.check_exports
+                                && !diff_options.ignore_exports
+                                && base_analysis.hardening.pie == PieStatus::Dso
+                                && cand_analysis.hardening.pie == PieStatus::Dso;
+                            let need_cand_syms =
+                                candidate_needs_symbol_attribution(&base_analysis, &cand_analysis);
+                            if need_dso_exports {
+                                base_analysis = analyze_file_with_options(
+                                    base_path,
+                                    AnalyzeOptions {
+                                        include_attributed_symbols: false,
+                                        include_exports: true,
+                                    },
+                                )?;
+                            }
+                            if need_cand_syms || need_dso_exports {
+                                cand_analysis = analyze_file_with_options(
+                                    cand_path,
+                                    AnalyzeOptions {
+                                        include_attributed_symbols: need_cand_syms,
+                                        include_exports: diff_options.check_exports
+                                            || need_dso_exports,
+                                    },
+                                )?;
                             }
                             let diff = diff_analyses_with_options(
                                 &base_analysis,
@@ -712,6 +917,31 @@ pub fn diff_snapshot_and_directory(
     discover_options: DiscoverOptions,
     diff_options: DiffOptions,
 ) -> Result<BatchDiffReport> {
+    diff_snapshot_and_directory_with_mode(
+        baseline_label,
+        baseline_entries,
+        baseline_skipped,
+        baseline_excluded,
+        candidate_dir,
+        discover_options,
+        diff_options,
+        false,
+    )
+}
+
+/// Diffs a saved batch JSON snapshot (as baseline) against a live candidate directory,
+/// optionally restricting comparison to exported ABI only (for `bincompat exports --format json` snapshots).
+#[allow(clippy::too_many_arguments)]
+pub fn diff_snapshot_and_directory_with_mode(
+    baseline_label: &str,
+    baseline_entries: &[SnapshotEntry],
+    baseline_skipped: usize,
+    baseline_excluded: usize,
+    candidate_dir: &Path,
+    discover_options: DiscoverOptions,
+    diff_options: DiffOptions,
+    exports_only: bool,
+) -> Result<BatchDiffReport> {
     let cand_candidates =
         collect_candidate_files(&[candidate_dir.to_path_buf()], &discover_options)?;
     let cand_excluded = cand_candidates.excluded;
@@ -737,20 +967,44 @@ pub fn diff_snapshot_and_directory(
     for rel in all_rel {
         match (base_map.get(rel), cand_map.get(rel)) {
             (Some(base_entry), Some(cand_path)) => {
-                let no_syms = AnalyzeOptions {
+                let want_exports = exports_only
+                    || diff_options.check_exports
+                    || (!diff_options.ignore_exports
+                        && (!base_entry.analysis.verdefs.is_empty()
+                            || !base_entry.analysis.exported_symbols.is_empty()));
+                let init_opts = AnalyzeOptions {
                     include_attributed_symbols: false,
+                    include_exports: want_exports,
                 };
-                match try_analyze_elf64_file(cand_path, no_syms)? {
+                match try_analyze_elf64_file(cand_path, init_opts)? {
                     Some(mut cand_analysis) => {
-                        if candidate_needs_symbol_attribution(&base_entry.analysis, &cand_analysis)
+                        if !exports_only
+                            && candidate_needs_symbol_attribution(
+                                &base_entry.analysis,
+                                &cand_analysis,
+                            )
                         {
-                            cand_analysis = analyze_file(cand_path)?;
+                            cand_analysis = analyze_file_with_options(
+                                cand_path,
+                                AnalyzeOptions {
+                                    include_attributed_symbols: true,
+                                    include_exports: want_exports,
+                                },
+                            )?;
                         }
-                        let diff = diff_analyses_with_options(
-                            &base_entry.analysis,
-                            &cand_analysis,
-                            diff_options,
-                        );
+                        let diff = if exports_only {
+                            diff_exported_abi_only(
+                                &base_entry.analysis,
+                                &cand_analysis,
+                                diff_options,
+                            )
+                        } else {
+                            diff_analyses_with_options(
+                                &base_entry.analysis,
+                                &cand_analysis,
+                                diff_options,
+                            )
+                        };
                         entries.push(BatchDiffEntry {
                             relative_path: rel.to_string(),
                             baseline_path: base_entry.path.clone(),
@@ -809,6 +1063,31 @@ pub fn diff_directory_and_snapshot(
     discover_options: DiscoverOptions,
     diff_options: DiffOptions,
 ) -> Result<BatchDiffReport> {
+    diff_directory_and_snapshot_with_mode(
+        baseline_dir,
+        candidate_label,
+        candidate_entries,
+        candidate_skipped,
+        candidate_excluded,
+        discover_options,
+        diff_options,
+        false,
+    )
+}
+
+/// Diffs a live baseline directory against a saved batch JSON snapshot (as candidate),
+/// optionally restricting comparison to exported ABI only (for `bincompat exports --format json` snapshots).
+#[allow(clippy::too_many_arguments)]
+pub fn diff_directory_and_snapshot_with_mode(
+    baseline_dir: &Path,
+    candidate_label: &str,
+    candidate_entries: &[SnapshotEntry],
+    candidate_skipped: usize,
+    candidate_excluded: usize,
+    discover_options: DiscoverOptions,
+    diff_options: DiffOptions,
+    exports_only: bool,
+) -> Result<BatchDiffReport> {
     let base_candidates =
         collect_candidate_files(&[baseline_dir.to_path_buf()], &discover_options)?;
     let base_excluded = base_candidates.excluded;
@@ -834,16 +1113,30 @@ pub fn diff_directory_and_snapshot(
     for rel in all_rel {
         match (base_map.get(rel), cand_map.get(rel)) {
             (Some(base_path), Some(cand_entry)) => {
-                let no_syms = AnalyzeOptions {
+                let want_exports = exports_only
+                    || diff_options.check_exports
+                    || (!diff_options.ignore_exports
+                        && (!cand_entry.analysis.verdefs.is_empty()
+                            || !cand_entry.analysis.exported_symbols.is_empty()));
+                let init_opts = AnalyzeOptions {
                     include_attributed_symbols: false,
+                    include_exports: want_exports,
                 };
-                match try_analyze_elf64_file(base_path, no_syms)? {
+                match try_analyze_elf64_file(base_path, init_opts)? {
                     Some(base_analysis) => {
-                        let diff = diff_analyses_with_options(
-                            &base_analysis,
-                            &cand_entry.analysis,
-                            diff_options,
-                        );
+                        let diff = if exports_only {
+                            diff_exported_abi_only(
+                                &base_analysis,
+                                &cand_entry.analysis,
+                                diff_options,
+                            )
+                        } else {
+                            diff_analyses_with_options(
+                                &base_analysis,
+                                &cand_entry.analysis,
+                                diff_options,
+                            )
+                        };
                         entries.push(BatchDiffEntry {
                             relative_path: rel.to_string(),
                             baseline_path: base_path.display().to_string(),
@@ -905,6 +1198,37 @@ pub fn diff_snapshots(
     excludes: &[String],
     diff_options: DiffOptions,
 ) -> Result<BatchDiffReport> {
+    diff_snapshots_with_mode(
+        baseline_label,
+        baseline_entries,
+        baseline_skipped,
+        baseline_excluded,
+        candidate_label,
+        candidate_entries,
+        candidate_skipped,
+        candidate_excluded,
+        excludes,
+        diff_options,
+        false,
+    )
+}
+
+/// Diffs two saved batch JSON snapshots against each other, optionally comparing
+/// exported ABI only when either snapshot was generated by `bincompat exports`.
+#[allow(clippy::too_many_arguments)]
+pub fn diff_snapshots_with_mode(
+    baseline_label: &str,
+    baseline_entries: &[SnapshotEntry],
+    baseline_skipped: usize,
+    baseline_excluded: usize,
+    candidate_label: &str,
+    candidate_entries: &[SnapshotEntry],
+    candidate_skipped: usize,
+    candidate_excluded: usize,
+    excludes: &[String],
+    diff_options: DiffOptions,
+    exports_only: bool,
+) -> Result<BatchDiffReport> {
     let ((base_map, extra_base_excl), (cand_map, extra_cand_excl)) =
         index_snapshot_pair(baseline_entries, candidate_entries, excludes);
 
@@ -919,11 +1243,15 @@ pub fn diff_snapshots(
     for rel in all_rel {
         match (base_map.get(rel), cand_map.get(rel)) {
             (Some(base_entry), Some(cand_entry)) => {
-                let diff = diff_analyses_with_options(
-                    &base_entry.analysis,
-                    &cand_entry.analysis,
-                    diff_options,
-                );
+                let diff = if exports_only {
+                    diff_exported_abi_only(&base_entry.analysis, &cand_entry.analysis, diff_options)
+                } else {
+                    diff_analyses_with_options(
+                        &base_entry.analysis,
+                        &cand_entry.analysis,
+                        diff_options,
+                    )
+                };
                 entries.push(BatchDiffEntry {
                     relative_path: rel.to_string(),
                     baseline_path: base_entry.path.clone(),
@@ -1248,6 +1576,16 @@ mod tests {
         .is_default());
         assert!(!DiffOptions {
             ignore_hardening: true,
+            ..DiffOptions::default()
+        }
+        .is_default());
+        assert!(!DiffOptions {
+            check_exports: true,
+            ..DiffOptions::default()
+        }
+        .is_default());
+        assert!(!DiffOptions {
+            ignore_exports: true,
             ..DiffOptions::default()
         }
         .is_default());

@@ -834,9 +834,9 @@ fn html_reports_render_across_all_commands_and_escape_xss_payloads() {
 }
 
 #[test]
-fn explain_subcommand_covers_all_23_rules_and_rejects_invalid_inputs() {
+fn explain_subcommand_covers_all_26_rules_and_rejects_invalid_inputs() {
     let ids = all_rule_ids();
-    assert_eq!(ids.len(), 23);
+    assert_eq!(ids.len(), 26);
 
     // Library API + CLI verification for every single rule (BC001..BC016 and BC101..BC107)
     for (idx, rule_id) in ids.iter().enumerate() {

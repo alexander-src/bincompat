@@ -8,7 +8,7 @@ Static ELF64 scanner in zero-dependency safe Rust (`#![forbid(unsafe_code)]`) th
 
 A binary built on a newer Linux distro can fail to start on older LTS servers because one call pulled in `arc4random@GLIBC_2.36`, the linker emitted `GLIBC_ABI_DT_RELR` (`-z pack-relative-relocs`), or compiler flags bumped `GNU_PROPERTY_X86_ISA_1_NEEDED` past `x86-64-v2`. Release builds can also silently drop `-fPIE`, `-z now`, `-fstack-protector-strong`, or `-fcf-protection=full` across toolchain updates.
 
-`bincompat` parses `PT_INTERP`, `PT_LOAD`, `PT_DYNAMIC` (including section-header-stripped `e_shoff == 0` binaries via `DT_HASH`/`DT_GNU_HASH`), `PT_GNU_RELRO`, `PT_GNU_STACK`, `PT_GNU_PROPERTY`/`.note.gnu.property`, `SHT_DYNAMIC`, `SHT_DYNSYM`, `SHT_SYMTAB`, `SHT_GNU_VERSYM` (masking the `0x8000` hidden bit), and `SHT_GNU_VERNEED` directly, then exits non-zero in CI with the exact library, version tag, offending symbols, or missing hardening flag.
+`bincompat` parses `PT_INTERP`, `PT_LOAD`, `PT_DYNAMIC` (including section-header-stripped `e_shoff == 0` binaries via `DT_HASH`/`DT_GNU_HASH`), `PT_GNU_RELRO`, `PT_GNU_STACK`, `PT_GNU_PROPERTY`/`.note.gnu.property`, `SHT_DYNAMIC`, `SHT_DYNSYM`, `SHT_SYMTAB`, `SHT_GNU_VERSYM` (masking the `0x8000` hidden bit), `SHT_GNU_VERNEED`, and `SHT_GNU_VERDEF`/`DT_VERDEF` directly, then exits non-zero in CI with the exact library, version tag, offending symbols, exported ABI break, or missing hardening flag.
 
 ## Usage
 
@@ -59,7 +59,11 @@ bincompat diff baseline.json ./build/app --format=html -o diff-report.html
 bincompat tree ./build/app --search-path=./dist/lib --fail-on-missing
 bincompat tree ./rootfs/usr/bin/app --sysroot=./rootfs --format=html -o deps.html
 
-# Explain any rule code (BC001..BC016, BC101..BC107) with compiler/linker fix flags
+# Inspect exported shared-library ABI symbols and DT_VERDEF version definitions, and catch ABI breaks in diff
+bincompat exports ./build/libfoo.so.1 --filter='foo_*' --format=html --theme=dark -o exports.html
+bincompat diff ./releases/v1/libfoo.so.1 ./build/libfoo.so.1
+
+# Explain any rule code (BC001..BC016, BC101..BC107, BC201..BC203) with compiler/linker fix flags
 bincompat explain BC002
 bincompat explain --list
 
@@ -78,7 +82,7 @@ bincompat completions bash > /etc/bash_completion.d/bincompat
 bincompat man -o /usr/local/share/man/man1/bincompat.1
 ```
 
-All report commands accept `--format text|json|markdown|sarif|github|html`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan`, `check`, and `diff` accept `-r` / `--recursive` and repeatable `--exclude <GLOB>` (`*`, `?`, `**`). `diff` accepts live ELF64 binaries, directories, or saved `scan --format json` snapshots (single or batch) on either side, plus `--ignore-needed`, `--ignore-rpath`, `--ignore-interp`, and `--ignore-hardening`. `tree` resolves recursive `DT_NEEDED` libraries statically (expanding `$ORIGIN` and `$LIB`, inheriting `DT_RPATH`, checking `--search-path`, opt-in `--use-env` `LD_LIBRARY_PATH`, `DT_RUNPATH`, and `--sysroot` system paths while verifying matching ELF64 class and `e_machine`), supports `--no-default-paths`, `--max-depth`, `--fail-on-missing`, and `--format text|json|markdown|html`, and summarizes merged transitive ABI floors and distro compatibility. `scan` and `check` accept `--all-symbols`, and `check`, `diff`, and `tree` accept `-q` / `--quiet`. SARIF 2.1.0 and HTML findings emit rules `BC001`..`BC016` for `check` and `BC101`..`BC107` for `diff`; run `bincompat explain <RULE_ID>` or `bincompat explain --list` for ELF surface details and exact `gcc`/`clang`/`rustc`/`ld` fixes.
+All report commands accept `--format text|json|markdown|sarif|github|html`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan`, `check`, `diff`, and `exports` accept `-r` / `--recursive` and repeatable `--exclude <GLOB>` (`*`, `?`, `**`). `diff` accepts live ELF64 binaries, directories, or saved `scan`/`exports` `--format json` snapshots (single or batch) on either side, audits exported shared-library ABI breaks (`BC201`..`BC203`) automatically when both sides are DSOs (or with `--check-exports`, skippable via `--ignore-exports`), and supports `--ignore-needed`, `--ignore-rpath`, `--ignore-interp`, and `--ignore-hardening`. `exports` lists SONAMEs, `DT_VERDEF` parent version chains, and exported symbols (`@@VER`, `@VER`, unversioned) with optional `--filter <GLOB>`, `--format text|json|html`, and `--theme auto|dark|light`. `tree` resolves recursive `DT_NEEDED` libraries statically (expanding `$ORIGIN` and `$LIB`, inheriting `DT_RPATH`, checking `--search-path`, opt-in `--use-env` `LD_LIBRARY_PATH`, `DT_RUNPATH`, and `--sysroot` system paths while verifying matching ELF64 class and `e_machine`), supports `--no-default-paths`, `--max-depth`, `--fail-on-missing`, and `--format text|json|markdown|html`, and summarizes merged transitive ABI floors and distro compatibility. `scan` and `check` accept `--all-symbols`, and `check`, `diff`, and `tree` accept `-q` / `--quiet`. SARIF 2.1.0 and HTML findings emit rules `BC001`..`BC016` for `check` and `BC101`..`BC107` / `BC201`..`BC203` for `diff`; run `bincompat explain <RULE_ID>` or `bincompat explain --list` for ELF surface details and exact `gcc`/`clang`/`rustc`/`ld` fixes.
 
 Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `amazon-linux-2` (`al2`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `amazon-linux-2023` (`al2023`), `ubuntu-22.04` (`manylinux_2_35`), `debian-12` (`manylinux_2_36`), `ubuntu-24.04`, `rhel-10` (`rocky-10`), `debian-13`, `fedora-42`, `ubuntu-26.04`, and `alpine` (`musl`). Pass `-c` / `--config <FILE>` on `check` to load policy rules (`target`, `max_*`, `forbid_*`, `allow_*`, `require_*`, `ignore_weak_symbols`, `allow_symbols`, `exclude`, `[max_versions]`) from a TOML file; CLI flags override config settings.
 

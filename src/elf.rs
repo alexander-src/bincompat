@@ -32,6 +32,13 @@ const ELF64_SYM_SIZE: usize = 24;
 const ELF64_VERSYM_SIZE: usize = 2;
 const ELF64_VERNEED_SIZE: usize = 16;
 const ELF64_VERNAUX_SIZE: usize = 16;
+const ELF64_VERDEF_SIZE: usize = 20;
+const ELF64_VERDAUX_SIZE: usize = 8;
+
+/// `Elf64_Verdef.vd_flags` bit indicating the base (SONAME) file version definition.
+pub const VER_FLG_BASE: u16 = 0x1;
+/// `Elf64_Verdef.vd_flags` bit indicating a weak version definition.
+pub const VER_FLG_WEAK: u16 = 0x2;
 
 const ET_REL: u16 = 1;
 const ET_EXEC: u16 = 2;
@@ -55,6 +62,7 @@ const SHT_DYNAMIC: u32 = 6;
 const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
 const SHT_DYNSYM: u32 = 11;
+const SHT_GNU_VERDEF: u32 = 0x6fff_fffd;
 const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
 const SHT_GNU_VERSYM: u32 = 0x6fff_ffff;
 
@@ -68,9 +76,15 @@ const GNU_PROPERTY_AARCH64_FEATURE_1_BTI: u32 = 0x1;
 const GNU_PROPERTY_AARCH64_FEATURE_1_PAC: u32 = 0x2;
 
 const SHN_UNDEF: u16 = 0;
+const SHN_ABS: u16 = 0xfff1;
 const SHN_XINDEX: u16 = 0xffff;
 
+const STB_GLOBAL: u8 = 1;
 const STB_WEAK: u8 = 2;
+const STB_GNU_UNIQUE: u8 = 10;
+
+const STV_DEFAULT: u8 = 0;
+const STV_PROTECTED: u8 = 3;
 
 const DT_NULL: i64 = 0;
 const DT_NEEDED: i64 = 1;
@@ -90,6 +104,8 @@ const DT_RELR: i64 = 36;
 const DT_GNU_HASH: i64 = 0x6fff_fef5;
 const DT_VERSYM: i64 = 0x6fff_fff0;
 const DT_FLAGS_1: i64 = 0x6fff_fffb;
+const DT_VERDEF: i64 = 0x6fff_fffc;
+const DT_VERDEFNUM: i64 = 0x6fff_fffd;
 const DT_VERNEED: i64 = 0x6fff_fffe;
 const DT_VERNEEDNUM: i64 = 0x6fff_ffff;
 
@@ -172,6 +188,170 @@ pub struct AbiTagRequirement {
     pub library: String,
     pub tag: String,
     pub symbol_count: usize,
+}
+
+/// ELF dynamic symbol binding for an exported symbol.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SymbolBinding {
+    Global,
+    Weak,
+    Unique,
+}
+
+impl SymbolBinding {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Global => "GLOBAL",
+            Self::Weak => "WEAK",
+            Self::Unique => "UNIQUE",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "GLOBAL" => Some(Self::Global),
+            "WEAK" => Some(Self::Weak),
+            "UNIQUE" | "GNU_UNIQUE" => Some(Self::Unique),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SymbolBinding {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// ELF dynamic symbol type (`ELF64_ST_TYPE(st_info)`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SymbolType {
+    Notype,
+    Object,
+    Func,
+    Section,
+    File,
+    Common,
+    Tls,
+    Ifunc,
+    Other(u8),
+}
+
+impl SymbolType {
+    fn from_raw(raw: u8) -> Self {
+        match raw {
+            0 => Self::Notype,
+            1 => Self::Object,
+            2 => Self::Func,
+            3 => Self::Section,
+            4 => Self::File,
+            5 => Self::Common,
+            6 => Self::Tls,
+            10 => Self::Ifunc,
+            other => Self::Other(other),
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        let up = raw.trim().to_ascii_uppercase();
+        match up.as_str() {
+            "NOTYPE" => Some(Self::Notype),
+            "OBJECT" => Some(Self::Object),
+            "FUNC" => Some(Self::Func),
+            "SECTION" => Some(Self::Section),
+            "FILE" => Some(Self::File),
+            "COMMON" => Some(Self::Common),
+            "TLS" => Some(Self::Tls),
+            "IFUNC" | "GNU_IFUNC" => Some(Self::Ifunc),
+            other => other
+                .strip_prefix("OTHER(")
+                .and_then(|s| s.strip_suffix(')'))
+                .and_then(|n| n.parse::<u8>().ok())
+                .map(Self::Other),
+        }
+    }
+}
+
+impl std::fmt::Display for SymbolType {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        match self {
+            Self::Notype => f.write_str("NOTYPE"),
+            Self::Object => f.write_str("OBJECT"),
+            Self::Func => f.write_str("FUNC"),
+            Self::Section => f.write_str("SECTION"),
+            Self::File => f.write_str("FILE"),
+            Self::Common => f.write_str("COMMON"),
+            Self::Tls => f.write_str("TLS"),
+            Self::Ifunc => f.write_str("IFUNC"),
+            Self::Other(n) => write!(f, "OTHER({n})"),
+        }
+    }
+}
+
+/// ELF symbol visibility (`ELF64_ST_VISIBILITY(st_other)`) for exported symbols.
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+pub enum SymbolVisibility {
+    Default,
+    Protected,
+}
+
+impl SymbolVisibility {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Default => "DEFAULT",
+            Self::Protected => "PROTECTED",
+        }
+    }
+
+    pub fn parse(raw: &str) -> Option<Self> {
+        match raw.trim().to_ascii_uppercase().as_str() {
+            "DEFAULT" => Some(Self::Default),
+            "PROTECTED" => Some(Self::Protected),
+            _ => None,
+        }
+    }
+}
+
+impl std::fmt::Display for SymbolVisibility {
+    fn fmt(&self, f: &mut std::fmt::Formatter<'_>) -> std::fmt::Result {
+        f.write_str(self.as_str())
+    }
+}
+
+/// Exported GNU symbol version definition entry parsed from `.gnu.version_d`
+/// (`SHT_GNU_VERDEF` / `DT_VERDEF`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct VersionDefinition {
+    pub index: u16,
+    pub name: String,
+    pub parents: Vec<String>,
+    pub is_base: bool,
+    pub is_weak: bool,
+    pub hash: u32,
+}
+
+/// Defined exported dynamic symbol from `.dynsym` paired with `.gnu.version`
+/// (`SHT_GNU_VERSYM`) and `.gnu.version_d` (`SHT_GNU_VERDEF`).
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+pub struct ExportedSymbol {
+    pub name: String,
+    pub version: Option<String>,
+    pub is_default_version: bool,
+    pub binding: SymbolBinding,
+    pub sym_type: SymbolType,
+    pub visibility: SymbolVisibility,
+    pub size: u64,
+}
+
+impl ExportedSymbol {
+    /// Formats the symbol using standard GNU `@@VER` (default) / `@VER` (hidden compat) notation.
+    pub fn qualified_name(&self) -> String {
+        match &self.version {
+            Some(ver) if self.is_default_version => format!("{}@@{ver}", self.name),
+            Some(ver) => format!("{}@{ver}", self.name),
+            None => self.name.clone(),
+        }
+    }
 }
 
 /// Position-independent execution status derived from `e_type`, `e_entry`,
@@ -316,6 +496,8 @@ pub struct BinaryAnalysis {
     pub requirements: Vec<VersionRequirement>,
     pub max_versions: BTreeMap<String, Version>,
     pub abi_tags: Vec<AbiTagRequirement>,
+    pub verdefs: Vec<VersionDefinition>,
+    pub exported_symbols: Vec<ExportedSymbol>,
 }
 
 impl BinaryAnalysis {
@@ -365,6 +547,8 @@ struct DynamicTablePointers {
     hash: Option<u64>,
     gnu_hash: Option<u64>,
     versym: Option<u64>,
+    verdef: Option<u64>,
+    verdefnum: Option<u64>,
     verneed: Option<u64>,
     verneednum: Option<u64>,
 }
@@ -571,12 +755,16 @@ pub struct AnalyzeOptions {
     /// still performing full ELF validation, hardening checks, version floors,
     /// and ABI tag detection.
     pub include_attributed_symbols: bool,
+    /// When false, skips `SHT_GNU_VERDEF`/`DT_VERDEF` and exported dynamic symbol
+    /// extraction to keep batch import scans fast and low-memory.
+    pub include_exports: bool,
 }
 
 impl Default for AnalyzeOptions {
     fn default() -> Self {
         Self {
             include_attributed_symbols: true,
+            include_exports: true,
         }
     }
 }
@@ -726,6 +914,9 @@ fn analyze_source_with_options<S: ElfSource>(
     let mut dynamic_info = DynamicInfo::default();
     let mut requirements = Vec::new();
     let mut idx_to_req = VerIndexMap::default();
+    let mut verdefs = Vec::new();
+    let mut idx_to_verdef = VerIndexMap::default();
+    let mut exported_symbols = Vec::new();
     let mut dynsym_count = 0usize;
     let mut stack_canary = false;
     let mut fortified_symbols = Vec::new();
@@ -760,6 +951,26 @@ fn analyze_source_with_options<S: ElfSource>(
             )?;
         }
 
+        if options.include_exports {
+            if let Some(verdef_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERDEF) {
+                let verdef_bytes = read_section(source, verdef_shdr, "SHT_GNU_VERDEF")?;
+                let strtab = read_linked_strtab(
+                    source,
+                    &sections,
+                    verdef_shdr.sh_link,
+                    "SHT_GNU_VERDEF",
+                    &mut strtab_cache,
+                )?;
+                parse_verdef_section(
+                    &verdef_bytes,
+                    strtab,
+                    endian,
+                    &mut verdefs,
+                    &mut idx_to_verdef,
+                )?;
+            }
+        }
+
         if let Some(dynsym_shdr) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) {
             let dynsym_bytes = read_section(source, dynsym_shdr, "SHT_DYNSYM")?;
             let stride = checked_sym_stride(dynsym_shdr.sh_entsize, "SHT_DYNSYM")?;
@@ -799,7 +1010,10 @@ fn analyze_source_with_options<S: ElfSource>(
                 endian,
                 &idx_to_req,
                 &mut requirements,
-                options.include_attributed_symbols,
+                &idx_to_verdef,
+                &verdefs,
+                &mut exported_symbols,
+                options,
             )?;
             stack_canary = found_canary;
             fortified_symbols = found_fortified;
@@ -809,6 +1023,8 @@ fn analyze_source_with_options<S: ElfSource>(
         let fallback = parse_pt_dynamic_fallback(source, &phdrs.loads, dyn_seg, endian, options)?;
         dynamic_info = fallback.dynamic_info;
         requirements = fallback.requirements;
+        verdefs = fallback.verdefs;
+        exported_symbols = fallback.exported_symbols;
         dynsym_count = fallback.dynsym_count;
         stack_canary = fallback.stack_canary;
         fortified_symbols = fallback.fortified_symbols;
@@ -831,6 +1047,26 @@ fn analyze_source_with_options<S: ElfSource>(
             )?;
         }
 
+        if options.include_exports {
+            if let Some(verdef_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERDEF) {
+                let verdef_bytes = read_section(source, verdef_shdr, "SHT_GNU_VERDEF")?;
+                let strtab = read_linked_strtab(
+                    source,
+                    &sections,
+                    verdef_shdr.sh_link,
+                    "SHT_GNU_VERDEF",
+                    &mut strtab_cache,
+                )?;
+                parse_verdef_section(
+                    &verdef_bytes,
+                    strtab,
+                    endian,
+                    &mut verdefs,
+                    &mut idx_to_verdef,
+                )?;
+            }
+        }
+
         if let Some(dynsym_shdr) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) {
             let dynsym_bytes = read_section(source, dynsym_shdr, "SHT_DYNSYM")?;
             let stride = checked_sym_stride(dynsym_shdr.sh_entsize, "SHT_DYNSYM")?;
@@ -870,7 +1106,10 @@ fn analyze_source_with_options<S: ElfSource>(
                 endian,
                 &idx_to_req,
                 &mut requirements,
-                options.include_attributed_symbols,
+                &idx_to_verdef,
+                &verdefs,
+                &mut exported_symbols,
+                options,
             )?;
             stack_canary = found_canary;
             fortified_symbols = found_fortified;
@@ -984,6 +1223,9 @@ fn analyze_source_with_options<S: ElfSource>(
     }
     abi_tags.sort_unstable();
     abi_tags.dedup();
+    verdefs.sort_unstable();
+    exported_symbols.sort_unstable();
+    exported_symbols.dedup();
 
     Ok(BinaryAnalysis {
         elf_type: format_elf_type(e_type),
@@ -1006,6 +1248,8 @@ fn analyze_source_with_options<S: ElfSource>(
         requirements,
         max_versions,
         abi_tags,
+        verdefs,
+        exported_symbols,
     })
 }
 
@@ -1055,16 +1299,105 @@ fn scan_and_attribute_dynsym(
     endian: Endianness,
     idx_to_req: &VerIndexMap,
     requirements: &mut [VersionRequirement],
-    include_attributed_symbols: bool,
+    idx_to_verdef: &VerIndexMap,
+    verdefs: &[VersionDefinition],
+    exported_symbols: &mut Vec<ExportedSymbol>,
+    options: AnalyzeOptions,
 ) -> Result<(bool, Vec<String>)> {
     let mut has_canary = false;
     let mut fortified = Vec::new();
+    let include_attributed_symbols = options.include_attributed_symbols;
+    let include_exports = options.include_exports;
+
     for i in 1..sym_count {
         let sym_off = i * stride;
         let st_shndx = endian.read_u16(dynsym_bytes, sym_off + 6).ok_or_else(|| {
             BincompatError::CorruptSection("truncated Elf64_Sym.st_shndx".to_string())
         })?;
         if st_shndx != SHN_UNDEF {
+            if !include_exports {
+                continue;
+            }
+            let st_info = dynsym_bytes[sym_off + 4];
+            let bind_raw = st_info >> 4;
+            let binding = match bind_raw {
+                STB_GLOBAL => SymbolBinding::Global,
+                STB_WEAK => SymbolBinding::Weak,
+                STB_GNU_UNIQUE => SymbolBinding::Unique,
+                _ => continue,
+            };
+            let vis_raw = dynsym_bytes[sym_off + 5] & 0x03;
+            let visibility = match vis_raw {
+                STV_DEFAULT => SymbolVisibility::Default,
+                STV_PROTECTED => SymbolVisibility::Protected,
+                _ => continue,
+            };
+            let st_name = endian.read_u32(dynsym_bytes, sym_off).ok_or_else(|| {
+                BincompatError::CorruptSection("truncated Elf64_Sym.st_name".to_string())
+            })?;
+            if st_name == 0 {
+                continue;
+            }
+            let name_bytes = read_cstr_bytes(strtab, u64::from(st_name), "Elf64_Sym.st_name")?;
+            if name_bytes.is_empty() {
+                continue;
+            }
+
+            let (version, is_default_version) = if let Some(vs) = versym_bytes {
+                let raw_vs = endian.read_u16(vs, i * 2).ok_or_else(|| {
+                    BincompatError::CorruptSection("truncated SHT_GNU_VERSYM entry".to_string())
+                })?;
+                let ver_index = raw_vs & VERSYM_VERSION_MASK;
+                if ver_index == 0 {
+                    // VER_NDX_LOCAL: symbol is hidden by version script (not exported).
+                    continue;
+                }
+                if ver_index == 1 {
+                    (None, true)
+                } else if let Some(def_pos) = idx_to_verdef.get(ver_index) {
+                    let def = &verdefs[def_pos];
+                    if def.is_base {
+                        (None, true)
+                    } else {
+                        let is_default = (raw_vs & VERSYM_HIDDEN_MASK) == 0;
+                        (Some(def.name.clone()), is_default)
+                    }
+                } else {
+                    (None, true)
+                }
+            } else {
+                (None, true)
+            };
+
+            let st_value = endian.read_u64(dynsym_bytes, sym_off + 8).ok_or_else(|| {
+                BincompatError::CorruptSection("truncated Elf64_Sym.st_value".to_string())
+            })?;
+            let st_size = endian.read_u64(dynsym_bytes, sym_off + 16).ok_or_else(|| {
+                BincompatError::CorruptSection("truncated Elf64_Sym.st_size".to_string())
+            })?;
+
+            // Skip GNU linker-synthesized SHN_ABS version marker symbols (e.g. `ZLIB_1.2.0`).
+            if st_shndx == SHN_ABS
+                && st_value == 0
+                && st_size == 0
+                && version
+                    .as_deref()
+                    .map(|v| v.as_bytes() == name_bytes)
+                    .unwrap_or(false)
+            {
+                continue;
+            }
+
+            let sym_type = SymbolType::from_raw(st_info & 0x0f);
+            exported_symbols.push(ExportedSymbol {
+                name: bytes_to_string(name_bytes),
+                version,
+                is_default_version,
+                binding,
+                sym_type,
+                visibility,
+                size: st_size,
+            });
             continue;
         }
         let st_name = endian.read_u32(dynsym_bytes, sym_off).ok_or_else(|| {
@@ -1624,6 +1957,8 @@ fn parse_dynamic_section(
 struct PtDynamicFallback {
     dynamic_info: DynamicInfo,
     requirements: Vec<VersionRequirement>,
+    verdefs: Vec<VersionDefinition>,
+    exported_symbols: Vec<ExportedSymbol>,
     dynsym_count: usize,
     stack_canary: bool,
     fortified_symbols: Vec<String>,
@@ -1675,6 +2010,8 @@ fn scan_dynamic_table_pointers(
             DT_SYMENT => ptrs.syment = Some(d_val),
             DT_GNU_HASH => ptrs.gnu_hash = Some(d_val),
             DT_VERSYM => ptrs.versym = Some(d_val),
+            DT_VERDEF => ptrs.verdef = Some(d_val),
+            DT_VERDEFNUM => ptrs.verdefnum = Some(d_val),
             DT_VERNEED => ptrs.verneed = Some(d_val),
             DT_VERNEEDNUM => ptrs.verneednum = Some(d_val),
             _ => {}
@@ -1753,6 +2090,32 @@ fn parse_pt_dynamic_fallback<S: ElfSource>(
         }
     }
 
+    let mut verdefs = Vec::new();
+    let mut idx_to_verdef = VerIndexMap::default();
+    if options.include_exports {
+        if let (Some(vd_vaddr), Some(vd_num)) = (ptrs.verdef, ptrs.verdefnum) {
+            if vd_num > 0 {
+                let (vd_off, vd_avail) = vaddr_to_file_offset(loads, vd_vaddr, source.len())
+                    .ok_or_else(|| {
+                        BincompatError::CorruptVerdef(format!(
+                            "DT_VERDEF vaddr 0x{vd_vaddr:x} is not mapped by any PT_LOAD segment"
+                        ))
+                    })?;
+                parse_verdef_from_source(
+                    source,
+                    vd_off,
+                    vd_avail,
+                    vd_num,
+                    &strtab_bytes,
+                    endian,
+                    &mut verdefs,
+                    &mut idx_to_verdef,
+                )?;
+            }
+        }
+    }
+
+    let mut exported_symbols = Vec::new();
     let mut dynsym_count = 0usize;
     let mut stack_canary = false;
     let mut fortified_symbols = Vec::new();
@@ -1834,7 +2197,10 @@ fn parse_pt_dynamic_fallback<S: ElfSource>(
                 endian,
                 &idx_to_req,
                 &mut requirements,
-                options.include_attributed_symbols,
+                &idx_to_verdef,
+                &verdefs,
+                &mut exported_symbols,
+                options,
             )?;
             stack_canary = found_canary;
             fortified_symbols = found_fortified;
@@ -1844,6 +2210,8 @@ fn parse_pt_dynamic_fallback<S: ElfSource>(
     Ok(PtDynamicFallback {
         dynamic_info,
         requirements,
+        verdefs,
+        exported_symbols,
         dynsym_count,
         stack_canary,
         fortified_symbols,
@@ -2224,6 +2592,266 @@ fn parse_verneed_section(
         }
         vn_off = vn_off.checked_add(vn_next as usize).ok_or_else(|| {
             BincompatError::CorruptVerneed("Elf64_Verneed.vn_next overflow".to_string())
+        })?;
+    }
+
+    Ok(())
+}
+
+#[allow(clippy::too_many_arguments)]
+fn parse_verdef_from_source<S: ElfSource>(
+    source: &S,
+    base_off: u64,
+    avail: u64,
+    verdef_num: u64,
+    strtab: &[u8],
+    endian: Endianness,
+    verdefs: &mut Vec<VersionDefinition>,
+    idx_to_verdef: &mut VerIndexMap,
+) -> Result<()> {
+    let max_entries = avail / (ELF64_VERDEF_SIZE as u64);
+    if verdef_num > max_entries {
+        return Err(BincompatError::CorruptVerdef(format!(
+            "DT_VERDEFNUM {verdef_num} exceeds PT_LOAD capacity ({max_entries})"
+        )));
+    }
+
+    let mut visited_verdef = SmallVisited::new();
+    let mut visited_aux = SmallVisited::new();
+    let mut vd_rel = 0u64;
+
+    for vd_idx in 0..verdef_num {
+        if !visited_verdef.insert(vd_rel) {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "cycle detected in Elf64_Verdef chain at offset {vd_rel}"
+            )));
+        }
+        let vd_end = vd_rel
+            .checked_add(ELF64_VERDEF_SIZE as u64)
+            .ok_or_else(|| {
+                BincompatError::CorruptVerdef("Elf64_Verdef offset overflow".to_string())
+            })?;
+        if vd_end > avail {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "Elf64_Verdef at offset {vd_rel} exceeds PT_LOAD bounds ({avail})"
+            )));
+        }
+
+        let vd_buf = source.read_range(base_off + vd_rel, ELF64_VERDEF_SIZE)?;
+        let vd_version = endian.read_u16(&vd_buf, 0).unwrap();
+        let vd_flags = endian.read_u16(&vd_buf, 2).unwrap();
+        let vd_ndx = endian.read_u16(&vd_buf, 4).unwrap();
+        let vd_cnt = endian.read_u16(&vd_buf, 6).unwrap();
+        let vd_hash = endian.read_u32(&vd_buf, 8).unwrap();
+        let vd_aux = endian.read_u32(&vd_buf, 12).unwrap();
+        let vd_next = endian.read_u32(&vd_buf, 16).unwrap();
+
+        if vd_version != 1 {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "unsupported Elf64_Verdef version {vd_version} at offset {vd_rel}"
+            )));
+        }
+        if vd_cnt == 0 {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "Elf64_Verdef at offset {vd_rel} has vd_cnt == 0"
+            )));
+        }
+
+        let mut aux_rel = vd_rel.checked_add(u64::from(vd_aux)).ok_or_else(|| {
+            BincompatError::CorruptVerdef("Elf64_Verdef.vd_aux overflow".to_string())
+        })?;
+        let mut name = String::new();
+        let mut parents = Vec::with_capacity(usize::from(vd_cnt.saturating_sub(1)));
+
+        for aux_idx in 0..vd_cnt {
+            if !visited_aux.insert(aux_rel) {
+                return Err(BincompatError::CorruptVerdef(format!(
+                    "cycle detected in Elf64_Verdaux chain at offset {aux_rel}"
+                )));
+            }
+            let aux_end = aux_rel
+                .checked_add(ELF64_VERDAUX_SIZE as u64)
+                .ok_or_else(|| {
+                    BincompatError::CorruptVerdef("Elf64_Verdaux offset overflow".to_string())
+                })?;
+            if aux_end > avail {
+                return Err(BincompatError::CorruptVerdef(format!(
+                    "Elf64_Verdaux at offset {aux_rel} exceeds PT_LOAD bounds ({avail})"
+                )));
+            }
+
+            let aux_buf = source.read_range(base_off + aux_rel, ELF64_VERDAUX_SIZE)?;
+            let vda_name = endian.read_u32(&aux_buf, 0).unwrap();
+            let vda_next = endian.read_u32(&aux_buf, 4).unwrap();
+            let aux_str = read_cstr(strtab, u64::from(vda_name), "Elf64_Verdaux.vda_name")?;
+            if aux_idx == 0 {
+                name = aux_str;
+            } else {
+                parents.push(aux_str);
+            }
+
+            if aux_idx + 1 < vd_cnt {
+                if vda_next == 0 {
+                    return Err(BincompatError::CorruptVerdef(format!(
+                        "Elf64_Verdaux terminated early at entry {} of {}",
+                        aux_idx + 1,
+                        vd_cnt
+                    )));
+                }
+                aux_rel = aux_rel.checked_add(u64::from(vda_next)).ok_or_else(|| {
+                    BincompatError::CorruptVerdef("Elf64_Verdaux.vda_next overflow".to_string())
+                })?;
+            }
+        }
+
+        let version_index = vd_ndx & VERSYM_VERSION_MASK;
+        let pos = verdefs.len();
+        verdefs.push(VersionDefinition {
+            index: version_index,
+            name,
+            parents,
+            is_base: (vd_flags & VER_FLG_BASE) != 0,
+            is_weak: (vd_flags & VER_FLG_WEAK) != 0,
+            hash: vd_hash,
+        });
+        if version_index >= 1 && idx_to_verdef.insert(version_index, pos).is_some() {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "duplicate Elf64_Verdef vd_ndx {version_index} at offset {vd_rel}"
+            )));
+        }
+
+        if vd_idx + 1 < verdef_num {
+            if vd_next == 0 {
+                return Err(BincompatError::CorruptVerdef(format!(
+                    "Elf64_Verdef terminated early at entry {} of {verdef_num}",
+                    vd_idx + 1
+                )));
+            }
+            vd_rel = vd_rel.checked_add(u64::from(vd_next)).ok_or_else(|| {
+                BincompatError::CorruptVerdef("Elf64_Verdef.vd_next overflow".to_string())
+            })?;
+        }
+    }
+
+    Ok(())
+}
+
+fn parse_verdef_section(
+    verdef_bytes: &[u8],
+    strtab: &[u8],
+    endian: Endianness,
+    verdefs: &mut Vec<VersionDefinition>,
+    idx_to_verdef: &mut VerIndexMap,
+) -> Result<()> {
+    if verdef_bytes.is_empty() {
+        return Ok(());
+    }
+
+    let mut visited_verdef = SmallVisited::new();
+    let mut visited_aux = SmallVisited::new();
+    let mut vd_off = 0usize;
+
+    loop {
+        if !visited_verdef.insert(vd_off as u64) {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "cycle detected in Elf64_Verdef chain at offset {vd_off}"
+            )));
+        }
+        let vd_end = vd_off.checked_add(ELF64_VERDEF_SIZE).ok_or_else(|| {
+            BincompatError::CorruptVerdef("Elf64_Verdef offset overflow".to_string())
+        })?;
+        if vd_end > verdef_bytes.len() {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "Elf64_Verdef at offset {vd_off} exceeds section size {}",
+                verdef_bytes.len()
+            )));
+        }
+
+        let vd_version = endian.read_u16(verdef_bytes, vd_off).unwrap();
+        let vd_flags = endian.read_u16(verdef_bytes, vd_off + 2).unwrap();
+        let vd_ndx = endian.read_u16(verdef_bytes, vd_off + 4).unwrap();
+        let vd_cnt = endian.read_u16(verdef_bytes, vd_off + 6).unwrap();
+        let vd_hash = endian.read_u32(verdef_bytes, vd_off + 8).unwrap();
+        let vd_aux = endian.read_u32(verdef_bytes, vd_off + 12).unwrap();
+        let vd_next = endian.read_u32(verdef_bytes, vd_off + 16).unwrap();
+
+        if vd_version != 1 {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "unsupported Elf64_Verdef version {vd_version} at offset {vd_off}"
+            )));
+        }
+        if vd_cnt == 0 {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "Elf64_Verdef at offset {vd_off} has vd_cnt == 0"
+            )));
+        }
+
+        let mut aux_off = vd_off.checked_add(vd_aux as usize).ok_or_else(|| {
+            BincompatError::CorruptVerdef("Elf64_Verdef.vd_aux overflow".to_string())
+        })?;
+        let mut name = String::new();
+        let mut parents = Vec::with_capacity(usize::from(vd_cnt.saturating_sub(1)));
+
+        for aux_idx in 0..vd_cnt {
+            if !visited_aux.insert(aux_off as u64) {
+                return Err(BincompatError::CorruptVerdef(format!(
+                    "cycle detected in Elf64_Verdaux chain at offset {aux_off}"
+                )));
+            }
+            let aux_end = aux_off.checked_add(ELF64_VERDAUX_SIZE).ok_or_else(|| {
+                BincompatError::CorruptVerdef("Elf64_Verdaux offset overflow".to_string())
+            })?;
+            if aux_end > verdef_bytes.len() {
+                return Err(BincompatError::CorruptVerdef(format!(
+                    "Elf64_Verdaux at offset {aux_off} exceeds section size {}",
+                    verdef_bytes.len()
+                )));
+            }
+
+            let vda_name = endian.read_u32(verdef_bytes, aux_off).unwrap();
+            let vda_next = endian.read_u32(verdef_bytes, aux_off + 4).unwrap();
+            let aux_str = read_cstr(strtab, u64::from(vda_name), "Elf64_Verdaux.vda_name")?;
+            if aux_idx == 0 {
+                name = aux_str;
+            } else {
+                parents.push(aux_str);
+            }
+
+            if aux_idx + 1 < vd_cnt {
+                if vda_next == 0 {
+                    return Err(BincompatError::CorruptVerdef(format!(
+                        "Elf64_Verdaux terminated early at entry {} of {}",
+                        aux_idx + 1,
+                        vd_cnt
+                    )));
+                }
+                aux_off = aux_off.checked_add(vda_next as usize).ok_or_else(|| {
+                    BincompatError::CorruptVerdef("Elf64_Verdaux.vda_next overflow".to_string())
+                })?;
+            }
+        }
+
+        let version_index = vd_ndx & VERSYM_VERSION_MASK;
+        let pos = verdefs.len();
+        verdefs.push(VersionDefinition {
+            index: version_index,
+            name,
+            parents,
+            is_base: (vd_flags & VER_FLG_BASE) != 0,
+            is_weak: (vd_flags & VER_FLG_WEAK) != 0,
+            hash: vd_hash,
+        });
+        if version_index >= 1 && idx_to_verdef.insert(version_index, pos).is_some() {
+            return Err(BincompatError::CorruptVerdef(format!(
+                "duplicate Elf64_Verdef vd_ndx {version_index} at offset {vd_off}"
+            )));
+        }
+
+        if vd_next == 0 {
+            break;
+        }
+        vd_off = vd_off.checked_add(vd_next as usize).ok_or_else(|| {
+            BincompatError::CorruptVerdef("Elf64_Verdef.vd_next overflow".to_string())
         })?;
     }
 
