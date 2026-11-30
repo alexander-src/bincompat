@@ -1,4 +1,7 @@
 use std::fmt::Write;
+use std::io::Write as IoWrite;
+use std::sync::OnceLock;
+use std::thread;
 
 use crate::diff::{BatchDiffReport, BinaryDiff, DiffImprovements, DiffRegression};
 use crate::distro::{evaluate_distro_matrix, DistroCompatibility, DISTRO_BASELINES};
@@ -208,6 +211,57 @@ pub fn render_batch_scan_with_report_options(
             render_batch_scan_sarif(entries, options.skipped_non_elf, options.excluded)
         }
         OutputFormat::Github => render_batch_scan_github(entries),
+    }
+}
+
+/// Streams batch `bincompat scan` output directly to `writer`, avoiding large
+/// intermediate report allocations on multi-thousand binary JSON scans.
+pub fn write_batch_scan_with_report_options<W: IoWrite + ?Sized>(
+    writer: &mut W,
+    format: OutputFormat,
+    entries: &[BatchScanEntry],
+    options: BatchReportOptions,
+) -> std::io::Result<()> {
+    match format {
+        OutputFormat::Json => {
+            write_batch_scan_json(writer, entries, options.skipped_non_elf, options.excluded)
+        }
+        _ => {
+            let rendered = render_batch_scan_with_report_options(format, entries, options);
+            writer.write_all(rendered.as_bytes())
+        }
+    }
+}
+
+/// Streams batch `bincompat check` output directly to `writer`, avoiding large
+/// intermediate report allocations on multi-thousand binary JSON checks.
+pub fn write_batch_check_with_report_options<W: IoWrite + ?Sized>(
+    writer: &mut W,
+    format: OutputFormat,
+    entries: &[BatchCheckEntry],
+    policy: &Policy,
+    options: BatchReportOptions,
+) -> std::io::Result<()> {
+    match format {
+        OutputFormat::Json => {
+            let symbol_limit = if options.all_symbols {
+                usize::MAX
+            } else {
+                SAMPLE_SYMBOL_LIMIT
+            };
+            write_batch_check_json(
+                writer,
+                entries,
+                policy,
+                options.skipped_non_elf,
+                options.excluded,
+                symbol_limit,
+            )
+        }
+        _ => {
+            let rendered = render_batch_check_with_report_options(format, entries, policy, options);
+            writer.write_all(rendered.as_bytes())
+        }
     }
 }
 
@@ -1413,6 +1467,28 @@ fn push_json_diff_improvements(out: &mut String, indent: usize, imp: &DiffImprov
     let _ = writeln!(out, "{pad}}}");
 }
 
+fn distro_json_prefixes() -> &'static [String] {
+    static PREFIXES: OnceLock<Vec<String>> = OnceLock::new();
+    PREFIXES.get_or_init(|| {
+        DISTRO_BASELINES
+            .iter()
+            .map(|b| {
+                let mut s = String::with_capacity(128);
+                s.push_str("{\"id\": ");
+                push_json_str(&mut s, b.id);
+                s.push_str(", \"name\": ");
+                push_json_str(&mut s, b.display_name);
+                s.push_str(", \"glibc\": ");
+                push_json_str(&mut s, b.glibc);
+                s.push_str(", \"glibcxx\": ");
+                push_json_str(&mut s, b.glibcxx);
+                s.push_str(", \"compatible\": ");
+                s
+            })
+            .collect()
+    })
+}
+
 fn push_json_analysis_fields(
     out: &mut String,
     indent: usize,
@@ -1420,7 +1496,6 @@ fn push_json_analysis_fields(
     matrix: &[DistroCompatibility],
     trailing_comma: bool,
 ) {
-    let pad = " ".repeat(indent);
     push_json_kv_str(out, indent, "elf_type", &analysis.elf_type, true);
     push_json_kv_str(out, indent, "machine", &analysis.machine, true);
     push_json_kv_str(
@@ -1430,9 +1505,18 @@ fn push_json_analysis_fields(
         endian_label(analysis.endianness),
         true,
     );
-    let _ = writeln!(out, "{pad}\"is_dynamic\": {},", analysis.is_dynamic);
-    let _ = writeln!(out, "{pad}\"has_dt_relr\": {},", analysis.has_dt_relr);
-    let _ = writeln!(out, "{pad}\"has_textrel\": {},", analysis.has_textrel);
+    push_indent(out, indent);
+    out.push_str("\"is_dynamic\": ");
+    push_json_bool(out, analysis.is_dynamic);
+    out.push_str(",\n");
+    push_indent(out, indent);
+    out.push_str("\"has_dt_relr\": ");
+    push_json_bool(out, analysis.has_dt_relr);
+    out.push_str(",\n");
+    push_indent(out, indent);
+    out.push_str("\"has_textrel\": ");
+    push_json_bool(out, analysis.has_textrel);
+    out.push_str(",\n");
     push_json_kv_opt_str(
         out,
         indent,
@@ -1445,19 +1529,21 @@ fn push_json_analysis_fields(
     push_json_kv_opt_str(out, indent, "runpath", analysis.runpath.as_deref(), true);
     push_json_str_array_field(out, indent, "needed", &analysis.needed, true);
 
-    let _ = writeln!(
-        out,
-        "{pad}\"hardening\": {{\"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}}},",
-        json_str(analysis.hardening.pie.as_str()),
-        json_str(analysis.hardening.relro.as_str()),
-        json_str(analysis.hardening.nx.as_str()),
-        analysis.hardening.stack_canary
-    );
-    let _ = writeln!(
-        out,
-        "{pad}\"has_fortify_symbols\": {},",
-        analysis.has_fortify_symbols()
-    );
+    push_indent(out, indent);
+    out.push_str("\"hardening\": {\"pie\": ");
+    push_json_str(out, analysis.hardening.pie.as_str());
+    out.push_str(", \"relro\": ");
+    push_json_str(out, analysis.hardening.relro.as_str());
+    out.push_str(", \"nx\": ");
+    push_json_str(out, analysis.hardening.nx.as_str());
+    out.push_str(", \"stack_canary\": ");
+    push_json_bool(out, analysis.hardening.stack_canary);
+    out.push_str("},\n");
+
+    push_indent(out, indent);
+    out.push_str("\"has_fortify_symbols\": ");
+    push_json_bool(out, analysis.has_fortify_symbols());
+    out.push_str(",\n");
     push_json_str_array_field(
         out,
         indent,
@@ -1465,102 +1551,144 @@ fn push_json_analysis_fields(
         &analysis.fortified_symbols,
         true,
     );
-    let isa_needed_json = analysis
-        .gnu_properties
-        .x86_isa_needed
-        .map_or_else(|| "null".to_string(), |v| v.to_string());
-    let isa_level_json = analysis
-        .gnu_properties
-        .x86_isa_level()
-        .map_or_else(|| "null".to_string(), |lvl| lvl.to_string());
-    let _ = writeln!(
-        out,
-        "{pad}\"gnu_properties\": {{\"cet_ibt\": {}, \"cet_shstk\": {}, \"aarch64_bti\": {}, \"aarch64_pac\": {}, \"x86_isa_needed\": {isa_needed_json}, \"x86_isa_level\": {isa_level_json}}},",
-        analysis.gnu_properties.cet_ibt,
-        analysis.gnu_properties.cet_shstk,
-        analysis.gnu_properties.aarch64_bti,
-        analysis.gnu_properties.aarch64_pac,
-    );
 
-    let _ = write!(out, "{pad}\"max_versions\": {{");
+    push_indent(out, indent);
+    out.push_str("\"gnu_properties\": {\"cet_ibt\": ");
+    push_json_bool(out, analysis.gnu_properties.cet_ibt);
+    out.push_str(", \"cet_shstk\": ");
+    push_json_bool(out, analysis.gnu_properties.cet_shstk);
+    out.push_str(", \"aarch64_bti\": ");
+    push_json_bool(out, analysis.gnu_properties.aarch64_bti);
+    out.push_str(", \"aarch64_pac\": ");
+    push_json_bool(out, analysis.gnu_properties.aarch64_pac);
+    out.push_str(", \"x86_isa_needed\": ");
+    match analysis.gnu_properties.x86_isa_needed {
+        Some(v) => {
+            let _ = write!(out, "{v}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str(", \"x86_isa_level\": ");
+    match analysis.gnu_properties.x86_isa_level() {
+        Some(lvl) => {
+            let _ = write!(out, "{lvl}");
+        }
+        None => out.push_str("null"),
+    }
+    out.push_str("},\n");
+
+    push_indent(out, indent);
+    out.push_str("\"max_versions\": {");
     for (i, (fam, ver)) in analysis.max_versions.iter().enumerate() {
         if i > 0 {
             out.push_str(", ");
         }
-        let _ = write!(out, "{}: {}", json_str(fam), json_str(&ver.to_string()));
+        push_json_str(out, fam);
+        out.push_str(": \"");
+        let _ = write!(out, "{ver}");
+        out.push('"');
     }
     out.push_str("},\n");
 
-    let _ = write!(out, "{pad}\"abi_tags\": [");
+    push_indent(out, indent);
+    out.push_str("\"abi_tags\": [");
     if analysis.abi_tags.is_empty() {
         out.push_str("],\n");
     } else {
         out.push('\n');
         for (i, tag) in analysis.abi_tags.iter().enumerate() {
-            let comma = if i + 1 < analysis.abi_tags.len() {
-                ","
-            } else {
-                ""
-            };
-            let _ = writeln!(
-                out,
-                "{pad}  {{\"library\": {}, \"tag\": {}, \"symbol_count\": {}}}{comma}",
-                json_str(&tag.library),
-                json_str(&tag.tag),
-                tag.symbol_count
-            );
+            push_indent(out, indent + 2);
+            out.push_str("{\"library\": ");
+            push_json_str(out, &tag.library);
+            out.push_str(", \"tag\": ");
+            push_json_str(out, &tag.tag);
+            out.push_str(", \"symbol_count\": ");
+            let _ = write!(out, "{}", tag.symbol_count);
+            out.push('}');
+            if i + 1 < analysis.abi_tags.len() {
+                out.push(',');
+            }
+            out.push('\n');
         }
-        let _ = writeln!(out, "{pad}],");
+        push_indent(out, indent);
+        out.push_str("],\n");
     }
 
-    let _ = write!(out, "{pad}\"requirements\": [");
+    push_indent(out, indent);
+    out.push_str("\"requirements\": [");
     if analysis.requirements.is_empty() {
         out.push_str("],\n");
     } else {
         out.push('\n');
         for (i, req) in analysis.requirements.iter().enumerate() {
-            let comma = if i + 1 < analysis.requirements.len() {
-                ","
-            } else {
-                ""
-            };
-            let _ = write!(
-                out,
-                "{pad}  {{\"library\": {}, \"raw_tag\": {}, \"symbols\": [",
-                json_str(&req.library),
-                json_str(&req.raw_tag)
-            );
+            push_indent(out, indent + 2);
+            out.push_str("{\"library\": ");
+            push_json_str(out, &req.library);
+            out.push_str(", \"raw_tag\": ");
+            push_json_str(out, &req.raw_tag);
+            out.push_str(", \"symbols\": [");
             push_json_symbols_inline(out, &req.symbols);
-            let _ = writeln!(out, "]}}{comma}");
+            out.push_str("]}");
+            if i + 1 < analysis.requirements.len() {
+                out.push(',');
+            }
+            out.push('\n');
         }
-        let _ = writeln!(out, "{pad}],");
+        push_indent(out, indent);
+        out.push_str("],\n");
     }
 
-    let _ = write!(out, "{pad}\"distro_compatibility\": [");
+    push_indent(out, indent);
+    out.push_str("\"distro_compatibility\": [");
     if matrix.is_empty() {
-        let _ = writeln!(out, "]{}", if trailing_comma { "," } else { "" });
+        out.push(']');
+        if trailing_comma {
+            out.push(',');
+        }
+        out.push('\n');
     } else {
+        let prefixes = distro_json_prefixes();
         out.push('\n');
         for (i, entry) in matrix.iter().enumerate() {
-            let comma = if i + 1 < matrix.len() { "," } else { "" };
-            let reasons_json = entry
-                .reasons
-                .iter()
-                .map(|r| json_str(r))
-                .collect::<Vec<_>>()
-                .join(", ");
-            let _ = writeln!(
-                out,
-                "{pad}  {{\"id\": {}, \"name\": {}, \"glibc\": {}, \"glibcxx\": {}, \"compatible\": {}, \"reasons\": [{}]}}{comma}",
-                json_str(entry.baseline.id),
-                json_str(entry.baseline.display_name),
-                json_str(entry.baseline.glibc),
-                json_str(entry.baseline.glibcxx),
-                entry.compatible,
-                reasons_json
-            );
+            push_indent(out, indent + 2);
+            if let Some(prefix) = prefixes.get(i).filter(|_| {
+                DISTRO_BASELINES
+                    .get(i)
+                    .map(|b| b.id == entry.baseline.id)
+                    .unwrap_or(false)
+            }) {
+                out.push_str(prefix);
+            } else {
+                out.push_str("{\"id\": ");
+                push_json_str(out, entry.baseline.id);
+                out.push_str(", \"name\": ");
+                push_json_str(out, entry.baseline.display_name);
+                out.push_str(", \"glibc\": ");
+                push_json_str(out, entry.baseline.glibc);
+                out.push_str(", \"glibcxx\": ");
+                push_json_str(out, entry.baseline.glibcxx);
+                out.push_str(", \"compatible\": ");
+            }
+            push_json_bool(out, entry.compatible);
+            out.push_str(", \"reasons\": [");
+            for (ri, reason) in entry.reasons.iter().enumerate() {
+                if ri > 0 {
+                    out.push_str(", ");
+                }
+                push_json_str(out, reason);
+            }
+            out.push_str("]}");
+            if i + 1 < matrix.len() {
+                out.push(',');
+            }
+            out.push('\n');
         }
-        let _ = writeln!(out, "{pad}]{}", if trailing_comma { "," } else { "" });
+        push_indent(out, indent);
+        out.push(']');
+        if trailing_comma {
+            out.push(',');
+        }
+        out.push('\n');
     }
 }
 
@@ -1855,13 +1983,13 @@ fn push_json_symbols_inline(out: &mut String, symbols: &[AttributedSymbol]) {
         if i > 0 {
             out.push_str(", ");
         }
-        let _ = write!(
-            out,
-            "{{\"name\": {}, \"weak\": {}, \"hidden\": {}}}",
-            json_str(&sym.name),
-            sym.is_weak,
-            sym.is_hidden
-        );
+        out.push_str("{\"name\": ");
+        push_json_str(out, &sym.name);
+        out.push_str(", \"weak\": ");
+        push_json_bool(out, sym.is_weak);
+        out.push_str(", \"hidden\": ");
+        push_json_bool(out, sym.is_hidden);
+        out.push('}');
     }
 }
 
@@ -2268,36 +2396,56 @@ fn render_diff_github(baseline_label: &str, candidate_label: &str, diff: &Binary
     out
 }
 
-fn max_versions_short(analysis: &BinaryAnalysis) -> String {
+fn push_max_versions_short(out: &mut String, analysis: &BinaryAnalysis) {
     if analysis.max_versions.is_empty() {
-        "(none)".to_string()
+        out.push_str("(none)");
     } else {
-        analysis
-            .max_versions
-            .iter()
-            .map(|(k, v)| format!("{k}_{v}"))
-            .collect::<Vec<_>>()
-            .join(", ")
+        for (i, (k, v)) in analysis.max_versions.iter().enumerate() {
+            if i > 0 {
+                out.push_str(", ");
+            }
+            out.push_str(k);
+            out.push('_');
+            let _ = write!(out, "{v}");
+        }
+    }
+}
+
+fn max_versions_short(analysis: &BinaryAnalysis) -> String {
+    let mut out = String::with_capacity(if analysis.max_versions.is_empty() {
+        6
+    } else {
+        analysis.max_versions.len() * 14
+    });
+    push_max_versions_short(&mut out, analysis);
+    out
+}
+
+fn push_hardening_short(out: &mut String, analysis: &BinaryAnalysis) {
+    out.push_str("PIE=");
+    out.push_str(analysis.hardening.pie.as_str());
+    out.push_str(", RELRO=");
+    out.push_str(analysis.hardening.relro.as_str());
+    out.push_str(", NX=");
+    out.push_str(analysis.hardening.nx.as_str());
+    out.push_str(", canary=");
+    out.push_str(canary_label(analysis.hardening.stack_canary));
+    if analysis.has_fortify_symbols() {
+        out.push_str(", fortify=present");
+    }
+    if analysis.has_textrel {
+        out.push_str(", textrel=present");
+    }
+    if let Some(gnu_props) = gnu_properties_label(&analysis.gnu_properties) {
+        out.push_str(", ");
+        out.push_str(&gnu_props);
     }
 }
 
 fn hardening_short(analysis: &BinaryAnalysis) -> String {
-    let mut parts = vec![
-        format!("PIE={}", analysis.hardening.pie.as_str()),
-        format!("RELRO={}", analysis.hardening.relro.as_str()),
-        format!("NX={}", analysis.hardening.nx.as_str()),
-        format!("canary={}", canary_label(analysis.hardening.stack_canary)),
-    ];
-    if analysis.has_fortify_symbols() {
-        parts.push("fortify=present".to_string());
-    }
-    if analysis.has_textrel {
-        parts.push("textrel=present".to_string());
-    }
-    if let Some(gnu_props) = gnu_properties_label(&analysis.gnu_properties) {
-        parts.push(gnu_props);
-    }
-    parts.join(", ")
+    let mut out = String::with_capacity(64);
+    push_hardening_short(&mut out, analysis);
+    out
 }
 
 fn render_batch_scan_text(
@@ -2306,7 +2454,7 @@ fn render_batch_scan_text(
     excluded: usize,
     all_symbols: bool,
 ) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(entries.len().saturating_mul(160) + 256);
     let excl_header = if excluded > 0 {
         format!(", excluded: {excluded}")
     } else {
@@ -2365,18 +2513,19 @@ fn render_batch_scan_text(
         } else {
             "static"
         };
-        let _ = writeln!(
+        let _ = write!(
             out,
-            "  {:<pw$}  {:<ew$}  {:<8}  {:<vw$}  {}",
+            "  {:<pw$}  {:<ew$}  {:<8}  {:<vw$}  ",
             entry.path,
             elf_lbl,
             linking,
             ver_lbl,
-            hardening_short(&entry.analysis),
             pw = path_width,
             ew = elf_width,
             vw = ver_width
         );
+        push_hardening_short(&mut out, &entry.analysis);
+        out.push('\n');
     }
 
     if all_symbols {
@@ -2535,12 +2684,103 @@ fn render_batch_check_text(
     out
 }
 
+fn push_batch_scan_json_entry(out: &mut String, entry: &BatchScanEntry, has_next: bool) {
+    let matrix = evaluate_distro_matrix(&entry.analysis);
+    out.push_str("    {\n");
+    push_json_kv_str(out, 6, "path", &entry.path, true);
+    push_json_analysis_fields(out, 6, &entry.analysis, &matrix, false);
+    if has_next {
+        out.push_str("    },\n");
+    } else {
+        out.push_str("    }\n");
+    }
+}
+
+const JSON_PARALLEL_THRESHOLD: usize = 64;
+const JSON_WINDOW_ENTRIES: usize = 256;
+
+fn json_worker_count(window_len: usize) -> usize {
+    thread::available_parallelism()
+        .map(|n| n.get())
+        .unwrap_or(1)
+        .min(8)
+        .min(window_len)
+}
+
+fn write_batch_scan_json<W: IoWrite + ?Sized>(
+    writer: &mut W,
+    entries: &[BatchScanEntry],
+    skipped_non_elf: usize,
+    excluded: usize,
+) -> std::io::Result<()> {
+    let mut buf = String::with_capacity(16 * 1024);
+    buf.push_str("{\n");
+    push_json_kv_str(&mut buf, 2, "schema_version", "1", true);
+    push_json_kv_str(&mut buf, 2, "tool_version", VERSION_STR, true);
+    push_json_kv_str(&mut buf, 2, "command", "scan", true);
+    let _ = writeln!(
+        buf,
+        "  \"summary\": {{\"scanned\": {}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}}},",
+        entries.len()
+    );
+    buf.push_str("  \"results\": [");
+    if entries.is_empty() {
+        buf.push_str("]\n}\n");
+        writer.write_all(buf.as_bytes())?;
+        return Ok(());
+    }
+    buf.push('\n');
+    writer.write_all(buf.as_bytes())?;
+
+    let total = entries.len();
+    let workers = if total >= JSON_PARALLEL_THRESHOLD {
+        json_worker_count(total)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (i, entry) in entries.iter().enumerate() {
+            buf.clear();
+            push_batch_scan_json_entry(&mut buf, entry, i + 1 < total);
+            writer.write_all(buf.as_bytes())?;
+        }
+    } else {
+        // Format bounded windows of entries in parallel so peak memory stays
+        // small while utilizing multiple cores for large JSON batches.
+        for (win_idx, window) in entries.chunks(JSON_WINDOW_ENTRIES).enumerate() {
+            let base = win_idx * JSON_WINDOW_ENTRIES;
+            let chunk_size = window.len().div_ceil(workers);
+            let parts: Vec<String> = thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for (c_idx, slice) in window.chunks(chunk_size).enumerate() {
+                    let start = base + c_idx * chunk_size;
+                    handles.push(scope.spawn(move || {
+                        let mut local = String::with_capacity(slice.len().saturating_mul(2048));
+                        for (j, entry) in slice.iter().enumerate() {
+                            push_batch_scan_json_entry(&mut local, entry, start + j + 1 < total);
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("json worker panicked"))
+                    .collect()
+            });
+            for part in parts {
+                writer.write_all(part.as_bytes())?;
+            }
+        }
+    }
+    writer.write_all(b"  ]\n}\n")
+}
+
 fn render_batch_scan_json(
     entries: &[BatchScanEntry],
     skipped_non_elf: usize,
     excluded: usize,
 ) -> String {
-    let mut out = String::new();
+    let mut out = String::with_capacity(entries.len().saturating_mul(2048) + 256);
     out.push_str("{\n");
     push_json_kv_str(&mut out, 2, "schema_version", "1", true);
     push_json_kv_str(&mut out, 2, "tool_version", VERSION_STR, true);
@@ -2556,17 +2796,139 @@ fn render_batch_scan_json(
     } else {
         out.push('\n');
         for (i, entry) in entries.iter().enumerate() {
-            let comma = if i + 1 < entries.len() { "," } else { "" };
-            let matrix = evaluate_distro_matrix(&entry.analysis);
-            out.push_str("    {\n");
-            push_json_kv_str(&mut out, 6, "path", &entry.path, true);
-            push_json_analysis_fields(&mut out, 6, &entry.analysis, &matrix, false);
-            let _ = writeln!(out, "    }}{comma}");
+            push_batch_scan_json_entry(&mut out, entry, i + 1 < entries.len());
         }
         out.push_str("  ]\n");
     }
     out.push_str("}\n");
     out
+}
+
+fn push_batch_check_json_entry(
+    out: &mut String,
+    entry: &BatchCheckEntry,
+    symbol_limit: usize,
+    has_next: bool,
+) {
+    let matrix = evaluate_distro_matrix(&entry.analysis);
+    out.push_str("    {\n");
+    push_json_kv_str(out, 6, "path", &entry.path, true);
+    out.push_str("      \"passed\": ");
+    push_json_bool(out, entry.evaluation.passed);
+    out.push_str(",\n");
+    out.push_str("      \"violations\": [");
+    if entry.evaluation.violations.is_empty() {
+        out.push_str("],\n");
+    } else {
+        out.push('\n');
+        for (vi, violation) in entry.evaluation.violations.iter().enumerate() {
+            let v_comma = if vi + 1 < entry.evaluation.violations.len() {
+                ","
+            } else {
+                ""
+            };
+            push_json_violation(out, 8, violation, symbol_limit, v_comma);
+        }
+        out.push_str("      ],\n");
+    }
+    push_json_str_array_field(
+        out,
+        6,
+        "suppressed_symbols",
+        &entry.evaluation.suppressed_symbols,
+        true,
+    );
+    push_json_analysis_fields(out, 6, &entry.analysis, &matrix, false);
+    if has_next {
+        out.push_str("    },\n");
+    } else {
+        out.push_str("    }\n");
+    }
+}
+
+fn write_batch_check_json<W: IoWrite + ?Sized>(
+    writer: &mut W,
+    entries: &[BatchCheckEntry],
+    policy: &Policy,
+    skipped_non_elf: usize,
+    excluded: usize,
+    symbol_limit: usize,
+) -> std::io::Result<()> {
+    let scanned = entries.len();
+    let passed = entries.iter().filter(|e| e.evaluation.passed).count();
+    let failed = scanned - passed;
+    let total_suppressed: usize = entries
+        .iter()
+        .map(|e| e.evaluation.suppressed_symbols.len())
+        .sum();
+    let rules = policy_rule_labels(policy);
+
+    let mut buf = String::with_capacity(16 * 1024);
+    buf.push_str("{\n");
+    push_json_kv_str(&mut buf, 2, "schema_version", "1", true);
+    push_json_kv_str(&mut buf, 2, "tool_version", VERSION_STR, true);
+    push_json_kv_str(&mut buf, 2, "command", "check", true);
+    buf.push_str("  \"passed\": ");
+    push_json_bool(&mut buf, failed == 0);
+    buf.push_str(",\n");
+    push_json_str_array_field(&mut buf, 2, "rules", &rules, true);
+    let _ = writeln!(
+        buf,
+        "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}}},"
+    );
+    buf.push_str("  \"results\": [");
+    if entries.is_empty() {
+        buf.push_str("]\n}\n");
+        writer.write_all(buf.as_bytes())?;
+        return Ok(());
+    }
+    buf.push('\n');
+    writer.write_all(buf.as_bytes())?;
+
+    let total = entries.len();
+    let workers = if total >= JSON_PARALLEL_THRESHOLD {
+        json_worker_count(total)
+    } else {
+        1
+    };
+    if workers <= 1 {
+        for (i, entry) in entries.iter().enumerate() {
+            buf.clear();
+            push_batch_check_json_entry(&mut buf, entry, symbol_limit, i + 1 < total);
+            writer.write_all(buf.as_bytes())?;
+        }
+    } else {
+        for (win_idx, window) in entries.chunks(JSON_WINDOW_ENTRIES).enumerate() {
+            let base = win_idx * JSON_WINDOW_ENTRIES;
+            let chunk_size = window.len().div_ceil(workers);
+            let parts: Vec<String> = thread::scope(|scope| {
+                let mut handles = Vec::with_capacity(workers);
+                for (c_idx, slice) in window.chunks(chunk_size).enumerate() {
+                    let start = base + c_idx * chunk_size;
+                    handles.push(scope.spawn(move || {
+                        let mut local = String::with_capacity(slice.len().saturating_mul(2048));
+                        for (j, entry) in slice.iter().enumerate() {
+                            push_batch_check_json_entry(
+                                &mut local,
+                                entry,
+                                symbol_limit,
+                                start + j + 1 < total,
+                            );
+                        }
+                        local
+                    }));
+                }
+                handles
+                    .into_iter()
+                    .map(|h| h.join().expect("json worker panicked"))
+                    .collect()
+            });
+            for part in parts {
+                writer.write_all(part.as_bytes())?;
+            }
+        }
+    }
+    writer.write_all(b"  ]\n}\n")
 }
 
 fn render_batch_check_json(
@@ -2585,12 +2947,14 @@ fn render_batch_check_json(
         .sum();
     let rules = policy_rule_labels(policy);
 
-    let mut out = String::new();
+    let mut out = String::with_capacity(entries.len().saturating_mul(2048) + 256);
     out.push_str("{\n");
     push_json_kv_str(&mut out, 2, "schema_version", "1", true);
     push_json_kv_str(&mut out, 2, "tool_version", VERSION_STR, true);
     push_json_kv_str(&mut out, 2, "command", "check", true);
-    let _ = writeln!(out, "  \"passed\": {},", failed == 0);
+    out.push_str("  \"passed\": ");
+    push_json_bool(&mut out, failed == 0);
+    out.push_str(",\n");
     push_json_str_array_field(&mut out, 2, "rules", &rules, true);
     let _ = writeln!(
         out,
@@ -2602,35 +2966,7 @@ fn render_batch_check_json(
     } else {
         out.push('\n');
         for (i, entry) in entries.iter().enumerate() {
-            let comma = if i + 1 < entries.len() { "," } else { "" };
-            let matrix = evaluate_distro_matrix(&entry.analysis);
-            out.push_str("    {\n");
-            push_json_kv_str(&mut out, 6, "path", &entry.path, true);
-            let _ = writeln!(out, "      \"passed\": {},", entry.evaluation.passed);
-            out.push_str("      \"violations\": [");
-            if entry.evaluation.violations.is_empty() {
-                out.push_str("],\n");
-            } else {
-                out.push('\n');
-                for (vi, violation) in entry.evaluation.violations.iter().enumerate() {
-                    let v_comma = if vi + 1 < entry.evaluation.violations.len() {
-                        ","
-                    } else {
-                        ""
-                    };
-                    push_json_violation(&mut out, 8, violation, symbol_limit, v_comma);
-                }
-                out.push_str("      ],\n");
-            }
-            push_json_str_array_field(
-                &mut out,
-                6,
-                "suppressed_symbols",
-                &entry.evaluation.suppressed_symbols,
-                true,
-            );
-            push_json_analysis_fields(&mut out, 6, &entry.analysis, &matrix, false);
-            let _ = writeln!(out, "    }}{comma}");
+            push_batch_check_json_entry(&mut out, entry, symbol_limit, i + 1 < entries.len());
         }
         out.push_str("  ]\n");
     }
@@ -3958,37 +4294,96 @@ fn github_escape_data(input: &str) -> String {
     out
 }
 
+const INDENT_SPACES: &str = "                                ";
+
+#[inline]
+fn push_indent(out: &mut String, mut indent: usize) {
+    while indent > INDENT_SPACES.len() {
+        out.push_str(INDENT_SPACES);
+        indent -= INDENT_SPACES.len();
+    }
+    out.push_str(&INDENT_SPACES[..indent]);
+}
+
+#[inline]
+fn push_json_bool(out: &mut String, val: bool) {
+    out.push_str(if val { "true" } else { "false" });
+}
+
+const JSON_NEEDS_ESCAPE: [bool; 256] = {
+    let mut table = [false; 256];
+    let mut i = 0;
+    while i < 0x20 {
+        table[i] = true;
+        i += 1;
+    }
+    table[b'"' as usize] = true;
+    table[b'\\' as usize] = true;
+    table
+};
+
+fn push_json_str(out: &mut String, input: &str) {
+    out.push('"');
+    let bytes = input.as_bytes();
+    let Some(first) = bytes
+        .iter()
+        .position(|&b| JSON_NEEDS_ESCAPE[usize::from(b)])
+    else {
+        out.push_str(input);
+        out.push('"');
+        return;
+    };
+    push_json_str_escaped(out, input, first);
+    out.push('"');
+}
+
+#[cold]
+fn push_json_str_escaped(out: &mut String, input: &str, first: usize) {
+    let bytes = input.as_bytes();
+    let mut chunk_start = 0usize;
+    let mut i = first;
+    while i < bytes.len() {
+        let b = bytes[i];
+        if JSON_NEEDS_ESCAPE[usize::from(b)] {
+            if chunk_start < i {
+                out.push_str(&input[chunk_start..i]);
+            }
+            match b {
+                b'"' => out.push_str("\\\""),
+                b'\\' => out.push_str("\\\\"),
+                0x08 => out.push_str("\\b"),
+                0x0c => out.push_str("\\f"),
+                b'\n' => out.push_str("\\n"),
+                b'\r' => out.push_str("\\r"),
+                b'\t' => out.push_str("\\t"),
+                ctrl => {
+                    let _ = write!(out, "\\u{:04x}", ctrl);
+                }
+            }
+            chunk_start = i + 1;
+        }
+        i += 1;
+    }
+    if chunk_start < bytes.len() {
+        out.push_str(&input[chunk_start..]);
+    }
+}
+
 fn json_str(input: &str) -> String {
     let mut out = String::with_capacity(input.len() + 2);
-    out.push('"');
-    for ch in input.chars() {
-        match ch {
-            '"' => out.push_str("\\\""),
-            '\\' => out.push_str("\\\\"),
-            '\u{08}' => out.push_str("\\b"),
-            '\u{0c}' => out.push_str("\\f"),
-            '\n' => out.push_str("\\n"),
-            '\r' => out.push_str("\\r"),
-            '\t' => out.push_str("\\t"),
-            c if (c as u32) < 0x20 => {
-                let _ = write!(out, "\\u{:04x}", c as u32);
-            }
-            c => out.push(c),
-        }
-    }
-    out.push('"');
+    push_json_str(&mut out, input);
     out
 }
 
 fn push_json_kv_str(out: &mut String, indent: usize, key: &str, val: &str, comma: bool) {
-    let pad = " ".repeat(indent);
-    let _ = writeln!(
-        out,
-        "{pad}{}: {}{}",
-        json_str(key),
-        json_str(val),
-        if comma { "," } else { "" }
-    );
+    push_indent(out, indent);
+    push_json_str(out, key);
+    out.push_str(": ");
+    push_json_str(out, val);
+    if comma {
+        out.push(',');
+    }
+    out.push('\n');
 }
 
 fn push_json_kv_opt_str(
@@ -3998,14 +4393,17 @@ fn push_json_kv_opt_str(
     val: Option<&str>,
     comma: bool,
 ) {
-    let pad = " ".repeat(indent);
-    let val_str = val.map_or_else(|| "null".to_string(), json_str);
-    let _ = writeln!(
-        out,
-        "{pad}{}: {val_str}{}",
-        json_str(key),
-        if comma { "," } else { "" }
-    );
+    push_indent(out, indent);
+    push_json_str(out, key);
+    out.push_str(": ");
+    match val {
+        Some(v) => push_json_str(out, v),
+        None => out.push_str("null"),
+    }
+    if comma {
+        out.push(',');
+    }
+    out.push('\n');
 }
 
 fn push_json_str_array_field(
@@ -4015,18 +4413,20 @@ fn push_json_str_array_field(
     items: &[String],
     comma: bool,
 ) {
-    let pad = " ".repeat(indent);
-    let body = items
-        .iter()
-        .map(|s| json_str(s))
-        .collect::<Vec<_>>()
-        .join(", ");
-    let _ = writeln!(
-        out,
-        "{pad}{}: [{body}]{}",
-        json_str(key),
-        if comma { "," } else { "" }
-    );
+    push_indent(out, indent);
+    push_json_str(out, key);
+    out.push_str(": [");
+    for (i, item) in items.iter().enumerate() {
+        if i > 0 {
+            out.push_str(", ");
+        }
+        push_json_str(out, item);
+    }
+    out.push(']');
+    if comma {
+        out.push(',');
+    }
+    out.push('\n');
 }
 
 #[cfg(test)]

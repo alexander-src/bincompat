@@ -2,13 +2,21 @@ use std::cmp::Ordering;
 use std::fmt;
 use std::hash::{Hash, Hasher};
 
+/// Inline small-vector storage for dotted version parts so typical 2-4
+/// component versions (such as `2.38` or `3.4.30`) require zero heap allocations.
+#[derive(Debug, Clone)]
+enum VersionParts {
+    Inline { buf: [u32; 4], len: u8 },
+    Heap(Vec<u32>),
+}
+
 /// Numeric dotted version (for example `2.38`, `3.4.30`, `2.2.5`).
 ///
 /// Comparisons normalize trailing zeros so `2.3` equals `2.3.0` while
 /// `Display` preserves the original parsed components.
 #[derive(Debug, Clone)]
 pub struct Version {
-    parts: Vec<u32>,
+    parts: VersionParts,
 }
 
 impl Version {
@@ -17,30 +25,57 @@ impl Version {
         if input.is_empty() {
             return None;
         }
-        let mut parts = Vec::new();
+        let mut inline = [0u32; 4];
+        let mut len = 0usize;
+        let mut heap: Option<Vec<u32>> = None;
+
         for seg in input.split('.') {
             if seg.is_empty() || !seg.bytes().all(|b| b.is_ascii_digit()) {
                 return None;
             }
             let value = seg.parse::<u32>().ok()?;
-            parts.push(value);
+            if let Some(vec) = heap.as_mut() {
+                vec.push(value);
+            } else if len < inline.len() {
+                inline[len] = value;
+                len += 1;
+            } else {
+                let mut vec = Vec::with_capacity(8);
+                vec.extend_from_slice(&inline);
+                vec.push(value);
+                heap = Some(vec);
+            }
         }
-        if parts.is_empty() {
-            return None;
+        if let Some(vec) = heap {
+            Some(Self {
+                parts: VersionParts::Heap(vec),
+            })
+        } else if len == 0 {
+            None
+        } else {
+            Some(Self {
+                parts: VersionParts::Inline {
+                    buf: inline,
+                    len: len as u8,
+                },
+            })
         }
-        Some(Self { parts })
     }
 
     pub fn parts(&self) -> &[u32] {
-        &self.parts
+        match &self.parts {
+            VersionParts::Inline { buf, len } => &buf[..usize::from(*len)],
+            VersionParts::Heap(vec) => vec.as_slice(),
+        }
     }
 
     fn normalized_slice(&self) -> &[u32] {
-        let mut end = self.parts.len();
-        while end > 1 && self.parts[end - 1] == 0 {
+        let slice = self.parts();
+        let mut end = slice.len();
+        while end > 1 && slice[end - 1] == 0 {
             end -= 1;
         }
-        &self.parts[..end]
+        &slice[..end]
     }
 }
 
@@ -60,10 +95,12 @@ impl Hash for Version {
 
 impl Ord for Version {
     fn cmp(&self, other: &Self) -> Ordering {
-        let max_len = self.parts.len().max(other.parts.len());
+        let lhs_parts = self.parts();
+        let rhs_parts = other.parts();
+        let max_len = lhs_parts.len().max(rhs_parts.len());
         for idx in 0..max_len {
-            let lhs = self.parts.get(idx).copied().unwrap_or(0);
-            let rhs = other.parts.get(idx).copied().unwrap_or(0);
+            let lhs = lhs_parts.get(idx).copied().unwrap_or(0);
+            let rhs = rhs_parts.get(idx).copied().unwrap_or(0);
             match lhs.cmp(&rhs) {
                 Ordering::Equal => continue,
                 ord => return ord,
@@ -81,7 +118,7 @@ impl PartialOrd for Version {
 
 impl fmt::Display for Version {
     fn fmt(&self, f: &mut fmt::Formatter<'_>) -> fmt::Result {
-        for (idx, part) in self.parts.iter().enumerate() {
+        for (idx, part) in self.parts().iter().enumerate() {
             if idx > 0 {
                 f.write_str(".")?;
             }
@@ -271,5 +308,20 @@ mod tests {
                 }
             );
         }
+    }
+
+    #[test]
+    fn inline_and_heap_version_parts_preserve_ordering_hashing_and_display() {
+        let inline4 = Version::parse("1.2.3.4").unwrap();
+        let heap5 = Version::parse("1.2.3.4.5").unwrap();
+        let heap6_eq = Version::parse("1.2.3.4.0.0").unwrap();
+        assert_eq!(inline4.parts(), &[1, 2, 3, 4]);
+        assert_eq!(heap5.parts(), &[1, 2, 3, 4, 5]);
+        assert_eq!(heap6_eq.parts(), &[1, 2, 3, 4, 0, 0]);
+        assert_eq!(inline4, heap6_eq);
+        assert_eq!(hash_of(&inline4), hash_of(&heap6_eq));
+        assert!(heap5 > inline4);
+        assert_eq!(heap5.to_string(), "1.2.3.4.5");
+        assert_eq!(heap6_eq.to_string(), "1.2.3.4.0.0");
     }
 }

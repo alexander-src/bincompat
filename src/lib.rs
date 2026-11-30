@@ -23,8 +23,9 @@ pub use distro::{
     DistroBaseline, DistroCompatibility, TargetLibc, DISTRO_BASELINES,
 };
 pub use elf::{
-    analyze_bytes, analyze_file, AbiTagRequirement, AttributedSymbol, BinaryAnalysis, Endianness,
-    GnuProperties, HardeningReport, NxStatus, PieStatus, RelroStatus, VersionRequirement,
+    analyze_bytes, analyze_file, analyze_file_with_options, try_analyze_elf64_file,
+    AbiTagRequirement, AnalyzeOptions, AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties,
+    HardeningReport, NxStatus, PieStatus, RelroStatus, VersionRequirement,
 };
 pub use error::{BincompatError, Result};
 pub use manpage::render_manpage;
@@ -34,8 +35,12 @@ pub use report::{
     render_batch_diff, render_batch_scan, render_batch_scan_with_options,
     render_batch_scan_with_report_options, render_check, render_check_text,
     render_check_with_options, render_diff, render_scan, render_scan_text,
-    render_scan_with_options, render_targets, BatchCheckEntry, BatchReportOptions, BatchScanEntry,
+    render_scan_with_options, render_targets, write_batch_check_with_report_options,
+    write_batch_scan_with_report_options, BatchCheckEntry, BatchReportOptions, BatchScanEntry,
     OutputFormat,
 };
 pub use version::{Version, VersionTag};
-pub use walk::{discover_targets, glob_matches, is_elf64_file, DiscoverOptions, DiscoveredTargets};
+pub use walk::{
+    collect_candidate_files, discover_targets, glob_matches, is_elf64_file, CandidatePath,
+    CollectedCandidates, DiscoverOptions, DiscoveredTargets,
+};
