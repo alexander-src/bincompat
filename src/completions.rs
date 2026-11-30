@@ -48,7 +48,9 @@ const CHECK_FLAGS: &str = "\
 --require-cet --require-bti --require-pac --max-x86-isa \
 --require-hardening -r --recursive --exclude --fail-fast --all-symbols --format -o --out \
 -q --quiet -h --help";
-const DIFF_FLAGS: &str = "--format -o --out -q --quiet -h --help";
+const DIFF_FLAGS: &str = "\
+-r --recursive --exclude --ignore-needed --ignore-rpath --ignore-interp --ignore-hardening \
+--format -o --out -q --quiet -h --help";
 const TARGETS_FLAGS: &str = "--format -o --out -h --help";
 const COMPLETIONS_FLAGS: &str = "-o --out -h --help";
 
@@ -404,6 +406,30 @@ fn render_zsh(target_ids: &str) -> String {
     let _ = writeln!(out, "                    _arguments \\");
     let _ = writeln!(
         out,
+        "                        '(-r --recursive)'{{-r,--recursive}}'[Descend recursively into subdirectories]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '*--exclude=[Exclude files or directories matching glob]:glob:' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--ignore-needed[Ignore DT_NEEDED library additions and removals]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--ignore-rpath[Ignore DT_RPATH and DT_RUNPATH changes]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--ignore-interp[Ignore PT_INTERP dynamic linker changes]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--ignore-hardening[Ignore hardening and GNU property ISA regressions]' \\"
+    );
+    let _ = writeln!(
+        out,
         "                        '--format=[Output format]:format:({FORMAT_VALUES})' \\"
     );
     let _ = writeln!(
@@ -657,6 +683,30 @@ fn render_fish(target_ids: &str) -> String {
     // diff
     let _ = writeln!(
         out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from diff' -s r -l recursive -d 'Descend recursively into subdirectories'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from diff' -l exclude -r -d 'Exclude files or directories matching glob'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from diff' -l ignore-needed -d 'Ignore DT_NEEDED library additions and removals'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from diff' -l ignore-rpath -d 'Ignore DT_RPATH and DT_RUNPATH changes'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from diff' -l ignore-interp -d 'Ignore PT_INTERP dynamic linker changes'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from diff' -l ignore-hardening -d 'Ignore hardening and GNU property ISA regressions'"
+    );
+    let _ = writeln!(
+        out,
         "complete -c bincompat -n '__fish_seen_subcommand_from diff' -l format -r -a '{FORMAT_VALUES}' -d 'Output format'"
     );
     let _ = writeln!(
@@ -742,6 +792,10 @@ mod tests {
             "allow-needed",
             "allow-symbol",
             "ignore-weak-symbols",
+            "ignore-needed",
+            "ignore-rpath",
+            "ignore-interp",
+            "ignore-hardening",
             "exclude",
             "forbid-abi-tag",
             "max-glibc",

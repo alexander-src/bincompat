@@ -13,7 +13,10 @@ pub mod walk;
 
 pub use completions::{render_completions, Shell};
 pub use config::{load_policy_config, parse_policy_config, PolicyConfig};
-pub use diff::{diff_analyses, BinaryDiff, DiffImprovements, DiffRegression};
+pub use diff::{
+    diff_analyses, diff_analyses_with_options, diff_directories, BatchDiffEntry, BatchDiffReport,
+    BinaryDiff, DiffImprovements, DiffOptions, DiffRegression,
+};
 pub use distro::{
     evaluate_distro_matrix, is_musl_target_spec, lookup_distro, supported_target_ids,
     DistroBaseline, DistroCompatibility, TargetLibc, DISTRO_BASELINES,
@@ -26,10 +29,11 @@ pub use error::{BincompatError, Result};
 pub use policy::{Policy, PolicyEvaluation, Violation};
 pub use report::{
     render_batch_check, render_batch_check_with_options, render_batch_check_with_report_options,
-    render_batch_scan, render_batch_scan_with_options, render_batch_scan_with_report_options,
-    render_check, render_check_text, render_check_with_options, render_diff, render_scan,
-    render_scan_text, render_scan_with_options, render_targets, BatchCheckEntry,
-    BatchReportOptions, BatchScanEntry, OutputFormat,
+    render_batch_diff, render_batch_scan, render_batch_scan_with_options,
+    render_batch_scan_with_report_options, render_check, render_check_text,
+    render_check_with_options, render_diff, render_scan, render_scan_text,
+    render_scan_with_options, render_targets, BatchCheckEntry, BatchReportOptions, BatchScanEntry,
+    OutputFormat,
 };
 pub use version::{Version, VersionTag};
 pub use walk::{discover_targets, glob_matches, is_elf64_file, DiscoverOptions, DiscoveredTargets};
