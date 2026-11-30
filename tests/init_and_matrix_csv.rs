@@ -578,21 +578,12 @@ fn cli_matrix_csv_renders_all_targets_batch_rfc4180_quoting_and_rejects_csv_on_o
     assert_eq!(parsed_mem[1][5], "FAIL:BC008");
     assert_eq!(all_matrix_targets().len(), 15);
 
-    // 4. --format csv must still be rejected cleanly on commands that do not support CSV
-    for args in [
-        vec![
-            "diff",
-            "--format=csv",
-            app_a.to_str().unwrap(),
-            app_b.to_str().unwrap(),
-        ],
-        vec!["tree", "--format=csv", app_a.to_str().unwrap()],
-        vec!["targets", "--format=csv"],
-        vec!["explain", "--format=csv", "BC001"],
-    ] {
-        let out = Command::new(BINCOMPAT).args(&args).output().unwrap();
-        assert_eq!(out.status.code(), Some(2), "expected exit 2 for {:?}", args);
-    }
+    // 4. --format csv must still be rejected cleanly on tree (which uses dot/text/json/markdown/html)
+    let tree_csv = Command::new(BINCOMPAT)
+        .args(["tree", "--format=csv", app_a.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(tree_csv.status.code(), Some(2));
 
     let _ = fs::remove_dir_all(&dir);
 }

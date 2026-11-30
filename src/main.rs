@@ -45,8 +45,8 @@ USAGE:
   bincompat exports <path>... [options] [-- <path>...]
   bincompat tree <binary> [options] [-- <binary>]
   bincompat init [path] [--target <DISTRO>] [--force] [--stdout]
-  bincompat explain <RULE_ID|--list> [--format text|json] [--out <FILE>]
-  bincompat targets [--format text|json|markdown|github|html] [--out <FILE>]
+  bincompat explain <RULE_ID|--list> [--format text|json|markdown|csv] [--out <FILE>]
+  bincompat targets [--format text|json|markdown|github|html|csv] [--out <FILE>]
   bincompat completions <bash|zsh|fish|powershell> [--out <FILE>]
   bincompat man [--out <FILE>]
   bincompat --help | --version
@@ -233,7 +233,7 @@ OPTIONS:
   --ignore-hardening           Ignore hardening and GNU property ISA regressions (BC105/BC107)
   --check-exports              Audit exported symbols and DT_VERDEF nodes (BC201..BC203)
   --ignore-exports             Skip automatic exported ABI auditing on shared libraries
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
   -h, --help                   Show this help message
@@ -298,12 +298,12 @@ const EXPLAIN_USAGE: &str = "\
 bincompat explain - Explain a policy check, diff, or exported ABI rule ID (BC001..BC016, BC101..BC107, BC201..BC203)
 
 USAGE:
-  bincompat explain <RULE_ID> [--format text|json] [--out <FILE>]
-  bincompat explain --list [--format text|json] [--out <FILE>]
+  bincompat explain <RULE_ID> [--format text|json|markdown|csv] [--out <FILE>]
+  bincompat explain --list [--format text|json|markdown|csv] [--out <FILE>]
 
 OPTIONS:
   --list                       List all 26 check, diff, and export rules with summaries
-  --format <FMT>               Output format: text (default) or json
+  --format <FMT>               Output format: text (default), json, markdown (md), csv
   -o, --out <FILE>             Write output to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -317,7 +317,7 @@ USAGE:
   bincompat targets [options]
 
 OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, github, html
+  --format <FMT>               Output format: text (default), json, markdown (md), github, html, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -2014,9 +2014,15 @@ fn parse_explain_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
-                if !matches!(format, OutputFormat::Text | OutputFormat::Json) {
+                if !matches!(
+                    format,
+                    OutputFormat::Text
+                        | OutputFormat::Json
+                        | OutputFormat::Markdown
+                        | OutputFormat::Csv
+                ) {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "explain does not support --format {raw} (expected text or json)"
+                        "explain does not support --format {raw} (expected text, json, markdown, or csv)"
                     )));
                 }
             }
@@ -2048,7 +2054,7 @@ fn parse_explain_args(args: &[String]) -> Result<Command> {
     }
     if !list && rule_id.is_none() {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat explain <RULE_ID|--list> [--format text|json] [--out <FILE>]"
+            "usage: bincompat explain <RULE_ID|--list> [--format text|json|markdown|csv] [--out <FILE>]"
                 .to_string(),
         ));
     }
@@ -2151,13 +2157,10 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
                 format = OutputFormat::parse(raw)?;
                 if matches!(
                     format,
-                    OutputFormat::Sarif
-                        | OutputFormat::Junit
-                        | OutputFormat::Csv
-                        | OutputFormat::Dot
+                    OutputFormat::Sarif | OutputFormat::Junit | OutputFormat::Dot
                 ) {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "targets does not support --format {raw} (expected text, json, markdown, github, or html)"
+                        "targets does not support --format {raw} (expected text, json, markdown, github, html, or csv)"
                     )));
                 }
             }
@@ -2447,9 +2450,9 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
-                if matches!(format, OutputFormat::Csv | OutputFormat::Dot) {
+                if matches!(format, OutputFormat::Dot) {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "diff does not support --format {raw} (expected text, json, markdown, sarif, github, html, or junit)"
+                        "diff does not support --format {raw} (expected text, json, markdown, sarif, github, html, junit, or csv)"
                     )));
                 }
             }
@@ -4035,10 +4038,7 @@ mod tests {
             &["matrix", "-L", "/opt/lib", "a.elf"],
             &["matrix", "--sysroot=/rootfs", "a.elf"],
             &["matrix", "--tree", "--max-depth=0", "a.elf"],
-            &["diff", "--format=csv", "a.elf", "b.elf"],
-            &["targets", "--format=csv"],
             &["tree", "--format=csv", "a.elf"],
-            &["explain", "--format=csv", "BC001"],
             &["exports", "--summary=true", "lib.so"],
             &["exports", "--summary", "--format=html", "lib.so"],
             &["exports", "--summary", "--format=sarif", "lib.so"],

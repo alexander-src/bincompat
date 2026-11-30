@@ -1,9 +1,10 @@
 use std::fmt::Write;
 
 use crate::error::{BincompatError, Result};
-use crate::report::OutputFormat;
+use crate::report::{md_escape, push_csv_field, OutputFormat};
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
+const EXPLAIN_CSV_HEADER: &str = "id,category,name,summary,elf_surface,why,remediation,cli_flags\n";
 
 /// Structured engineering documentation for a `bincompat` check or diff rule.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -296,25 +297,29 @@ pub fn all_rule_ids() -> Vec<&'static str> {
     RULE_DOCS.iter().map(|r| r.id).collect()
 }
 
-/// Renders a detailed explanation for a single rule in `text` or `json` format.
+/// Renders a detailed explanation for a single rule in `text`, `json`, `markdown`, or `csv` format.
 pub fn render_explain_rule(format: OutputFormat, rule: &RuleDoc) -> Result<String> {
     match format {
         OutputFormat::Text => Ok(render_rule_text(rule)),
         OutputFormat::Json => Ok(render_rule_json(rule)),
+        OutputFormat::Markdown => Ok(render_rule_markdown(rule)),
+        OutputFormat::Csv => Ok(render_rule_csv(rule)),
         other => Err(BincompatError::InvalidArgument(format!(
-            "explain does not support --format {} (expected text or json)",
+            "explain does not support --format {} (expected text, json, markdown, or csv)",
             format_name(other)
         ))),
     }
 }
 
-/// Renders the catalog of all 23 rules in `text` or `json` format.
+/// Renders the catalog of all 26 rules in `text`, `json`, `markdown`, or `csv` format.
 pub fn render_explain_list(format: OutputFormat) -> Result<String> {
     match format {
         OutputFormat::Text => Ok(render_list_text()),
         OutputFormat::Json => Ok(render_list_json()),
+        OutputFormat::Markdown => Ok(render_list_markdown()),
+        OutputFormat::Csv => Ok(render_list_csv()),
         other => Err(BincompatError::InvalidArgument(format!(
-            "explain does not support --format {} (expected text or json)",
+            "explain does not support --format {} (expected text, json, markdown, or csv)",
             format_name(other)
         ))),
     }
@@ -446,6 +451,76 @@ fn render_list_json() -> String {
     out
 }
 
+fn render_rule_markdown(rule: &RuleDoc) -> String {
+    let mut out = String::with_capacity(640);
+    let _ = writeln!(out, "# `{}` ({})\n", rule.id, rule.name);
+    let _ = writeln!(out, "- **Category**: `{}`", rule.category);
+    let _ = writeln!(out, "- **Summary**: {}", md_escape(rule.summary));
+    let _ = writeln!(out, "- **ELF surface**: {}", md_escape(rule.elf_surface));
+    let _ = writeln!(out, "- **Why it matters**: {}", md_escape(rule.why));
+    let _ = writeln!(out, "- **How to fix**: {}", md_escape(rule.remediation));
+    let _ = writeln!(out, "- **CLI flags**: {}", md_escape(rule.cli_flags));
+    out
+}
+
+fn render_list_markdown() -> String {
+    let mut out = String::with_capacity(6144);
+    let _ = writeln!(
+        out,
+        "# bincompat rule catalog ({} rules)\n",
+        RULE_DOCS.len()
+    );
+    out.push_str("| Rule | Category | Name | Summary | CLI Flags |\n");
+    out.push_str("| :--- | :--- | :--- | :--- | :--- |\n");
+    for rule in RULE_DOCS {
+        let _ = writeln!(
+            out,
+            "| `{}` | `{}` | `{}` | {} | {} |",
+            rule.id,
+            rule.category,
+            rule.name,
+            md_escape(rule.summary),
+            md_escape(rule.cli_flags)
+        );
+    }
+    out
+}
+
+fn push_rule_csv_row(out: &mut String, rule: &RuleDoc) {
+    push_csv_field(out, rule.id);
+    out.push(',');
+    push_csv_field(out, rule.category);
+    out.push(',');
+    push_csv_field(out, rule.name);
+    out.push(',');
+    push_csv_field(out, rule.summary);
+    out.push(',');
+    push_csv_field(out, rule.elf_surface);
+    out.push(',');
+    push_csv_field(out, rule.why);
+    out.push(',');
+    push_csv_field(out, rule.remediation);
+    out.push(',');
+    push_csv_field(out, rule.cli_flags);
+    out.push('\n');
+}
+
+fn render_rule_csv(rule: &RuleDoc) -> String {
+    let mut out = String::with_capacity(640);
+    out.push_str(EXPLAIN_CSV_HEADER);
+    push_rule_csv_row(&mut out, rule);
+    out
+}
+
+fn render_list_csv() -> String {
+    let mut out = String::with_capacity(12 * 1024);
+    out.push_str(EXPLAIN_CSV_HEADER);
+    for rule in RULE_DOCS {
+        push_rule_csv_row(&mut out, rule);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -501,7 +576,25 @@ mod tests {
         assert!(list_json.contains("\"BC107\""));
         assert!(list_json.contains("\"BC203\""));
 
+        let rule_md = render_explain_rule(OutputFormat::Markdown, bc002).unwrap();
+        assert!(rule_md.contains("# `BC002` (ForbiddenAbiTag)"));
+        assert!(rule_md.contains("- **Category**: `check`"));
+
+        let list_md = render_explain_list(OutputFormat::Markdown).unwrap();
+        assert!(list_md.contains("# bincompat rule catalog (26 rules)"));
+        assert!(list_md.contains("| `BC001` | `check` |"));
+        assert!(list_md.contains("| `BC203` | `diff` |"));
+
+        let rule_csv = render_explain_rule(OutputFormat::Csv, bc002).unwrap();
+        assert!(rule_csv.starts_with(EXPLAIN_CSV_HEADER));
+        assert!(rule_csv.contains("BC002,check,ForbiddenAbiTag,"));
+
+        let list_csv = render_explain_list(OutputFormat::Csv).unwrap();
+        assert!(list_csv.starts_with(EXPLAIN_CSV_HEADER));
+        assert_eq!(list_csv.lines().count(), 27);
+
         assert!(render_explain_rule(OutputFormat::Html, bc002).is_err());
         assert!(render_explain_list(OutputFormat::Sarif).is_err());
+        assert!(render_explain_list(OutputFormat::Dot).is_err());
     }
 }

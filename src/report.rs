@@ -6,7 +6,9 @@ use std::sync::OnceLock;
 use std::thread;
 
 use crate::diff::{BatchDiffReport, BinaryDiff, DiffImprovements, DiffRegression};
-use crate::distro::{evaluate_distro_matrix, DistroCompatibility, DISTRO_BASELINES};
+use crate::distro::{
+    evaluate_distro_matrix, target_aliases, DistroCompatibility, DISTRO_BASELINES,
+};
 use crate::elf::{
     AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties, PieStatus, RelroStatus,
 };
@@ -187,9 +189,8 @@ pub fn render_diff(
         OutputFormat::Github => render_diff_github(baseline_label, candidate_label, diff),
         OutputFormat::Html => render_diff_html(baseline_label, candidate_label, diff),
         OutputFormat::Junit => render_diff_junit(baseline_label, candidate_label, diff),
-        OutputFormat::Csv | OutputFormat::Dot => {
-            render_diff_text(baseline_label, candidate_label, diff)
-        }
+        OutputFormat::Csv => render_diff_csv(baseline_label, candidate_label, diff),
+        OutputFormat::Dot => render_diff_text(baseline_label, candidate_label, diff),
     }
 }
 
@@ -203,7 +204,8 @@ pub fn render_batch_diff(format: OutputFormat, report: &BatchDiffReport) -> Stri
         OutputFormat::Github => render_batch_diff_github(report),
         OutputFormat::Html => render_batch_diff_html(report),
         OutputFormat::Junit => render_batch_diff_junit(report),
-        OutputFormat::Csv | OutputFormat::Dot => render_batch_diff_text(report),
+        OutputFormat::Csv => render_batch_diff_csv(report),
+        OutputFormat::Dot => render_batch_diff_text(report),
     }
 }
 
@@ -518,7 +520,7 @@ fn render_batch_check_inner(
     }
 }
 
-/// Renders `bincompat targets` output in the requested format (`text`, `json`, `markdown`, or `github`).
+/// Renders `bincompat targets` output in the requested format (`text`, `json`, `markdown`, `github`, `html`, or `csv`).
 pub fn render_targets(format: OutputFormat) -> String {
     match format {
         OutputFormat::Text => {
@@ -594,11 +596,8 @@ pub fn render_targets(format: OutputFormat) -> String {
             let _ = writeln!(out, "}}");
             out
         }
-        OutputFormat::Markdown
-        | OutputFormat::Sarif
-        | OutputFormat::Junit
-        | OutputFormat::Csv
-        | OutputFormat::Dot => {
+        OutputFormat::Csv => render_targets_csv(),
+        OutputFormat::Markdown | OutputFormat::Sarif | OutputFormat::Junit | OutputFormat::Dot => {
             let mut out = String::new();
             let _ = writeln!(out, "## bincompat targets\n");
             let _ = writeln!(out, "| Target | Distro | GLIBC | GLIBCXX | DT_RELR |");
@@ -5560,6 +5559,271 @@ fn write_batch_check_csv<W: IoWrite + ?Sized>(
         writer.write_all(buf.as_bytes())?;
     }
     Ok(())
+}
+
+const DIFF_CSV_HEADER: &str = "path,baseline,candidate,status,change_kind,rule_id,subject,detail\n";
+const TARGETS_CSV_HEADER: &str = "id,display_name,libc,glibc,glibcxx,supports_dt_relr,aliases\n";
+
+fn render_targets_csv() -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str(TARGETS_CSV_HEADER);
+    for d in DISTRO_BASELINES {
+        push_csv_field(&mut out, d.id);
+        out.push(',');
+        push_csv_field(&mut out, d.display_name);
+        out.push_str(",glibc,");
+        push_csv_field(&mut out, d.glibc);
+        out.push(',');
+        push_csv_field(&mut out, d.glibcxx);
+        out.push(',');
+        out.push_str(if d.supports_dt_relr { "true" } else { "false" });
+        out.push(',');
+        push_csv_field(&mut out, &target_aliases(d.id).join(";"));
+        out.push('\n');
+    }
+    push_csv_field(&mut out, "alpine");
+    out.push(',');
+    push_csv_field(&mut out, "Alpine Linux (musl)");
+    out.push_str(",musl,,,true,");
+    push_csv_field(&mut out, &target_aliases("alpine").join(";"));
+    out.push('\n');
+    out
+}
+
+fn diff_regression_subject(reg: &DiffRegression) -> String {
+    match reg {
+        DiffRegression::AddedNeeded { library } => library.clone(),
+        DiffRegression::VersionBumped {
+            family, raw_tag, ..
+        } => format!("{family}:{raw_tag}"),
+        DiffRegression::AddedAbiTag { tag, .. } => tag.clone(),
+        DiffRegression::AddedRpath { kind, value } => format!("{kind}:{value}"),
+        DiffRegression::HardeningRegressed { control, .. } => control.clone(),
+        DiffRegression::InterpreterChanged { candidate, .. } => {
+            candidate.as_deref().unwrap_or("none").to_string()
+        }
+        DiffRegression::X86IsaNoteBumped { after, .. } => format!("x86-64-v{after}"),
+        DiffRegression::RemovedExportedSymbol { symbol } => symbol.clone(),
+        DiffRegression::ExportedVersionDefChanged { version, .. } => version.clone(),
+        DiffRegression::IncompatibleExportChange { symbol, .. } => symbol.clone(),
+    }
+}
+
+#[allow(clippy::too_many_arguments)]
+fn push_diff_csv_row(
+    out: &mut String,
+    path: &str,
+    baseline: &str,
+    candidate: &str,
+    status: &str,
+    change_kind: &str,
+    rule_id: &str,
+    subject: &str,
+    detail: &str,
+) {
+    push_csv_field(out, path);
+    out.push(',');
+    push_csv_field(out, baseline);
+    out.push(',');
+    push_csv_field(out, candidate);
+    out.push(',');
+    push_csv_field(out, status);
+    out.push(',');
+    push_csv_field(out, change_kind);
+    out.push(',');
+    push_csv_field(out, rule_id);
+    out.push(',');
+    push_csv_field(out, subject);
+    out.push(',');
+    push_csv_field(out, detail);
+    out.push('\n');
+}
+
+fn push_binary_diff_csv_rows(
+    out: &mut String,
+    path: &str,
+    baseline: &str,
+    candidate: &str,
+    diff: &BinaryDiff,
+) {
+    let status = if diff.passed { "pass" } else { "fail" };
+    let mut rows: Vec<(u8, &str, &str, String, String)> = Vec::new();
+
+    for reg in &diff.regressions {
+        let (rule_id, detail) = regression_summary(reg);
+        let subject = diff_regression_subject(reg);
+        rows.push((0, "regression", rule_id, subject, detail));
+    }
+
+    for lib in &diff.improvements.removed_needed {
+        rows.push((
+            1,
+            "improvement",
+            "",
+            lib.clone(),
+            format!("removed DT_NEEDED library: {lib}"),
+        ));
+    }
+    for (family, old_ver, new_ver) in &diff.improvements.lowered_versions {
+        let after = new_ver
+            .as_ref()
+            .map_or_else(|| "none".to_string(), ToString::to_string);
+        rows.push((
+            1,
+            "improvement",
+            "",
+            family.clone(),
+            format!("{family} floor lowered ({old_ver} -> {after})"),
+        ));
+    }
+    for (lib, tag) in &diff.improvements.removed_abi_tags {
+        rows.push((
+            1,
+            "improvement",
+            "",
+            tag.clone(),
+            format!("removed ABI tag {tag} ({lib})"),
+        ));
+    }
+    for (kind, value) in &diff.improvements.removed_rpath {
+        rows.push((
+            1,
+            "improvement",
+            "",
+            format!("{kind}:{value}"),
+            format!("removed {kind}: {value}"),
+        ));
+    }
+    for (control, before, after) in &diff.improvements.hardening_improved {
+        rows.push((
+            1,
+            "improvement",
+            "",
+            control.clone(),
+            format!("hardening {control} improved ({before} -> {after})"),
+        ));
+    }
+    if let Some((before, after)) = diff.improvements.lowered_x86_isa_note {
+        let next = after.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
+        rows.push((
+            1,
+            "improvement",
+            "",
+            format!("x86-64-v{before}"),
+            format!("GNU_PROPERTY_X86_ISA_1_NEEDED level lowered (x86-64-v{before} -> {next})"),
+        ));
+    }
+    for sym in &diff.improvements.added_exports {
+        rows.push((
+            1,
+            "improvement",
+            "",
+            sym.clone(),
+            format!("added exported symbol: {sym}"),
+        ));
+    }
+    for vd in &diff.improvements.added_verdefs {
+        rows.push((
+            1,
+            "improvement",
+            "",
+            vd.clone(),
+            format!("added exported version definition: {vd}"),
+        ));
+    }
+
+    if rows.is_empty() {
+        push_diff_csv_row(
+            out,
+            path,
+            baseline,
+            candidate,
+            status,
+            "unchanged",
+            "",
+            "",
+            "no regressions or improvements",
+        );
+        return;
+    }
+
+    rows.sort_by(|a, b| {
+        a.0.cmp(&b.0)
+            .then_with(|| a.2.cmp(b.2))
+            .then_with(|| a.3.cmp(&b.3))
+            .then_with(|| a.4.cmp(&b.4))
+    });
+
+    for (_, change_kind, rule_id, subject, detail) in rows {
+        push_diff_csv_row(
+            out,
+            path,
+            baseline,
+            candidate,
+            status,
+            change_kind,
+            rule_id,
+            &subject,
+            &detail,
+        );
+    }
+}
+
+fn render_diff_csv(baseline_label: &str, candidate_label: &str, diff: &BinaryDiff) -> String {
+    let mut out = String::with_capacity(256);
+    out.push_str(DIFF_CSV_HEADER);
+    push_binary_diff_csv_rows(
+        &mut out,
+        candidate_label,
+        baseline_label,
+        candidate_label,
+        diff,
+    );
+    out
+}
+
+fn render_batch_diff_csv(report: &BatchDiffReport) -> String {
+    let mut out = String::with_capacity(
+        128 + (report.entries.len() + report.added.len() + report.removed.len())
+            .saturating_mul(160),
+    );
+    out.push_str(DIFF_CSV_HEADER);
+    for entry in &report.entries {
+        push_binary_diff_csv_rows(
+            &mut out,
+            &entry.relative_path,
+            &entry.baseline_path,
+            &entry.candidate_path,
+            &entry.diff,
+        );
+    }
+    for rel in &report.added {
+        push_diff_csv_row(
+            &mut out,
+            rel,
+            "",
+            rel,
+            "pass",
+            "added_binary",
+            "",
+            rel,
+            "binary added in candidate",
+        );
+    }
+    for rel in &report.removed {
+        push_diff_csv_row(
+            &mut out,
+            rel,
+            rel,
+            "",
+            "pass",
+            "removed_binary",
+            "",
+            rel,
+            "binary removed from candidate",
+        );
+    }
+    out
 }
 
 const FLEET_SUMMARY_TOP_LIMIT: usize = 20;

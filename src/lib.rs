@@ -31,7 +31,7 @@ pub use diff::{
 };
 pub use distro::{
     evaluate_distro_matrix, is_musl_target_spec, lookup_distro, supported_target_ids,
-    DistroBaseline, DistroCompatibility, TargetLibc, DISTRO_BASELINES,
+    target_aliases, DistroBaseline, DistroCompatibility, TargetLibc, DISTRO_BASELINES,
 };
 pub use elf::{
     analyze_bytes, analyze_file, analyze_file_for_exports, analyze_file_with_options,
