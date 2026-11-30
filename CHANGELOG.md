@@ -2,6 +2,24 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.7.0] - 2026-11-30
+
+### Single-Pass Multi-Distro Compatibility Matrix (`bincompat matrix`)
+- Added `bincompat matrix <PATH...>` (`src/matrix.rs`, `src/html.rs`, `src/tree.rs`, `src/main.rs`) to parse each ELF64 binary once (single file, `-r` directory tree with `--exclude`, or `--tree` transitive `DT_NEEDED` dependency closure with `-L`/`--search-path`, `--sysroot`, `--use-env`, `--no-default-paths`, and `--max-depth`) and evaluate compatibility across all 15 built-in Linux targets (14 glibc baselines plus `alpine`/musl) or a filtered `--targets <t1,t2,...>` subset (#28).
+- Honors `-c`/`--config`, `--allow-symbol`, `--ignore-weak-symbols`, and hardening or linker modifiers (`--require-hardening`, `--require-pie`, `--require-relro`, `--require-nx`, `--require-canary`, `--require-fortify`, `--require-cet`, `--require-bti`, `--require-pac`, `--max-x86-isa`, `--forbid-rpath`, `--forbid-textrel`, `--forbid-needed`, `--allow-needed`, `--forbid-abi-tag`) across every target cell, reporting per-binary and overall `supported_targets`, `oldest_glibc_target`, and blocking rule codes (`BC001`..`BC016`) with offending symbol floors and missing hardening controls (#28).
+- Added `--format text|json|markdown|html` (`--theme auto|dark|light`, `-o`/`--out`) including an offline zero-JS dark/light HTML compatibility grid with full HTML entity escaping, plus shell completions (`bash`, `zsh`, `fish`, `powershell`), `bincompat man` roff documentation, and integration tests in `tests/matrix_command.rs` (#28).
+
+### Unified Exports Baseline Gate and JUnit XML Reports
+- Added `--exports-baseline <FILE>` on `bincompat check` (and `exports_baseline` in `bincompat.toml`, resolved relative to the config directory) to enforce exported DSO ABI rules (`BC201`..`BC203`) alongside runtime portability and hardening rules (`BC001`..`BC016`) in a single command across single files, `-r` directory batches, and `--tree` transitive closures, matching binaries by `DT_SONAME` first and filename basename second (#27).
+- Added strict XML 1.0 JUnit output (`--format junit` / `junit-xml`) across single and batch `scan`, `check`, `check --tree`, and `diff` (escaping XML entities and stripping illegal XML 1.0 control characters), wired `format: junit` into `action.yml`, shell completions, and `bincompat man`, and added tests in `tests/exports_baseline_and_junit.rs` (#27).
+
+### LLD/mold `DT_VERDEF` Fix and `bincompat exports` Performance
+- Fixed a false cycle error in `SHT_GNU_VERDEF` / `DT_VERDEF` parsing (`src/elf.rs`) on libraries linked with LLD or mold that deduplicate identical `Elf64_Verdaux` records across distinct `Elf64_Verdef` entries (verified on system `libgallium`, `libjansson`, and `libjson-glib` plus sectioned and stripped synthetic regression tests) (#28).
+- Optimized `bincompat exports` parsing and rendering (`src/elf.rs`, `src/exports.rs`, `src/report.rs`, `src/main.rs`) with lean export-only ELF64 analysis, zero-allocation text and JSON symbol formatting, LUT JSON escaping, compiled ASCII wildcard globs, and per-worker parallel chunk formatting with immediate `BinaryAnalysis` release, verified with `oa compare` across 1,844 `/usr/lib` ELF64 DSOs (9 interleaved pairs, 2 warmups, identical stdout SHA-256, Mann-Whitney `p = 0.0004`, `#28`):
+  - Unfiltered text (190.9 MB stdout): `527.54 ms -> 150.78 ms` (`3.47x`, peak RSS `378,868 KiB -> 219,876 KiB`, `-42.0%`).
+  - Unfiltered JSON (205.4 MB stdout): `424.13 ms -> 173.69 ms` (`2.40x`, peak RSS `377,740 KiB -> 287,516 KiB`, `-23.9%`).
+  - Filtered text (`--filter '*init*'`): `527.95 ms -> 59.84 ms` (`8.96x`, peak RSS `133,552 KiB -> 47,352 KiB`, `-64.5%`).
+
 ## [0.6.0] - 2026-11-30
 
 ### Exported Shared-Library ABI Auditing (`DT_VERDEF` and `bincompat exports`)
