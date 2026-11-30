@@ -18,8 +18,10 @@ Build from source (`cargo build --release`, ~5s offline, ~550 KB stripped) or do
 # Inspect DT_NEEDED, RPATH/RUNPATH, hardening flags, symbol versions, ABI tags, and distro compatibility
 bincompat scan /usr/bin/env
 bincompat scan --all-symbols /usr/bin/env
+bincompat scan -r ./dist
 
-# Gate a release binary against a distro preset, hardening, and DT_NEEDED allow/deny rules
+# Gate a release binary or directory tree against a distro preset, hardening, and DT_NEEDED rules
+bincompat check -r ./dist --target=rhel-8 --require-hardening --fail-fast
 bincompat check ./build/app \
   --target=rhel-8 \
   --forbid-rpath \

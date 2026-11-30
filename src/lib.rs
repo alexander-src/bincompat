@@ -7,6 +7,7 @@ pub mod error;
 pub mod policy;
 pub mod report;
 pub mod version;
+pub mod walk;
 
 pub use diff::{diff_analyses, BinaryDiff, DiffImprovements, DiffRegression};
 pub use distro::{
@@ -20,7 +21,10 @@ pub use elf::{
 pub use error::{BincompatError, Result};
 pub use policy::{Policy, PolicyEvaluation, Violation};
 pub use report::{
-    render_check, render_check_text, render_check_with_options, render_diff, render_scan,
-    render_scan_text, render_scan_with_options, render_targets, OutputFormat,
+    render_batch_check, render_batch_check_with_options, render_batch_scan,
+    render_batch_scan_with_options, render_check, render_check_text, render_check_with_options,
+    render_diff, render_scan, render_scan_text, render_scan_with_options, render_targets,
+    BatchCheckEntry, BatchScanEntry, OutputFormat,
 };
 pub use version::{Version, VersionTag};
+pub use walk::{discover_targets, is_elf64_file, DiscoverOptions, DiscoveredTargets};
