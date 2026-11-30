@@ -20,7 +20,7 @@ pub use distro::{
 };
 pub use elf::{
     analyze_bytes, analyze_file, AbiTagRequirement, AttributedSymbol, BinaryAnalysis, Endianness,
-    HardeningReport, NxStatus, PieStatus, RelroStatus, VersionRequirement,
+    GnuProperties, HardeningReport, NxStatus, PieStatus, RelroStatus, VersionRequirement,
 };
 pub use error::{BincompatError, Result};
 pub use policy::{Policy, PolicyEvaluation, Violation};

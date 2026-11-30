@@ -28,6 +28,10 @@ pub struct PolicyConfig {
     pub require_nx: Option<bool>,
     pub require_canary: Option<bool>,
     pub require_fortify: Option<bool>,
+    pub require_cet: Option<bool>,
+    pub require_bti: Option<bool>,
+    pub require_pac: Option<bool>,
+    pub max_x86_isa: Option<u8>,
     pub require_hardening: Option<bool>,
 }
 
@@ -66,6 +70,18 @@ impl PolicyConfig {
         }
         if let Some(v) = self.require_fortify {
             policy.require_fortify = v;
+        }
+        if let Some(v) = self.require_cet {
+            policy.require_cet = v;
+        }
+        if let Some(v) = self.require_bti {
+            policy.require_bti = v;
+        }
+        if let Some(v) = self.require_pac {
+            policy.require_pac = v;
+        }
+        if let Some(v) = self.max_x86_isa {
+            policy.max_x86_isa = Some(v);
         }
         for tag in &self.forbid_abi_tags {
             policy.forbid_abi_tags.insert(tag.clone());
@@ -245,6 +261,30 @@ pub fn parse_policy_config(input: &str) -> Result<PolicyConfig> {
                     "require_fortify" => {
                         cfg.require_fortify =
                             Some(parse_bool_value(val_trimmed, "require_fortify", line_no)?);
+                    }
+                    "require_cet" => {
+                        cfg.require_cet =
+                            Some(parse_bool_value(val_trimmed, "require_cet", line_no)?);
+                    }
+                    "require_bti" => {
+                        cfg.require_bti =
+                            Some(parse_bool_value(val_trimmed, "require_bti", line_no)?);
+                    }
+                    "require_pac" => {
+                        cfg.require_pac =
+                            Some(parse_bool_value(val_trimmed, "require_pac", line_no)?);
+                    }
+                    "max_x86_isa" => {
+                        let spec = parse_string_value(val_trimmed, "max_x86_isa", line_no)?;
+                        let level = Policy::parse_x86_isa_level(&spec).map_err(|_| {
+                            config_err(
+                                line_no,
+                                &format!(
+                                    "expected 'v1', 'v2', 'v3', or 'v4' for 'max_x86_isa', got '{spec}'"
+                                ),
+                            )
+                        })?;
+                        cfg.max_x86_isa = Some(level);
                     }
                     "require_hardening" => {
                         cfg.require_hardening =
@@ -615,6 +655,10 @@ require_relro = "full"
 require_nx = true
 require_canary = true
 require_fortify = false
+require_cet = true
+require_bti = true
+require_pac = false
+max_x86_isa = "v2"
 require_hardening = true
 
 forbid_abi_tags = ["GLIBC_ABI_DT_RELR"]
@@ -644,6 +688,10 @@ GCC = "4.2.0"
         assert_eq!(cfg.require_nx, Some(true));
         assert_eq!(cfg.require_canary, Some(true));
         assert_eq!(cfg.require_fortify, Some(false));
+        assert_eq!(cfg.require_cet, Some(true));
+        assert_eq!(cfg.require_bti, Some(true));
+        assert_eq!(cfg.require_pac, Some(false));
+        assert_eq!(cfg.max_x86_isa, Some(2));
         assert_eq!(cfg.require_hardening, Some(true));
         assert_eq!(cfg.forbid_abi_tags, vec!["GLIBC_ABI_DT_RELR"]);
         assert_eq!(cfg.forbid_needed, vec!["libssl.so.1.1", "libcrypto.so.1.1"]);
@@ -670,6 +718,10 @@ GCC = "4.2.0"
         );
         assert!(policy.forbid_textrel);
         assert!(policy.forbid_rpath);
+        assert!(policy.require_cet);
+        assert!(policy.require_bti);
+        assert!(!policy.require_pac);
+        assert_eq!(policy.max_x86_isa, Some(2));
         assert!(policy.forbid_needed.contains("libssl.so.1.1"));
         assert!(policy.allow_needed.contains("libc.so.6"));
     }
@@ -710,6 +762,14 @@ allow_needed = [\"lib#special.so.1\"]\n";
             (
                 "target = \"rhel-8\"\nrequire_relro = \"strict\"\n",
                 "line 2: expected 'none', 'partial', or 'full'",
+            ),
+            (
+                "target = \"rhel-8\"\nmax_x86_isa = \"v5\"\n",
+                "line 2: expected 'v1', 'v2', 'v3', or 'v4' for 'max_x86_isa'",
+            ),
+            (
+                "require_cet = \"yes\"\n",
+                "line 1: expected boolean (true or false) for 'require_cet'",
             ),
             (
                 "max_glibc = \"not-a-ver\"\n",

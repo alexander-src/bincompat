@@ -2,7 +2,7 @@ use std::fmt::Write;
 
 use crate::diff::{BinaryDiff, DiffRegression};
 use crate::distro::{evaluate_distro_matrix, DistroCompatibility, DISTRO_BASELINES};
-use crate::elf::{AttributedSymbol, BinaryAnalysis, Endianness, RelroStatus};
+use crate::elf::{AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties, RelroStatus};
 use crate::error::{BincompatError, Result};
 use crate::policy::{Policy, PolicyEvaluation, Violation};
 
@@ -362,6 +362,9 @@ fn render_scan_text_with_limit(
             )
         }
     );
+    if let Some(gnu_props) = gnu_properties_label(&analysis.gnu_properties) {
+        let _ = writeln!(out, "  gnu-property  : {gnu_props}");
+    }
     if let Some(interp) = &analysis.interpreter {
         let _ = writeln!(out, "  interpreter   : {interp}");
     }
@@ -643,6 +646,30 @@ fn write_violation_text_with_limit(out: &mut String, violation: &Violation, symb
                 "  [HARDENING] text relocations forbidden, found DT_TEXTREL/DF_TEXTREL (recompile objects with -fPIC/-fPIE)"
             );
         }
+        Violation::MissingCet => {
+            let _ = writeln!(
+                out,
+                "  [HARDENING] Intel CET (IBT + SHSTK) required on x86-64, missing from PT_GNU_PROPERTY/.note.gnu.property (compile with -fcf-protection=full)"
+            );
+        }
+        Violation::MissingBti => {
+            let _ = writeln!(
+                out,
+                "  [HARDENING] ARM64 BTI required on aarch64, missing from PT_GNU_PROPERTY/.note.gnu.property (compile with -mbranch-protection=bti or standard)"
+            );
+        }
+        Violation::MissingPac => {
+            let _ = writeln!(
+                out,
+                "  [HARDENING] ARM64 PAC required on aarch64, missing from PT_GNU_PROPERTY/.note.gnu.property (compile with -mbranch-protection=pac-ret or standard)"
+            );
+        }
+        Violation::X86IsaNoteExceeded { found, max } => {
+            let _ = writeln!(
+                out,
+                "  [ISA] GNU_PROPERTY_X86_ISA_1_NEEDED requires x86-64-v{found}, exceeding max x86-64-v{max}"
+            );
+        }
     }
 }
 
@@ -727,6 +754,14 @@ fn render_diff_text(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
                     let next = candidate.as_deref().unwrap_or("none");
                     let _ = writeln!(out, "  [INTERP] PT_INTERP changed ({prev} -> {next})");
                 }
+                DiffRegression::X86IsaNoteBumped { before, after } => {
+                    let prev =
+                        before.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
+                    let _ = writeln!(
+                        out,
+                        "  [ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level increased ({prev} -> x86-64-v{after})"
+                    );
+                }
             }
         }
     }
@@ -756,6 +791,13 @@ fn render_diff_text(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
             let _ = writeln!(
                 out,
                 "  [HARDENING] {control} improved ({before} -> {after})"
+            );
+        }
+        if let Some((before, after)) = diff.improvements.lowered_x86_isa_note {
+            let next = after.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
+            let _ = writeln!(
+                out,
+                "  [ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level lowered (x86-64-v{before} -> {next})"
             );
         }
     }
@@ -809,6 +851,9 @@ fn render_scan_markdown_with_limit(
         )
     };
     let _ = writeln!(out, "| Fortify | {fortify_md} |");
+    if let Some(gnu_props) = gnu_properties_label(&analysis.gnu_properties) {
+        let _ = writeln!(out, "| GNU Property | {} |", md_code(&gnu_props));
+    }
     if let Some(interp) = &analysis.interpreter {
         let _ = writeln!(out, "| Interpreter | {} |", md_code(interp));
     }
@@ -1015,6 +1060,13 @@ fn render_diff_markdown(baseline_label: &str, candidate_label: &str, diff: &Bina
                 md_code(after)
             );
         }
+        if let Some((before, after)) = diff.improvements.lowered_x86_isa_note {
+            let next = after.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
+            let _ = writeln!(
+                out,
+                "- Lowered `GNU_PROPERTY_X86_ISA_1_NEEDED` level: `x86-64-v{before}` -> `{next}`"
+            );
+        }
     }
 
     out
@@ -1176,7 +1228,7 @@ fn render_diff_json(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
 
     out.push_str("    \"hardening_improved\": [");
     if diff.improvements.hardening_improved.is_empty() {
-        out.push_str("]\n");
+        out.push_str("],\n");
     } else {
         out.push('\n');
         for (i, (ctrl, before, after)) in diff.improvements.hardening_improved.iter().enumerate() {
@@ -1193,7 +1245,20 @@ fn render_diff_json(baseline_label: &str, candidate_label: &str, diff: &BinaryDi
                 json_str(after)
             );
         }
-        out.push_str("    ]\n");
+        out.push_str("    ],\n");
+    }
+
+    match diff.improvements.lowered_x86_isa_note {
+        Some((before, after)) => {
+            let next = after.map_or_else(|| "null".to_string(), |v| v.to_string());
+            let _ = writeln!(
+                out,
+                "    \"lowered_x86_isa_note\": {{\"baseline\": {before}, \"candidate\": {next}}}"
+            );
+        }
+        None => {
+            out.push_str("    \"lowered_x86_isa_note\": null\n");
+        }
     }
 
     out.push_str("  }\n");
@@ -1252,6 +1317,22 @@ fn push_json_analysis_fields(
         "fortified_symbols",
         &analysis.fortified_symbols,
         true,
+    );
+    let isa_needed_json = analysis
+        .gnu_properties
+        .x86_isa_needed
+        .map_or_else(|| "null".to_string(), |v| v.to_string());
+    let isa_level_json = analysis
+        .gnu_properties
+        .x86_isa_level()
+        .map_or_else(|| "null".to_string(), |lvl| lvl.to_string());
+    let _ = writeln!(
+        out,
+        "{pad}\"gnu_properties\": {{\"cet_ibt\": {}, \"cet_shstk\": {}, \"aarch64_bti\": {}, \"aarch64_pac\": {}, \"x86_isa_needed\": {isa_needed_json}, \"x86_isa_level\": {isa_level_json}}},",
+        analysis.gnu_properties.cet_ibt,
+        analysis.gnu_properties.cet_shstk,
+        analysis.gnu_properties.aarch64_bti,
+        analysis.gnu_properties.aarch64_pac,
     );
 
     let _ = write!(out, "{pad}\"max_versions\": {{");
@@ -1479,6 +1560,38 @@ fn push_json_violation(
                 json_str(&message)
             );
         }
+        Violation::MissingCet => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"missing_cet\", \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(&message)
+            );
+        }
+        Violation::MissingBti => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"missing_bti\", \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(&message)
+            );
+        }
+        Violation::MissingPac => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"missing_pac\", \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(&message)
+            );
+        }
+        Violation::X86IsaNoteExceeded { found, max } => {
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"x86_isa_note_exceeded\", \"found\": {found}, \"max\": {max}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(&message)
+            );
+        }
     }
 }
 
@@ -1578,6 +1691,15 @@ fn push_json_regression(out: &mut String, indent: usize, reg: &DiffRegression, c
                 json_str(&message)
             );
         }
+        DiffRegression::X86IsaNoteBumped { before, after } => {
+            let before_json = before.map_or_else(|| "null".to_string(), |v| v.to_string());
+            let _ = writeln!(
+                out,
+                "{pad}{{\"rule_id\": {}, \"kind\": \"x86_isa_note_bumped\", \"before\": {before_json}, \"after\": {after}, \"message\": {}}}{comma}",
+                json_str(rule_id),
+                json_str(&message)
+            );
+        }
     }
 }
 
@@ -1663,6 +1785,26 @@ const CHECK_SARIF_RULES: &[SarifRule] = &[
         name: "ForbiddenTextrel",
         short_description: "Binary contains text relocations (DT_TEXTREL or DF_TEXTREL), requiring writable executable code at load time.",
     },
+    SarifRule {
+        id: "BC013",
+        name: "MissingCet",
+        short_description: "x86-64 binary lacks Intel CET (IBT and SHSTK) GNU property flags.",
+    },
+    SarifRule {
+        id: "BC014",
+        name: "MissingBti",
+        short_description: "AArch64 binary lacks ARM64 BTI GNU property flag.",
+    },
+    SarifRule {
+        id: "BC015",
+        name: "MissingPac",
+        short_description: "AArch64 binary lacks ARM64 PAC GNU property flag.",
+    },
+    SarifRule {
+        id: "BC016",
+        name: "X86IsaNoteExceeded",
+        short_description: "Binary GNU_PROPERTY_X86_ISA_1_NEEDED level exceeds the configured x86-64 ISA ceiling.",
+    },
 ];
 
 const DIFF_SARIF_RULES: &[SarifRule] = &[
@@ -1696,10 +1838,23 @@ const DIFF_SARIF_RULES: &[SarifRule] = &[
         name: "InterpreterChanged",
         short_description: "Candidate binary changed its PT_INTERP dynamic linker path.",
     },
+    SarifRule {
+        id: "BC107",
+        name: "X86IsaNoteBumped",
+        short_description: "Candidate binary raised its required GNU_PROPERTY_X86_ISA_1_NEEDED microarchitecture level.",
+    },
 ];
 
 fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
     let normalized_uri = normalize_sarif_uri(path_label);
+    let isa_needed_json = analysis
+        .gnu_properties
+        .x86_isa_needed
+        .map_or_else(|| "null".to_string(), |v| v.to_string());
+    let isa_level_json = analysis
+        .gnu_properties
+        .x86_isa_level()
+        .map_or_else(|| "null".to_string(), |lvl| lvl.to_string());
     let mut out = String::new();
     out.push_str("{\n");
     push_json_kv_str(&mut out, 2, "$schema", SARIF_SCHEMA_URI, true);
@@ -1710,7 +1865,7 @@ fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
     out.push_str("      \"invocations\": [{\"executionSuccessful\": true}],\n");
     let _ = writeln!(
         out,
-        "      \"artifacts\": [{{\"location\": {{\"uri\": {}}}}}],\n      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}, \"has_dt_relr\": {}, \"has_textrel\": {}, \"has_fortify_symbols\": {}}}",
+        "      \"artifacts\": [{{\"location\": {{\"uri\": {}}}}}],\n      \"results\": [],\n      \"properties\": {{\"command\": \"scan\", \"path\": {}, \"elf_type\": {}, \"machine\": {}, \"pie\": {}, \"relro\": {}, \"nx\": {}, \"stack_canary\": {}, \"has_dt_relr\": {}, \"has_textrel\": {}, \"has_fortify_symbols\": {}, \"gnu_properties\": {{\"cet_ibt\": {}, \"cet_shstk\": {}, \"aarch64_bti\": {}, \"aarch64_pac\": {}, \"x86_isa_needed\": {isa_needed_json}, \"x86_isa_level\": {isa_level_json}}}}}",
         json_str(&normalized_uri),
         json_str(path_label),
         json_str(&analysis.elf_type),
@@ -1721,7 +1876,11 @@ fn render_scan_sarif(path_label: &str, analysis: &BinaryAnalysis) -> String {
         analysis.hardening.stack_canary,
         analysis.has_dt_relr,
         analysis.has_textrel,
-        analysis.has_fortify_symbols()
+        analysis.has_fortify_symbols(),
+        analysis.gnu_properties.cet_ibt,
+        analysis.gnu_properties.cet_shstk,
+        analysis.gnu_properties.aarch64_bti,
+        analysis.gnu_properties.aarch64_pac
     );
     out.push_str("    }\n");
     out.push_str("  ]\n");
@@ -1825,8 +1984,11 @@ fn render_scan_github(path_label: &str, analysis: &BinaryAnalysis) -> String {
             .collect::<Vec<_>>()
             .join(", ")
     };
+    let gnu_prop_suffix = gnu_properties_label(&analysis.gnu_properties)
+        .map(|label| format!("; gnu-property={label}"))
+        .unwrap_or_default();
     let summary = format!(
-        "{} ({}, {}); PIE={}, RELRO={}, NX={}, canary={}, fortify={}{}; max-versions={}; distros={}/{} compatible",
+        "{} ({}, {}); PIE={}, RELRO={}, NX={}, canary={}, fortify={}{}{}; max-versions={}; distros={}/{} compatible",
         analysis.elf_type,
         analysis.machine,
         if analysis.is_dynamic {
@@ -1848,6 +2010,7 @@ fn render_scan_github(path_label: &str, analysis: &BinaryAnalysis) -> String {
         } else {
             ""
         },
+        gnu_prop_suffix,
         max_vers,
         ok_count,
         matrix.len()
@@ -1957,6 +2120,9 @@ fn hardening_short(analysis: &BinaryAnalysis) -> String {
     }
     if analysis.has_textrel {
         parts.push("textrel=present".to_string());
+    }
+    if let Some(gnu_props) = gnu_properties_label(&analysis.gnu_properties) {
+        parts.push(gnu_props);
     }
     parts.join(", ")
 }
@@ -2402,10 +2568,6 @@ fn push_sarif_artifacts(out: &mut String, uris: &[String]) {
 }
 
 fn render_batch_scan_sarif(entries: &[BatchScanEntry], skipped_non_elf: usize) -> String {
-    let uris: Vec<String> = entries
-        .iter()
-        .map(|e| normalize_sarif_uri(&e.path))
-        .collect();
     let mut out = String::new();
     out.push_str("{\n");
     push_json_kv_str(&mut out, 2, "$schema", SARIF_SCHEMA_URI, true);
@@ -2414,7 +2576,35 @@ fn render_batch_scan_sarif(entries: &[BatchScanEntry], skipped_non_elf: usize) -
     out.push_str("    {\n");
     push_sarif_tool(&mut out, 6, &[]);
     out.push_str("      \"invocations\": [{\"executionSuccessful\": true}],\n");
-    push_sarif_artifacts(&mut out, &uris);
+    out.push_str("      \"artifacts\": [");
+    if entries.is_empty() {
+        out.push_str("],\n");
+    } else {
+        out.push('\n');
+        for (i, entry) in entries.iter().enumerate() {
+            let comma = if i + 1 < entries.len() { "," } else { "" };
+            let uri = normalize_sarif_uri(&entry.path);
+            let props = &entry.analysis.gnu_properties;
+            let isa_needed_json = props
+                .x86_isa_needed
+                .map_or_else(|| "null".to_string(), |v| v.to_string());
+            let isa_level_json = props
+                .x86_isa_level()
+                .map_or_else(|| "null".to_string(), |lvl| lvl.to_string());
+            let _ = writeln!(
+                out,
+                "        {{\"location\": {{\"uri\": {}}}, \"properties\": {{\"elf_type\": {}, \"machine\": {}, \"gnu_properties\": {{\"cet_ibt\": {}, \"cet_shstk\": {}, \"aarch64_bti\": {}, \"aarch64_pac\": {}, \"x86_isa_needed\": {isa_needed_json}, \"x86_isa_level\": {isa_level_json}}}}}}}{comma}",
+                json_str(&uri),
+                json_str(&entry.analysis.elf_type),
+                json_str(&entry.analysis.machine),
+                props.cet_ibt,
+                props.cet_shstk,
+                props.aarch64_bti,
+                props.aarch64_pac,
+            );
+        }
+        out.push_str("      ],\n");
+    }
     out.push_str("      \"results\": [],\n");
     let _ = writeln!(
         out,
@@ -2648,6 +2838,22 @@ fn violation_summary_with_limit(
             "BC012",
             "text relocations forbidden, found DT_TEXTREL/DF_TEXTREL (recompile objects with -fPIC/-fPIE)".to_string(),
         ),
+        Violation::MissingCet => (
+            "BC013",
+            "Intel CET (IBT + SHSTK) required on x86-64, missing from PT_GNU_PROPERTY/.note.gnu.property (compile with -fcf-protection=full)".to_string(),
+        ),
+        Violation::MissingBti => (
+            "BC014",
+            "ARM64 BTI required on aarch64, missing from PT_GNU_PROPERTY/.note.gnu.property (compile with -mbranch-protection=bti or standard)".to_string(),
+        ),
+        Violation::MissingPac => (
+            "BC015",
+            "ARM64 PAC required on aarch64, missing from PT_GNU_PROPERTY/.note.gnu.property (compile with -mbranch-protection=pac-ret or standard)".to_string(),
+        ),
+        Violation::X86IsaNoteExceeded { found, max } => (
+            "BC016",
+            format!("GNU_PROPERTY_X86_ISA_1_NEEDED requires x86-64-v{found}, exceeding max x86-64-v{max}"),
+        ),
     }
 }
 
@@ -2703,6 +2909,15 @@ fn regression_summary(reg: &DiffRegression) -> (&'static str, String) {
             let next = candidate.as_deref().unwrap_or("none");
             ("BC106", format!("PT_INTERP changed ({prev} -> {next})"))
         }
+        DiffRegression::X86IsaNoteBumped { before, after } => {
+            let prev = before.map_or_else(|| "none".to_string(), |lvl| format!("x86-64-v{lvl}"));
+            (
+                "BC107",
+                format!(
+                    "GNU_PROPERTY_X86_ISA_1_NEEDED level increased ({prev} -> x86-64-v{after})"
+                ),
+            )
+        }
     }
 }
 
@@ -2741,10 +2956,49 @@ fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     if policy.require_fortify {
         rules.push("require-fortify".to_string());
     }
+    if policy.require_cet {
+        rules.push("require-cet".to_string());
+    }
+    if policy.require_bti {
+        rules.push("require-bti".to_string());
+    }
+    if policy.require_pac {
+        rules.push("require-pac".to_string());
+    }
+    if let Some(max_isa) = policy.max_x86_isa {
+        rules.push(format!("max-x86-isa=v{max_isa}"));
+    }
     if let Some(libc) = policy.effective_target_libc() {
         rules.push(format!("target-libc={}", libc.as_str()));
     }
     rules
+}
+
+fn gnu_properties_label(props: &GnuProperties) -> Option<String> {
+    if props.is_empty() {
+        return None;
+    }
+    let mut parts = Vec::new();
+    if props.cet_ibt || props.cet_shstk {
+        let mut cet = Vec::new();
+        if props.cet_ibt {
+            cet.push("IBT");
+        }
+        if props.cet_shstk {
+            cet.push("SHSTK");
+        }
+        parts.push(format!("CET={}", cet.join("+")));
+    }
+    if props.aarch64_bti {
+        parts.push("BTI=yes".to_string());
+    }
+    if props.aarch64_pac {
+        parts.push("PAC=yes".to_string());
+    }
+    if let Some(level) = props.x86_isa_level() {
+        parts.push(format!("x86-64-v{level}"));
+    }
+    Some(parts.join(", "))
 }
 
 fn endian_label(e: Endianness) -> &'static str {

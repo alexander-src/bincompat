@@ -36,6 +36,7 @@ const SUBCOMMANDS: &str = "scan check diff targets completions help";
 const FORMAT_VALUES: &str = "text json markdown sarif github";
 const TARGETS_FORMAT_VALUES: &str = "text json markdown github";
 const RELRO_VALUES: &str = "partial full";
+const X86_ISA_VALUES: &str = "v1 v2 v3 v4";
 const SHELL_VALUES: &str = "bash zsh fish";
 
 const SCAN_FLAGS: &str = "-r --recursive --format -o --out --all-symbols -h --help";
@@ -43,6 +44,7 @@ const CHECK_FLAGS: &str = "\
 -c --config --target --max-glibc --max-glibcxx --max-cxxabi --max-version \
 --forbid-abi-tag --forbid-needed --allow-needed --forbid-rpath --forbid-textrel \
 --require-pie --require-relro --require-nx --require-canary --require-fortify \
+--require-cet --require-bti --require-pac --max-x86-isa \
 --require-hardening -r --recursive --fail-fast --all-symbols --format -o --out \
 -q --quiet -h --help";
 const DIFF_FLAGS: &str = "--format -o --out -q --quiet -h --help";
@@ -106,6 +108,13 @@ fn render_bash(target_ids: &str) -> String {
     let _ = writeln!(
         out,
         "            COMPREPLY=( $(compgen -W \"{RELRO_VALUES}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            return 0");
+    let _ = writeln!(out, "            ;;");
+    let _ = writeln!(out, "        --max-x86-isa)");
+    let _ = writeln!(
+        out,
+        "            COMPREPLY=( $(compgen -W \"{X86_ISA_VALUES}\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "            ;;");
@@ -323,6 +332,22 @@ fn render_zsh(target_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                        '--require-fortify[Require _FORTIFY_SOURCE symbols]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-cet[Require Intel CET IBT and SHSTK on x86-64]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-bti[Require ARM64 BTI on AArch64]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--require-pac[Require ARM64 PAC on AArch64]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--max-x86-isa=[Max x86-64 ISA level]:level:({X86_ISA_VALUES})' \\"
     );
     let _ = writeln!(
         out,
@@ -548,6 +573,22 @@ fn render_fish(target_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l require-cet -d 'Require Intel CET IBT and SHSTK on x86-64'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l require-bti -d 'Require ARM64 BTI on AArch64'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l require-pac -d 'Require ARM64 PAC on AArch64'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l max-x86-isa -r -a '{X86_ISA_VALUES}' -d 'Max x86-64 ISA level'"
+    );
+    let _ = writeln!(
+        out,
         "complete -c bincompat -n '__fish_seen_subcommand_from check' -l require-hardening -d 'Require PIE, full RELRO, NX, canary'"
     );
     let _ = writeln!(
@@ -676,6 +717,10 @@ mod tests {
             "require-nx",
             "require-canary",
             "require-fortify",
+            "require-cet",
+            "require-bti",
+            "require-pac",
+            "max-x86-isa",
             "require-hardening",
             "help",
         ];
@@ -708,6 +753,12 @@ mod tests {
                 assert!(
                     script.contains(relro),
                     "{shell:?} completion missing relro level {relro}"
+                );
+            }
+            for isa in ["v1", "v2", "v3", "v4"] {
+                assert!(
+                    script.contains(isa),
+                    "{shell:?} completion missing x86 ISA level {isa}"
                 );
             }
             assert!(

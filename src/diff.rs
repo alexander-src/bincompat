@@ -35,6 +35,10 @@ pub enum DiffRegression {
         baseline: Option<String>,
         candidate: Option<String>,
     },
+    X86IsaNoteBumped {
+        before: Option<u8>,
+        after: u8,
+    },
 }
 
 /// Non-failing improvements or dependency removals observed between baseline and candidate.
@@ -45,6 +49,7 @@ pub struct DiffImprovements {
     pub removed_abi_tags: Vec<(String, String)>,
     pub removed_rpath: Vec<(String, String)>,
     pub hardening_improved: Vec<(String, String, String)>,
+    pub lowered_x86_isa_note: Option<(u8, Option<u8>)>,
 }
 
 impl DiffImprovements {
@@ -54,6 +59,7 @@ impl DiffImprovements {
             && self.removed_abi_tags.is_empty()
             && self.removed_rpath.is_empty()
             && self.hardening_improved.is_empty()
+            && self.lowered_x86_isa_note.is_none()
     }
 }
 
@@ -292,12 +298,58 @@ pub fn diff_analyses(baseline: &BinaryAnalysis, candidate: &BinaryAnalysis) -> B
         ));
     }
 
+    let bg = baseline.gnu_properties;
+    let cg = candidate.gnu_properties;
+    for (control, base_has, cand_has) in [
+        ("cet-ibt", bg.cet_ibt, cg.cet_ibt),
+        ("cet-shstk", bg.cet_shstk, cg.cet_shstk),
+        ("aarch64-bti", bg.aarch64_bti, cg.aarch64_bti),
+        ("aarch64-pac", bg.aarch64_pac, cg.aarch64_pac),
+    ] {
+        if base_has && !cand_has {
+            regressions.push(DiffRegression::HardeningRegressed {
+                control: control.to_string(),
+                baseline: "present".to_string(),
+                candidate: "absent".to_string(),
+            });
+        } else if !base_has && cand_has {
+            improvements.hardening_improved.push((
+                control.to_string(),
+                "absent".to_string(),
+                "present".to_string(),
+            ));
+        }
+    }
+
     // 6. Dynamic linker / interpreter (PT_INTERP) changes
     if baseline.interpreter != candidate.interpreter {
         regressions.push(DiffRegression::InterpreterChanged {
             baseline: baseline.interpreter.clone(),
             candidate: candidate.interpreter.clone(),
         });
+    }
+
+    // 7. GNU_PROPERTY_X86_ISA_1_NEEDED microarchitecture level bumps and reductions
+    match (bg.x86_isa_level(), cg.x86_isa_level()) {
+        (Some(before), Some(after)) if after > before => {
+            regressions.push(DiffRegression::X86IsaNoteBumped {
+                before: Some(before),
+                after,
+            });
+        }
+        (None, Some(after)) if after > 1 => {
+            regressions.push(DiffRegression::X86IsaNoteBumped {
+                before: None,
+                after,
+            });
+        }
+        (Some(before), Some(after)) if after < before => {
+            improvements.lowered_x86_isa_note = Some((before, Some(after)));
+        }
+        (Some(before), None) if before > 1 => {
+            improvements.lowered_x86_isa_note = Some((before, None));
+        }
+        _ => {}
     }
 
     BinaryDiff {

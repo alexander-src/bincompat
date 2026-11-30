@@ -2,8 +2,8 @@ use std::fs;
 use std::process::Command;
 
 use bincompat::{
-    analyze_bytes, analyze_file, BincompatError, Endianness, NxStatus, PieStatus, Policy,
-    RelroStatus, Version, VersionTag, Violation,
+    analyze_bytes, analyze_file, BincompatError, Endianness, GnuProperties, NxStatus, PieStatus,
+    Policy, RelroStatus, Version, VersionTag, Violation,
 };
 
 struct StrTab {
@@ -2369,4 +2369,392 @@ fn concatenates_multiple_dt_rpath_and_dt_runpath_entries_in_order() {
     let report = analyze_bytes(&elf).unwrap();
     assert_eq!(report.rpath.as_deref(), Some("/opt/r1:/opt/r2"));
     assert_eq!(report.runpath.as_deref(), Some("$ORIGIN/lib:/opt/a:/opt/b"));
+}
+
+fn build_gnu_property_note_bytes(le: bool, items: &[(u32, Vec<u8>)]) -> Vec<u8> {
+    let mut desc = Vec::new();
+    for (pr_type, data) in items {
+        put_u32(&mut desc, *pr_type, le);
+        put_u32(&mut desc, u32::try_from(data.len()).unwrap(), le);
+        desc.extend_from_slice(data);
+        while desc.len() % 8 != 0 {
+            desc.push(0);
+        }
+    }
+    let mut note = Vec::new();
+    put_u32(&mut note, 4, le); // n_namesz = "GNU\0"
+    put_u32(&mut note, u32::try_from(desc.len()).unwrap(), le);
+    put_u32(&mut note, 5, le); // NT_GNU_PROPERTY_TYPE_0
+    note.extend_from_slice(b"GNU\0");
+    note.extend_from_slice(&desc);
+    note
+}
+
+fn u32_bytes(v: u32, le: bool) -> Vec<u8> {
+    if le {
+        v.to_le_bytes().to_vec()
+    } else {
+        v.to_be_bytes().to_vec()
+    }
+}
+
+fn build_pt_gnu_property_elf(le: bool, e_machine: u16, note_bytes: &[u8], p_align: u64) -> Vec<u8> {
+    let mut elf = vec![0u8; 64 + 56];
+    let note_off = elf.len() as u64;
+    elf.extend_from_slice(note_bytes);
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, if le { 1 } else { 2 }, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3, le); // ET_DYN
+    put_u16(&mut ehdr, e_machine, le);
+    put_u32(&mut ehdr, 1, le);
+    put_u64(&mut ehdr, 0x1000, le);
+    put_u64(&mut ehdr, 64, le); // e_phoff
+    put_u64(&mut ehdr, 0, le); // e_shoff (stripped sections; PT_GNU_PROPERTY works without shdrs)
+    put_u32(&mut ehdr, 0, le);
+    put_u16(&mut ehdr, 64, le);
+    put_u16(&mut ehdr, 56, le);
+    put_u16(&mut ehdr, 1, le);
+    put_u16(&mut ehdr, 64, le);
+    put_u16(&mut ehdr, 0, le);
+    put_u16(&mut ehdr, 0, le);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    let mut ph = Vec::with_capacity(56);
+    put_u32(&mut ph, 0x6474_e553, le); // PT_GNU_PROPERTY
+    put_u32(&mut ph, 4, le); // PF_R
+    put_u64(&mut ph, note_off, le);
+    put_u64(&mut ph, note_off, le);
+    put_u64(&mut ph, note_off, le);
+    put_u64(&mut ph, note_bytes.len() as u64, le);
+    put_u64(&mut ph, note_bytes.len() as u64, le);
+    put_u64(&mut ph, p_align, le);
+    elf[64..120].copy_from_slice(&ph);
+    elf
+}
+
+fn push_named_shdr(
+    buf: &mut Vec<u8>,
+    le: bool,
+    sh_name: u32,
+    sh_type: u32,
+    sh_offset: u64,
+    sh_size: u64,
+    sh_addralign: u64,
+) {
+    put_u32(buf, sh_name, le);
+    put_u32(buf, sh_type, le);
+    put_u64(buf, 0, le);
+    put_u64(buf, 0, le);
+    put_u64(buf, sh_offset, le);
+    put_u64(buf, sh_size, le);
+    put_u32(buf, 0, le);
+    put_u32(buf, 0, le);
+    put_u64(buf, sh_addralign, le);
+    put_u64(buf, 0, le);
+}
+
+#[test]
+fn parses_gnu_property_notes_across_endianness_pt_and_sht_note_fallback() {
+    let dir = std::env::temp_dir().join(format!("bincompat_gnu_prop_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    for le in [true, false] {
+        // 1. x86-64 PT_GNU_PROPERTY with CET (IBT + SHSTK), x86-64-v3 ISA note, plus
+        //    zero-byte and 8-byte unknown GNU properties interleaved to test alignment.
+        let x86_note = build_gnu_property_note_bytes(
+            le,
+            &[
+                (2, vec![]),                       // GNU_PROPERTY_NO_COPY_ON_PROTECTED (0 bytes)
+                (0xc000_0002, u32_bytes(0x3, le)), // X86_FEATURE_1_AND: IBT | SHSTK
+                (1, vec![0x10; 8]),                // GNU_PROPERTY_STACK_SIZE (8 bytes)
+                (0xc000_8002, u32_bytes(0x7, le)), // X86_ISA_1_NEEDED: v1 | v2 | v3
+            ],
+        );
+        let x86_elf = build_pt_gnu_property_elf(le, 62, &x86_note, 8);
+        let x86_report = analyze_bytes(&x86_elf).unwrap();
+        assert_eq!(x86_report.machine, "x86-64");
+        assert_eq!(
+            x86_report.gnu_properties,
+            GnuProperties {
+                cet_ibt: true,
+                cet_shstk: true,
+                aarch64_bti: false,
+                aarch64_pac: false,
+                x86_isa_needed: Some(0x7),
+            }
+        );
+        assert!(x86_report.gnu_properties.has_cet());
+        assert_eq!(x86_report.gnu_properties.x86_isa_level(), Some(3));
+        assert!(!x86_report.gnu_properties.is_empty());
+
+        // Verify streaming analyze_file produces identical GnuProperties.
+        let x86_path = dir.join(format!("x86_pt_{le}.elf"));
+        fs::write(&x86_path, &x86_elf).unwrap();
+        assert_eq!(analyze_file(&x86_path).unwrap(), x86_report);
+
+        // 2. AArch64 PT_GNU_PROPERTY with BTI + PAC.
+        let arm_note = build_gnu_property_note_bytes(le, &[(0xc000_0000, u32_bytes(0x3, le))]);
+        let arm_elf = build_pt_gnu_property_elf(le, 183, &arm_note, 8);
+        let arm_report = analyze_bytes(&arm_elf).unwrap();
+        assert_eq!(arm_report.machine, "aarch64");
+        assert_eq!(
+            arm_report.gnu_properties,
+            GnuProperties {
+                cet_ibt: false,
+                cet_shstk: false,
+                aarch64_bti: true,
+                aarch64_pac: true,
+                x86_isa_needed: None,
+            }
+        );
+        assert_eq!(arm_report.gnu_properties.x86_isa_level(), None);
+
+        // 3. ET_REL object file without program headers: fallback to SHT_NOTE (.note.gnu.property)
+        //    alongside an unrelated .note.ABI-tag SHT_NOTE section.
+        let mut abi_note = Vec::new();
+        put_u32(&mut abi_note, 4, le);
+        put_u32(&mut abi_note, 16, le);
+        put_u32(&mut abi_note, 1, le); // NT_GNU_ABI_TAG
+        abi_note.extend_from_slice(b"GNU\0");
+        abi_note.extend_from_slice(&[0u8; 16]);
+
+        let rel_prop_note = build_gnu_property_note_bytes(
+            le,
+            &[
+                (0xc000_0002, u32_bytes(0x1, le)), // IBT only (no SHSTK)
+                (0xc000_8002, u32_bytes(0xf, le)), // x86-64-v4
+            ],
+        );
+
+        let mut shstr = StrTab::new();
+        let n_shstrtab = shstr.push(".shstrtab");
+        let n_abi = shstr.push(".note.ABI-tag");
+        let n_prop = shstr.push(".note.gnu.property");
+
+        let mut rel_elf = vec![0u8; 64];
+        let shstr_off = rel_elf.len() as u64;
+        rel_elf.extend_from_slice(&shstr.bytes);
+        while rel_elf.len() % 8 != 0 {
+            rel_elf.push(0);
+        }
+        let abi_off = rel_elf.len() as u64;
+        rel_elf.extend_from_slice(&abi_note);
+        while rel_elf.len() % 8 != 0 {
+            rel_elf.push(0);
+        }
+        let prop_off = rel_elf.len() as u64;
+        rel_elf.extend_from_slice(&rel_prop_note);
+
+        let shoff = rel_elf.len() as u64;
+        push_named_shdr(&mut rel_elf, le, 0, 0, 0, 0, 0);
+        push_named_shdr(
+            &mut rel_elf,
+            le,
+            n_shstrtab,
+            3,
+            shstr_off,
+            shstr.bytes.len() as u64,
+            1,
+        );
+        push_named_shdr(
+            &mut rel_elf,
+            le,
+            n_abi,
+            7,
+            abi_off,
+            abi_note.len() as u64,
+            4,
+        );
+        push_named_shdr(
+            &mut rel_elf,
+            le,
+            n_prop,
+            7,
+            prop_off,
+            rel_prop_note.len() as u64,
+            8,
+        );
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, if le { 1 } else { 2 }, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 1, le); // ET_REL
+        put_u16(&mut ehdr, 62, le);
+        put_u32(&mut ehdr, 1, le);
+        put_u64(&mut ehdr, 0, le);
+        put_u64(&mut ehdr, 0, le); // no phdrs
+        put_u64(&mut ehdr, shoff, le);
+        put_u32(&mut ehdr, 0, le);
+        put_u16(&mut ehdr, 64, le);
+        put_u16(&mut ehdr, 56, le);
+        put_u16(&mut ehdr, 0, le);
+        put_u16(&mut ehdr, 64, le);
+        put_u16(&mut ehdr, 4, le);
+        put_u16(&mut ehdr, 1, le); // e_shstrndx = 1 (.shstrtab)
+        rel_elf[0..64].copy_from_slice(&ehdr);
+
+        let rel_report = analyze_bytes(&rel_elf).unwrap();
+        assert_eq!(rel_report.elf_type, "ET_REL");
+        assert!(rel_report.gnu_properties.cet_ibt);
+        assert!(!rel_report.gnu_properties.cet_shstk);
+        assert!(!rel_report.gnu_properties.has_cet());
+        assert_eq!(rel_report.gnu_properties.x86_isa_needed, Some(0xf));
+        assert_eq!(rel_report.gnu_properties.x86_isa_level(), Some(4));
+
+        // 4. SHT_NOTE fallback without .shstrtab (e_shstrndx == 0): matches GNU\0 + type 5.
+        let mut no_shstr_rel = rel_elf.clone();
+        no_shstr_rel[62..64].copy_from_slice(&0u16.to_le_bytes());
+        let no_shstr_report = analyze_bytes(&no_shstr_rel).unwrap();
+        assert_eq!(no_shstr_report.gnu_properties, rel_report.gnu_properties);
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn rejects_malformed_truncated_and_misaligned_gnu_property_notes_without_panicking() {
+    // 1. Truncated note header (<12 bytes) in PT_GNU_PROPERTY
+    let short_hdr = build_pt_gnu_property_elf(true, 62, &[1, 2, 3, 4], 8);
+    assert!(matches!(
+        analyze_bytes(&short_hdr),
+        Err(BincompatError::CorruptSection(_))
+    ));
+
+    // 2. PT_GNU_PROPERTY p_filesz extending past EOF
+    let mut oob = build_pt_gnu_property_elf(true, 62, &[0u8; 16], 8);
+    oob[64 + 32..64 + 40].copy_from_slice(&4096u64.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&oob),
+        Err(BincompatError::CorruptSection(_))
+    ));
+
+    // 3. Malicious huge n_namesz / n_descsz (overflow/bounds check)
+    let mut huge_namesz = Vec::new();
+    put_u32(&mut huge_namesz, u32::MAX, true);
+    put_u32(&mut huge_namesz, 16, true);
+    put_u32(&mut huge_namesz, 5, true);
+    let huge_name_elf = build_pt_gnu_property_elf(true, 62, &huge_namesz, 8);
+    assert!(matches!(
+        analyze_bytes(&huge_name_elf),
+        Err(BincompatError::CorruptSection(_))
+    ));
+
+    let mut huge_descsz = Vec::new();
+    put_u32(&mut huge_descsz, 4, true);
+    put_u32(&mut huge_descsz, u32::MAX, true);
+    put_u32(&mut huge_descsz, 5, true);
+    huge_descsz.extend_from_slice(b"GNU\0");
+    let huge_desc_elf = build_pt_gnu_property_elf(true, 62, &huge_descsz, 8);
+    assert!(matches!(
+        analyze_bytes(&huge_desc_elf),
+        Err(BincompatError::CorruptSection(_))
+    ));
+
+    // 4. Truncated property item header (<8 bytes) inside descriptor
+    let mut trunc_item = Vec::new();
+    put_u32(&mut trunc_item, 4, true);
+    put_u32(&mut trunc_item, 4, true);
+    put_u32(&mut trunc_item, 5, true);
+    trunc_item.extend_from_slice(b"GNU\0");
+    trunc_item.extend_from_slice(&[0xaa, 0xbb, 0xcc, 0xdd]);
+    let trunc_item_elf = build_pt_gnu_property_elf(true, 62, &trunc_item, 8);
+    assert!(matches!(
+        analyze_bytes(&trunc_item_elf),
+        Err(BincompatError::CorruptSection(_))
+    ));
+
+    // 5. pr_datasz exceeding descriptor bounds
+    let mut oob_prop = Vec::new();
+    put_u32(&mut oob_prop, 4, true);
+    put_u32(&mut oob_prop, 16, true);
+    put_u32(&mut oob_prop, 5, true);
+    oob_prop.extend_from_slice(b"GNU\0");
+    put_u32(&mut oob_prop, 0xc000_0002, true);
+    put_u32(&mut oob_prop, 64, true); // exceeds 16-byte descriptor
+    oob_prop.extend_from_slice(&[0u8; 8]);
+    let oob_prop_elf = build_pt_gnu_property_elf(true, 62, &oob_prop, 8);
+    assert!(matches!(
+        analyze_bytes(&oob_prop_elf),
+        Err(BincompatError::CorruptSection(_))
+    ));
+
+    // 6. Misaligned property item end (pr_datasz = 4 needs 16 aligned bytes, only 12 present)
+    let mut misaligned = Vec::new();
+    put_u32(&mut misaligned, 4, true);
+    put_u32(&mut misaligned, 12, true);
+    put_u32(&mut misaligned, 5, true);
+    misaligned.extend_from_slice(b"GNU\0");
+    put_u32(&mut misaligned, 0xc000_0002, true);
+    put_u32(&mut misaligned, 4, true);
+    put_u32(&mut misaligned, 3, true);
+    let misaligned_elf = build_pt_gnu_property_elf(true, 62, &misaligned, 8);
+    assert!(matches!(
+        analyze_bytes(&misaligned_elf),
+        Err(BincompatError::CorruptSection(_))
+    ));
+
+    // 7. Corrupt .note.gnu.property SHT_NOTE section (no PT_GNU_PROPERTY) returns CorruptSection
+    let mut shstr = StrTab::new();
+    let n_shstrtab = shstr.push(".shstrtab");
+    let n_prop = shstr.push(".note.gnu.property");
+    let mut bad_rel = vec![0u8; 64];
+    let shstr_off = bad_rel.len() as u64;
+    bad_rel.extend_from_slice(&shstr.bytes);
+    while bad_rel.len() % 8 != 0 {
+        bad_rel.push(0);
+    }
+    let prop_off = bad_rel.len() as u64;
+    bad_rel.extend_from_slice(&[0xff; 6]); // truncated note header
+    while bad_rel.len() % 8 != 0 {
+        bad_rel.push(0);
+    }
+    let shoff = bad_rel.len() as u64;
+    push_named_shdr(&mut bad_rel, true, 0, 0, 0, 0, 0);
+    push_named_shdr(
+        &mut bad_rel,
+        true,
+        n_shstrtab,
+        3,
+        shstr_off,
+        shstr.bytes.len() as u64,
+        1,
+    );
+    push_named_shdr(&mut bad_rel, true, n_prop, 7, prop_off, 6, 8);
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 1, true);
+    put_u16(&mut ehdr, 62, true);
+    put_u32(&mut ehdr, 1, true);
+    put_u64(&mut ehdr, 0, true);
+    put_u64(&mut ehdr, 0, true);
+    put_u64(&mut ehdr, shoff, true);
+    put_u32(&mut ehdr, 0, true);
+    put_u16(&mut ehdr, 64, true);
+    put_u16(&mut ehdr, 56, true);
+    put_u16(&mut ehdr, 0, true);
+    put_u16(&mut ehdr, 64, true);
+    put_u16(&mut ehdr, 3, true);
+    put_u16(&mut ehdr, 1, true);
+    bad_rel[0..64].copy_from_slice(&ehdr);
+    assert!(matches!(
+        analyze_bytes(&bad_rel),
+        Err(BincompatError::CorruptSection(_))
+    ));
+
+    // 8. Byte-by-byte truncation of a valid PT_GNU_PROPERTY binary never panics
+    let valid_note = build_gnu_property_note_bytes(
+        true,
+        &[
+            (0xc000_0002, u32_bytes(0x3, true)),
+            (0xc000_8002, u32_bytes(0x7, true)),
+        ],
+    );
+    let valid_elf = build_pt_gnu_property_elf(true, 62, &valid_note, 8);
+    for len in 0..valid_elf.len() {
+        let _ = analyze_bytes(&valid_elf[..len]);
+    }
 }
