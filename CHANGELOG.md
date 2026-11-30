@@ -2,6 +2,13 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.10.0] - 2026-11-30
+
+### RFC 4180 CSV Export for `diff` and Machine-Readable `explain` and `targets` Catalogs
+- Added strict RFC 4180 `--format csv` on `bincompat diff` (`render_diff_csv`, `render_batch_diff_csv` in `src/report.rs`) covering single-binary comparisons, saved `scan`/`exports` JSON snapshots, exported DSO ABI checks (`--check-exports`, `BC201`..`BC203`), and `-r` recursive directory sweeps, emitting deterministic sorted rows with header `path,baseline,candidate,status,change_kind,rule_id,subject,detail` and exact RFC 4180 quoting (#36).
+- Added `--format markdown` (alias `md`) and strict RFC 4180 `--format csv` on `bincompat explain` (`src/explain.rs`) for both single-rule lookups and full 26-rule (`BC001`..`BC016`, `BC101`..`BC107`, `BC201`..`BC203`) `--list` catalog exports (`id,category,name,summary,elf_surface,why,remediation,cli_flags`) (#36).
+- Added strict RFC 4180 `--format csv` on `bincompat targets` (`render_targets_csv` in `src/report.rs`, backed by `target_aliases` in `src/distro.rs`) exporting all 15 built-in Linux targets (14 glibc baselines plus `alpine`/musl) with header `id,display_name,libc,glibc,glibcxx,supports_dt_relr,aliases`, wired across CLI help, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), `bincompat man`, `README.md`, and integration tests in `tests/diff_csv_and_catalogs.rs` (#36).
+
 ## [0.9.0] - 2026-11-30
 
 ### RFC 4180 CSV Output for `scan`, `check`, and `exports`, plus `exports --summary`
