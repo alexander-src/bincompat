@@ -1,3 +1,5 @@
+use std::cmp::Reverse;
+use std::collections::BTreeMap;
 use std::fmt::Write;
 use std::io::Write as IoWrite;
 use std::sync::OnceLock;
@@ -33,6 +35,7 @@ pub enum OutputFormat {
     Html,
     Junit,
     Csv,
+    Dot,
 }
 
 impl OutputFormat {
@@ -46,8 +49,9 @@ impl OutputFormat {
             "html" => Ok(Self::Html),
             "junit" | "junit-xml" => Ok(Self::Junit),
             "csv" => Ok(Self::Csv),
+            "dot" | "graphviz" => Ok(Self::Dot),
             _ => Err(BincompatError::InvalidArgument(format!(
-                "unknown --format '{spec}' (expected text, json, markdown, sarif, github, html, junit, or csv)"
+                "unknown --format '{spec}' (expected text, json, markdown, sarif, github, html, junit, csv, or dot)"
             ))),
         }
     }
@@ -62,6 +66,7 @@ impl OutputFormat {
             Self::Html => "html",
             Self::Junit => "junit",
             Self::Csv => "csv",
+            Self::Dot => "dot",
         }
     }
 }
@@ -117,6 +122,7 @@ pub fn render_scan_with_options(
         OutputFormat::Html => render_scan_html(path_label, analysis, symbol_limit),
         OutputFormat::Junit => render_scan_junit(path_label, analysis),
         OutputFormat::Csv => render_scan_csv(path_label, analysis),
+        OutputFormat::Dot => render_scan_text_with_limit(path_label, analysis, symbol_limit),
     }
 }
 
@@ -160,6 +166,9 @@ pub fn render_check_with_options(
         OutputFormat::Html => render_check_html(path_label, analysis, policy, eval, symbol_limit),
         OutputFormat::Junit => render_check_junit_with_limit(path_label, eval, symbol_limit),
         OutputFormat::Csv => render_check_csv(path_label, analysis, eval, symbol_limit),
+        OutputFormat::Dot => {
+            render_check_text_with_limit(path_label, analysis, policy, eval, symbol_limit)
+        }
     }
 }
 
@@ -178,7 +187,9 @@ pub fn render_diff(
         OutputFormat::Github => render_diff_github(baseline_label, candidate_label, diff),
         OutputFormat::Html => render_diff_html(baseline_label, candidate_label, diff),
         OutputFormat::Junit => render_diff_junit(baseline_label, candidate_label, diff),
-        OutputFormat::Csv => render_diff_text(baseline_label, candidate_label, diff),
+        OutputFormat::Csv | OutputFormat::Dot => {
+            render_diff_text(baseline_label, candidate_label, diff)
+        }
     }
 }
 
@@ -192,7 +203,7 @@ pub fn render_batch_diff(format: OutputFormat, report: &BatchDiffReport) -> Stri
         OutputFormat::Github => render_batch_diff_github(report),
         OutputFormat::Html => render_batch_diff_html(report),
         OutputFormat::Junit => render_batch_diff_junit(report),
-        OutputFormat::Csv => render_batch_diff_text(report),
+        OutputFormat::Csv | OutputFormat::Dot => render_batch_diff_text(report),
     }
 }
 
@@ -257,6 +268,12 @@ pub fn render_batch_scan_with_report_options(
         ),
         OutputFormat::Junit => render_batch_scan_junit(entries),
         OutputFormat::Csv => render_batch_scan_csv(entries),
+        OutputFormat::Dot => render_batch_scan_text(
+            entries,
+            options.skipped_non_elf,
+            options.excluded,
+            options.all_symbols,
+        ),
     }
 }
 
@@ -490,6 +507,14 @@ fn render_batch_check_inner(
         ),
         OutputFormat::Junit => render_batch_check_junit(entries, symbol_limit, tree_ctx),
         OutputFormat::Csv => render_batch_check_csv(entries, symbol_limit, tree_ctx),
+        OutputFormat::Dot => render_batch_check_text(
+            entries,
+            policy,
+            options.skipped_non_elf,
+            options.excluded,
+            symbol_limit,
+            tree_ctx,
+        ),
     }
 }
 
@@ -569,7 +594,11 @@ pub fn render_targets(format: OutputFormat) -> String {
             let _ = writeln!(out, "}}");
             out
         }
-        OutputFormat::Markdown | OutputFormat::Sarif | OutputFormat::Junit | OutputFormat::Csv => {
+        OutputFormat::Markdown
+        | OutputFormat::Sarif
+        | OutputFormat::Junit
+        | OutputFormat::Csv
+        | OutputFormat::Dot => {
             let mut out = String::new();
             let _ = writeln!(out, "## bincompat targets\n");
             let _ = writeln!(out, "| Target | Distro | GLIBC | GLIBCXX | DT_RELR |");
@@ -5533,6 +5562,646 @@ fn write_batch_check_csv<W: IoWrite + ?Sized>(
     Ok(())
 }
 
+const FLEET_SUMMARY_TOP_LIMIT: usize = 20;
+const FLEET_SUMMARY_CSV_HEADER: &str = "section,key,count\n";
+
+/// Mode of a fleet-wide ABI summary (`scan` vs `check`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum FleetSummaryMode {
+    Scan,
+    Check,
+}
+
+impl FleetSummaryMode {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Scan => "scan",
+            Self::Check => "check",
+        }
+    }
+}
+
+/// One labeled histogram bucket sorted descending by `count`, then ascending by `key`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct SummaryCountBucket {
+    pub key: String,
+    pub count: usize,
+}
+
+/// Fleet-wide ABI, hardening, and policy summary produced by
+/// `bincompat scan --summary` and `bincompat check --summary`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct FleetSummary {
+    pub mode: FleetSummaryMode,
+    pub tree_mode: bool,
+    pub total_binaries: usize,
+    pub passed: usize,
+    pub warned: usize,
+    pub failed: usize,
+    pub total_violations: usize,
+    pub suppressed_symbols: usize,
+    pub missing_libraries: Vec<String>,
+    pub fail_on_missing: bool,
+    pub skipped_non_elf: usize,
+    pub excluded: usize,
+    pub by_arch: Vec<SummaryCountBucket>,
+    pub by_kind: Vec<SummaryCountBucket>,
+    pub glibc_histogram: Vec<SummaryCountBucket>,
+    pub glibcxx_histogram: Vec<SummaryCountBucket>,
+    pub rule_counts: Vec<SummaryCountBucket>,
+    pub top_offending_symbols: Vec<SummaryCountBucket>,
+    pub top_offending_binaries: Vec<SummaryCountBucket>,
+}
+
+fn sorted_buckets(map: BTreeMap<String, usize>, limit: Option<usize>) -> Vec<SummaryCountBucket> {
+    let mut out: Vec<SummaryCountBucket> = map
+        .into_iter()
+        .map(|(key, count)| SummaryCountBucket { key, count })
+        .collect();
+    out.sort_by(|a, b| {
+        Reverse(a.count)
+            .cmp(&Reverse(b.count))
+            .then_with(|| a.key.cmp(&b.key))
+    });
+    if let Some(max_items) = limit {
+        out.truncate(max_items);
+    }
+    out
+}
+
+fn violation_rule_id(violation: &Violation) -> &'static str {
+    match violation {
+        Violation::VersionExceeded { .. } => "BC001",
+        Violation::ForbiddenAbiTag { .. } => "BC002",
+        Violation::ForbiddenRpath { .. } => "BC003",
+        Violation::MissingPie { .. } => "BC004",
+        Violation::InsufficientRelro { .. } => "BC005",
+        Violation::MissingNx { .. } => "BC006",
+        Violation::MissingStackCanary => "BC007",
+        Violation::IncompatibleLibc { .. } => "BC008",
+        Violation::ForbiddenNeeded { .. } => "BC009",
+        Violation::DisallowedNeeded { .. } => "BC010",
+        Violation::MissingFortify => "BC011",
+        Violation::ForbiddenTextrel => "BC012",
+        Violation::MissingCet => "BC013",
+        Violation::MissingBti => "BC014",
+        Violation::MissingPac => "BC015",
+        Violation::X86IsaNoteExceeded { .. } => "BC016",
+        Violation::RemovedExportedSymbol { .. } => "BC201",
+        Violation::ExportedVersionDefChanged { .. } => "BC202",
+        Violation::IncompatibleExportChange { .. } => "BC203",
+    }
+}
+
+fn record_analysis_histograms(
+    analysis: &BinaryAnalysis,
+    arch_counts: &mut BTreeMap<String, usize>,
+    kind_counts: &mut BTreeMap<String, usize>,
+    glibc_counts: &mut BTreeMap<String, usize>,
+    glibcxx_counts: &mut BTreeMap<String, usize>,
+) {
+    *arch_counts.entry(analysis.machine.clone()).or_insert(0) += 1;
+    *kind_counts
+        .entry(csv_binary_kind(analysis).to_string())
+        .or_insert(0) += 1;
+    let glibc_key = analysis
+        .max_versions
+        .get("GLIBC")
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "(none)".to_string());
+    *glibc_counts.entry(glibc_key).or_insert(0) += 1;
+    let glibcxx_key = analysis
+        .max_versions
+        .get("GLIBCXX")
+        .map(ToString::to_string)
+        .unwrap_or_else(|| "(none)".to_string());
+    *glibcxx_counts.entry(glibcxx_key).or_insert(0) += 1;
+}
+
+/// Aggregates a single-file or multi-binary `bincompat scan` sweep into a [`FleetSummary`].
+pub fn summarize_scan(
+    entries: &[BatchScanEntry],
+    skipped_non_elf: usize,
+    excluded: usize,
+) -> FleetSummary {
+    let mut arch_counts = BTreeMap::new();
+    let mut kind_counts = BTreeMap::new();
+    let mut glibc_counts = BTreeMap::new();
+    let mut glibcxx_counts = BTreeMap::new();
+    let mut passed = 0usize;
+    let mut warned = 0usize;
+
+    for entry in entries {
+        record_analysis_histograms(
+            &entry.analysis,
+            &mut arch_counts,
+            &mut kind_counts,
+            &mut glibc_counts,
+            &mut glibcxx_counts,
+        );
+        if entry.analysis.has_textrel || entry.analysis.rpath.is_some() {
+            warned += 1;
+        } else {
+            passed += 1;
+        }
+    }
+
+    FleetSummary {
+        mode: FleetSummaryMode::Scan,
+        tree_mode: false,
+        total_binaries: entries.len(),
+        passed,
+        warned,
+        failed: 0,
+        total_violations: 0,
+        suppressed_symbols: 0,
+        missing_libraries: Vec::new(),
+        fail_on_missing: false,
+        skipped_non_elf,
+        excluded,
+        by_arch: sorted_buckets(arch_counts, None),
+        by_kind: sorted_buckets(kind_counts, None),
+        glibc_histogram: sorted_buckets(glibc_counts, None),
+        glibcxx_histogram: sorted_buckets(glibcxx_counts, None),
+        rule_counts: Vec::new(),
+        top_offending_symbols: Vec::new(),
+        top_offending_binaries: Vec::new(),
+    }
+}
+
+fn summarize_check_inner(
+    entries: &[BatchCheckEntry],
+    tree_mode: bool,
+    missing_libraries: Vec<String>,
+    fail_on_missing: bool,
+    skipped_non_elf: usize,
+    excluded: usize,
+) -> FleetSummary {
+    let mut arch_counts = BTreeMap::new();
+    let mut kind_counts = BTreeMap::new();
+    let mut glibc_counts = BTreeMap::new();
+    let mut glibcxx_counts = BTreeMap::new();
+    let mut rule_counts = BTreeMap::new();
+    let mut symbol_counts = BTreeMap::new();
+    let mut binary_counts = BTreeMap::new();
+    let mut passed = 0usize;
+    let mut warned = 0usize;
+    let mut failed = 0usize;
+    let mut total_violations = 0usize;
+    let mut suppressed_symbols = 0usize;
+
+    for entry in entries {
+        record_analysis_histograms(
+            &entry.analysis,
+            &mut arch_counts,
+            &mut kind_counts,
+            &mut glibc_counts,
+            &mut glibcxx_counts,
+        );
+        suppressed_symbols += entry.evaluation.suppressed_symbols.len();
+        if !entry.evaluation.passed {
+            failed += 1;
+        } else if !entry.evaluation.suppressed_symbols.is_empty() {
+            warned += 1;
+        } else {
+            passed += 1;
+        }
+
+        let vcount = entry.evaluation.violations.len();
+        total_violations += vcount;
+        if vcount > 0 {
+            *binary_counts.entry(entry.path.clone()).or_insert(0) += vcount;
+        }
+
+        for violation in &entry.evaluation.violations {
+            let rule_id = violation_rule_id(violation);
+            *rule_counts.entry(rule_id.to_string()).or_insert(0) += 1;
+            match violation {
+                Violation::VersionExceeded {
+                    raw_tag, symbols, ..
+                } => {
+                    for sym in symbols {
+                        let key = format!("{}@{raw_tag}", sym.name);
+                        *symbol_counts.entry(key).or_insert(0) += 1;
+                    }
+                }
+                Violation::ForbiddenAbiTag { tag, symbols, .. } => {
+                    if symbols.is_empty() {
+                        *symbol_counts.entry(tag.clone()).or_insert(0) += 1;
+                    } else {
+                        for sym in symbols {
+                            let key = format!("{}@{tag}", sym.name);
+                            *symbol_counts.entry(key).or_insert(0) += 1;
+                        }
+                    }
+                }
+                Violation::RemovedExportedSymbol { symbol }
+                | Violation::IncompatibleExportChange { symbol, .. } => {
+                    *symbol_counts.entry(symbol.clone()).or_insert(0) += 1;
+                }
+                _ => {}
+            }
+        }
+    }
+
+    FleetSummary {
+        mode: FleetSummaryMode::Check,
+        tree_mode,
+        total_binaries: entries.len(),
+        passed,
+        warned,
+        failed,
+        total_violations,
+        suppressed_symbols,
+        missing_libraries,
+        fail_on_missing,
+        skipped_non_elf,
+        excluded,
+        by_arch: sorted_buckets(arch_counts, None),
+        by_kind: sorted_buckets(kind_counts, None),
+        glibc_histogram: sorted_buckets(glibc_counts, None),
+        glibcxx_histogram: sorted_buckets(glibcxx_counts, None),
+        rule_counts: sorted_buckets(rule_counts, None),
+        top_offending_symbols: sorted_buckets(symbol_counts, Some(FLEET_SUMMARY_TOP_LIMIT)),
+        top_offending_binaries: sorted_buckets(binary_counts, Some(FLEET_SUMMARY_TOP_LIMIT)),
+    }
+}
+
+/// Aggregates a single-file or multi-binary `bincompat check` sweep into a [`FleetSummary`].
+pub fn summarize_check(
+    entries: &[BatchCheckEntry],
+    skipped_non_elf: usize,
+    excluded: usize,
+) -> FleetSummary {
+    summarize_check_inner(entries, false, Vec::new(), false, skipped_non_elf, excluded)
+}
+
+/// Aggregates a `bincompat check --tree` closure into a [`FleetSummary`].
+pub fn summarize_tree_check(
+    report: &TreeCheckReport,
+    skipped_non_elf: usize,
+    excluded: usize,
+) -> FleetSummary {
+    summarize_check_inner(
+        &report.entries,
+        true,
+        report.missing_libraries.clone(),
+        report.fail_on_missing,
+        skipped_non_elf,
+        excluded,
+    )
+}
+
+/// Renders a fleet-wide `scan --summary` or `check --summary` report in `text`,
+/// `json`, `markdown`, or strict RFC 4180 `csv` format.
+pub fn render_fleet_summary(format: OutputFormat, summary: &FleetSummary) -> Result<String> {
+    match format {
+        OutputFormat::Text => Ok(render_fleet_summary_text(summary)),
+        OutputFormat::Json => Ok(render_fleet_summary_json(summary)),
+        OutputFormat::Markdown => Ok(render_fleet_summary_markdown(summary)),
+        OutputFormat::Csv => Ok(render_fleet_summary_csv(summary)),
+        other => Err(BincompatError::InvalidArgument(format!(
+            "{} --summary does not support --format {} (expected text, json, markdown, or csv)",
+            summary.mode.as_str(),
+            other.as_str()
+        ))),
+    }
+}
+
+fn format_buckets_inline(buckets: &[SummaryCountBucket]) -> String {
+    if buckets.is_empty() {
+        return "(none)".to_string();
+    }
+    buckets
+        .iter()
+        .map(|b| format!("{}: {}", b.key, b.count))
+        .collect::<Vec<_>>()
+        .join(", ")
+}
+
+fn write_text_histogram(
+    out: &mut String,
+    title: &str,
+    col_header: &str,
+    buckets: &[SummaryCountBucket],
+) {
+    let _ = writeln!(out, "\n{title}:");
+    if buckets.is_empty() {
+        out.push_str("  (none)\n");
+        return;
+    }
+    let key_width = buckets
+        .iter()
+        .map(|b| b.key.chars().count())
+        .max()
+        .unwrap_or(col_header.len())
+        .max(col_header.len());
+    let _ = writeln!(out, "  {:<key_width$}  {:>8}", col_header, "COUNT");
+    for bucket in buckets {
+        let _ = writeln!(out, "  {:<key_width$}  {:>8}", bucket.key, bucket.count);
+    }
+}
+
+fn render_fleet_summary_text(summary: &FleetSummary) -> String {
+    let mut out = String::with_capacity(1024);
+    let mode_label = match (summary.mode, summary.tree_mode) {
+        (FleetSummaryMode::Scan, _) => "scan --summary",
+        (FleetSummaryMode::Check, true) => "check --tree --summary",
+        (FleetSummaryMode::Check, false) => "check --summary",
+    };
+    let _ = writeln!(
+        out,
+        "bincompat {mode_label}: {} binary/binaries (pass: {}, warn: {}, fail: {})",
+        summary.total_binaries, summary.passed, summary.warned, summary.failed
+    );
+    if summary.mode == FleetSummaryMode::Check {
+        let _ = writeln!(
+            out,
+            "  Violations: {} | Suppressed symbols: {}",
+            summary.total_violations, summary.suppressed_symbols
+        );
+    }
+    if summary.tree_mode && !summary.missing_libraries.is_empty() {
+        let _ = writeln!(
+            out,
+            "  Missing transitive libraries ({}{}): {}",
+            summary.missing_libraries.len(),
+            if summary.fail_on_missing {
+                ", fail-on-missing"
+            } else {
+                ""
+            },
+            summary.missing_libraries.join(", ")
+        );
+    }
+    if summary.skipped_non_elf > 0 || summary.excluded > 0 {
+        let _ = writeln!(
+            out,
+            "  Skipped non-ELF: {} | Excluded: {}",
+            summary.skipped_non_elf, summary.excluded
+        );
+    }
+    let _ = writeln!(
+        out,
+        "  Architectures: {}",
+        format_buckets_inline(&summary.by_arch)
+    );
+    let _ = writeln!(
+        out,
+        "  ELF kinds:     {}",
+        format_buckets_inline(&summary.by_kind)
+    );
+
+    write_text_histogram(
+        &mut out,
+        "Max GLIBC Histogram",
+        "GLIBC",
+        &summary.glibc_histogram,
+    );
+    write_text_histogram(
+        &mut out,
+        "Max GLIBCXX Histogram",
+        "GLIBCXX",
+        &summary.glibcxx_histogram,
+    );
+
+    if summary.mode == FleetSummaryMode::Check {
+        write_text_histogram(&mut out, "Rule Violations", "RULE", &summary.rule_counts);
+        write_text_histogram(
+            &mut out,
+            "Top Offending Symbols",
+            "SYMBOL",
+            &summary.top_offending_symbols,
+        );
+        write_text_histogram(
+            &mut out,
+            "Top Offending Binaries/DSOs",
+            "BINARY",
+            &summary.top_offending_binaries,
+        );
+    }
+    out
+}
+
+fn push_buckets_json(out: &mut String, buckets: &[SummaryCountBucket]) {
+    if buckets.is_empty() {
+        out.push_str("[]");
+        return;
+    }
+    out.push_str("[\n");
+    for (idx, bucket) in buckets.iter().enumerate() {
+        out.push_str("    {\"key\": ");
+        push_json_str(out, &bucket.key);
+        let _ = write!(out, ", \"count\": {}}}", bucket.count);
+        if idx + 1 < buckets.len() {
+            out.push(',');
+        }
+        out.push('\n');
+    }
+    out.push_str("  ]");
+}
+
+fn render_fleet_summary_json(summary: &FleetSummary) -> String {
+    let mut out = String::with_capacity(1024);
+    out.push_str("{\n");
+    out.push_str("  \"schema_version\": \"1\",\n");
+    out.push_str("  \"tool_version\": ");
+    push_json_str(&mut out, VERSION_STR);
+    out.push_str(",\n  \"command\": ");
+    push_json_str(&mut out, summary.mode.as_str());
+    let _ = writeln!(
+        out,
+        ",\n  \"summary_mode\": true,\n  \"tree_mode\": {},",
+        summary.tree_mode
+    );
+    let _ = writeln!(
+        out,
+        "  \"totals\": {{\"total_binaries\": {}, \"passed\": {}, \"warned\": {}, \"failed\": {}, \"total_violations\": {}, \"suppressed_symbols\": {}, \"missing_libraries\": {}, \"fail_on_missing\": {}, \"skipped_non_elf\": {}, \"excluded\": {}}},",
+        summary.total_binaries,
+        summary.passed,
+        summary.warned,
+        summary.failed,
+        summary.total_violations,
+        summary.suppressed_symbols,
+        summary.missing_libraries.len(),
+        summary.fail_on_missing,
+        summary.skipped_non_elf,
+        summary.excluded,
+    );
+    out.push_str("  \"missing_libraries\": [");
+    for (idx, lib) in summary.missing_libraries.iter().enumerate() {
+        if idx > 0 {
+            out.push_str(", ");
+        }
+        push_json_str(&mut out, lib);
+    }
+    out.push_str("],\n  \"by_arch\": ");
+    push_buckets_json(&mut out, &summary.by_arch);
+    out.push_str(",\n  \"by_kind\": ");
+    push_buckets_json(&mut out, &summary.by_kind);
+    out.push_str(",\n  \"glibc_histogram\": ");
+    push_buckets_json(&mut out, &summary.glibc_histogram);
+    out.push_str(",\n  \"glibcxx_histogram\": ");
+    push_buckets_json(&mut out, &summary.glibcxx_histogram);
+    out.push_str(",\n  \"rule_counts\": ");
+    push_buckets_json(&mut out, &summary.rule_counts);
+    out.push_str(",\n  \"top_offending_symbols\": ");
+    push_buckets_json(&mut out, &summary.top_offending_symbols);
+    out.push_str(",\n  \"top_offending_binaries\": ");
+    push_buckets_json(&mut out, &summary.top_offending_binaries);
+    out.push_str("\n}\n");
+    out
+}
+
+fn write_md_bucket_table(
+    out: &mut String,
+    heading: &str,
+    col: &str,
+    buckets: &[SummaryCountBucket],
+) {
+    let _ = writeln!(out, "\n## {heading}\n");
+    if buckets.is_empty() {
+        out.push_str("None.\n");
+        return;
+    }
+    let _ = writeln!(out, "| {col} | Count |");
+    out.push_str("| :--- | ---: |\n");
+    for bucket in buckets {
+        let _ = writeln!(out, "| `{}` | {} |", md_escape(&bucket.key), bucket.count);
+    }
+}
+
+fn render_fleet_summary_markdown(summary: &FleetSummary) -> String {
+    let mut out = String::with_capacity(1024);
+    let _ = writeln!(out, "# bincompat {} summary\n", summary.mode.as_str());
+    let _ = writeln!(
+        out,
+        "- **Binaries scanned**: {} (pass: {}, warn: {}, fail: {})",
+        summary.total_binaries, summary.passed, summary.warned, summary.failed
+    );
+    if summary.mode == FleetSummaryMode::Check {
+        let _ = writeln!(
+            out,
+            "- **Violations**: {} (suppressed symbols: {})",
+            summary.total_violations, summary.suppressed_symbols
+        );
+    }
+    if summary.tree_mode && !summary.missing_libraries.is_empty() {
+        let escaped: Vec<String> = summary
+            .missing_libraries
+            .iter()
+            .map(|m| format!("`{}`", md_escape(m)))
+            .collect();
+        let _ = writeln!(
+            out,
+            "- **Missing transitive libraries ({})**: {}",
+            summary.missing_libraries.len(),
+            escaped.join(", ")
+        );
+    }
+    if summary.skipped_non_elf > 0 || summary.excluded > 0 {
+        let _ = writeln!(
+            out,
+            "- **Discovery skips**: {} non-ELF skipped, {} excluded",
+            summary.skipped_non_elf, summary.excluded
+        );
+    }
+    let _ = writeln!(
+        out,
+        "- **Architectures**: {}",
+        md_escape(&format_buckets_inline(&summary.by_arch))
+    );
+    let _ = writeln!(
+        out,
+        "- **ELF kinds**: {}",
+        md_escape(&format_buckets_inline(&summary.by_kind))
+    );
+
+    write_md_bucket_table(
+        &mut out,
+        "Max GLIBC Histogram",
+        "GLIBC",
+        &summary.glibc_histogram,
+    );
+    write_md_bucket_table(
+        &mut out,
+        "Max GLIBCXX Histogram",
+        "GLIBCXX",
+        &summary.glibcxx_histogram,
+    );
+    if summary.mode == FleetSummaryMode::Check {
+        write_md_bucket_table(&mut out, "Rule Violations", "Rule", &summary.rule_counts);
+        write_md_bucket_table(
+            &mut out,
+            "Top Offending Symbols",
+            "Symbol",
+            &summary.top_offending_symbols,
+        );
+        write_md_bucket_table(
+            &mut out,
+            "Top Offending Binaries/DSOs",
+            "Binary",
+            &summary.top_offending_binaries,
+        );
+    }
+    out
+}
+
+fn push_summary_csv_row(out: &mut String, section: &str, key: &str, count: usize) {
+    push_csv_field(out, section);
+    out.push(',');
+    push_csv_field(out, key);
+    let _ = writeln!(out, ",{count}");
+}
+
+fn render_fleet_summary_csv(summary: &FleetSummary) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str(FLEET_SUMMARY_CSV_HEADER);
+    push_summary_csv_row(&mut out, "totals", "total_binaries", summary.total_binaries);
+    push_summary_csv_row(&mut out, "totals", "passed", summary.passed);
+    push_summary_csv_row(&mut out, "totals", "warned", summary.warned);
+    push_summary_csv_row(&mut out, "totals", "failed", summary.failed);
+    if summary.mode == FleetSummaryMode::Check {
+        push_summary_csv_row(&mut out, "totals", "violations", summary.total_violations);
+        push_summary_csv_row(
+            &mut out,
+            "totals",
+            "suppressed_symbols",
+            summary.suppressed_symbols,
+        );
+        if summary.tree_mode {
+            push_summary_csv_row(
+                &mut out,
+                "totals",
+                "missing_libraries",
+                summary.missing_libraries.len(),
+            );
+        }
+    }
+    for b in &summary.by_arch {
+        push_summary_csv_row(&mut out, "arch", &b.key, b.count);
+    }
+    for b in &summary.by_kind {
+        push_summary_csv_row(&mut out, "kind", &b.key, b.count);
+    }
+    for b in &summary.glibc_histogram {
+        push_summary_csv_row(&mut out, "glibc", &b.key, b.count);
+    }
+    for b in &summary.glibcxx_histogram {
+        push_summary_csv_row(&mut out, "glibcxx", &b.key, b.count);
+    }
+    for b in &summary.rule_counts {
+        push_summary_csv_row(&mut out, "rule", &b.key, b.count);
+    }
+    for b in &summary.top_offending_symbols {
+        push_summary_csv_row(&mut out, "offending_symbol", &b.key, b.count);
+    }
+    for b in &summary.top_offending_binaries {
+        push_summary_csv_row(&mut out, "offending_binary", &b.key, b.count);
+    }
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -5578,6 +6247,9 @@ mod tests {
         assert_eq!(OutputFormat::parse("csv").unwrap(), OutputFormat::Csv);
         assert_eq!(OutputFormat::parse("CSV").unwrap(), OutputFormat::Csv);
         assert_eq!(OutputFormat::Csv.as_str(), "csv");
+        assert_eq!(OutputFormat::parse("dot").unwrap(), OutputFormat::Dot);
+        assert_eq!(OutputFormat::parse("GRAPHVIZ").unwrap(), OutputFormat::Dot);
+        assert_eq!(OutputFormat::Dot.as_str(), "dot");
         assert!(OutputFormat::parse("yaml").is_err());
     }
 

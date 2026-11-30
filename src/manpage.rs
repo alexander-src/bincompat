@@ -145,6 +145,12 @@ pub fn render_manpage() -> String {
         "List all versioned and fortified symbols without sample truncation."
     );
     let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-summary");
+    let _ = writeln!(
+        out,
+        "Aggregate fleet-wide architecture, ELF kind, and max GLIBC/GLIBCXX histograms (supports \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, and \\fBcsv\\fR)."
+    );
+    let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\"");
     let _ = writeln!(
         out,
@@ -360,6 +366,12 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "List all offending and fortified symbols without truncation."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-summary");
+    let _ = writeln!(
+        out,
+        "Aggregate fleet-wide pass/warn/fail totals, arch/kind and GLIBC/GLIBCXX histograms, rule violation counts, and top offending symbols/DSOs (supports \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, and \\fBcsv\\fR; preserves exit code 1 on violations)."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-q \", \" \\-\\-quiet");
@@ -618,7 +630,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
     let _ = writeln!(
         out,
-        "Select output format (\\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, or \\fBhtml\\fR) and optional output file."
+        "Select output format (\\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, \\fBhtml\\fR, or Graphviz \\fBdot\\fR) and optional output file."
     );
 
     let _ = writeln!(out, ".SS init");
@@ -841,6 +853,14 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "bincompat tree ./build/app \\-\\-sysroot=/mnt/rootfs \\-\\-fail\\-on\\-missing"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat tree ./build/app \\-\\-format=dot \\-o deps.dot"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat check \\-r ./dist \\-\\-target=rhel\\-8 \\-\\-summary \\-\\-format=csv"
     );
     let _ = writeln!(
         out,

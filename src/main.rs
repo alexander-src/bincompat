@@ -17,8 +17,9 @@ use bincompat::{
     load_policy_config, load_scan_snapshot_with_kind, lookup_rule, parse_matrix_targets,
     render_batch_diff, render_batch_exports, render_check_with_options, render_completions,
     render_diff, render_explain_list, render_explain_rule, render_exports, render_exports_summary,
-    render_manpage, render_matrix, render_scan_with_options, render_starter_config, render_targets,
-    render_tree, resolve_dependency_tree, try_analyze_elf64_file,
+    render_fleet_summary, render_manpage, render_matrix, render_scan_with_options,
+    render_starter_config, render_targets, render_tree, resolve_dependency_tree, summarize_check,
+    summarize_scan, summarize_tree_check, try_analyze_elf64_file,
     try_analyze_elf64_file_for_exports, write_batch_check_with_report_options,
     write_batch_scan_with_report_options, write_formatted_export_chunks,
     write_tree_check_with_report_options, AnalyzeOptions, BatchCheckEntry, BatchExportEntry,
@@ -51,7 +52,7 @@ USAGE:
   bincompat --help | --version
 
 GLOBAL OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv, dot (tree)
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show help (global or per-subcommand)
   --                           Treat all remaining arguments as positional paths
@@ -62,6 +63,7 @@ SCAN OPTIONS:
   -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --all-symbols                Show all versioned and fortified symbols without truncation
+  --summary                    Aggregate fleet-wide arch/kind/GLIBC/GLIBCXX histograms (text, json, markdown, csv)
 
 CHECK OPTIONS:
   -c, --config <FILE>          Load policy rules from a TOML config file (CLI flags override)
@@ -101,6 +103,7 @@ CHECK OPTIONS:
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --fail-fast                  Stop batch policy check after the first failing binary
   --all-symbols                Show all versioned and fortified symbols without truncation
+  --summary                    Aggregate fleet-wide pass/warn/fail, histograms, and top rules (text, json, markdown, csv)
   -q, --quiet                  Suppress stdout report when check passes (exit 0)
 
 DIFF OPTIONS:
@@ -149,6 +152,7 @@ OPTIONS:
   --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   --all-symbols                Show all versioned and fortified symbols without truncation
+  --summary                    Aggregate fleet-wide arch/kind/GLIBC/GLIBCXX histograms (text, json, markdown, csv)
   -h, --help                   Show this help message
   --                           End of options (allows paths starting with '-')
 
@@ -201,6 +205,7 @@ OPTIONS:
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --fail-fast                  Stop batch policy check after the first failing binary
   --all-symbols                Show all versioned and fortified symbols without truncation
+  --summary                    Aggregate fleet-wide pass/warn/fail, histograms, and top rules (text, json, markdown, csv)
   --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when policy check passes (exit 0)
@@ -277,7 +282,7 @@ OPTIONS:
   --no-default-paths           Skip standard system library search directories
   --max-depth <N>              Maximum recursion depth for transitive dependencies (default: 32)
   --fail-on-missing            Exit with status 1 if any DT_NEEDED dependency is unresolved
-  --format <FMT>               Output format: text (default), json, markdown, html
+  --format <FMT>               Output format: text (default), json, markdown, html, dot
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when no dependencies are missing
   -h, --help                   Show this help message
@@ -466,6 +471,7 @@ enum Command {
         format: OutputFormat,
         out: Option<PathBuf>,
         all_symbols: bool,
+        summary: bool,
         recursive: bool,
         excludes: Vec<String>,
     },
@@ -476,6 +482,7 @@ enum Command {
         out: Option<PathBuf>,
         quiet: bool,
         all_symbols: bool,
+        summary: bool,
         recursive: bool,
         fail_fast: bool,
         excludes: Vec<String>,
@@ -761,13 +768,34 @@ fn run(args: &[String]) -> Result<u8> {
             format,
             out,
             all_symbols,
+            summary,
             recursive,
             excludes,
         } => {
             if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
                 let path = &paths[0];
-                let analysis = analyze_file(path)?;
                 let label = path.display().to_string();
+                if summary {
+                    let analysis = analyze_file_with_options(
+                        path,
+                        AnalyzeOptions {
+                            include_attributed_symbols: false,
+                            include_exports: false,
+                        },
+                    )?;
+                    let fleet = summarize_scan(
+                        &[BatchScanEntry {
+                            path: label,
+                            analysis,
+                        }],
+                        0,
+                        0,
+                    );
+                    let rendered = render_fleet_summary(format, &fleet)?;
+                    emit_output(&rendered, out.as_deref())?;
+                    return Ok(0);
+                }
+                let analysis = analyze_file(path)?;
                 let rendered = render_scan_with_options(format, &label, &analysis, all_symbols);
                 emit_output(&rendered, out.as_deref())?;
                 return Ok(0);
@@ -781,7 +809,8 @@ fn run(args: &[String]) -> Result<u8> {
                 },
             )?;
             let analyze_opts = AnalyzeOptions {
-                include_attributed_symbols: matches!(format, OutputFormat::Json) || all_symbols,
+                include_attributed_symbols: !summary
+                    && (matches!(format, OutputFormat::Json) || all_symbols),
                 include_exports: false,
             };
             let (entries, skipped_non_elf) = process_candidates(&collected.files, |cand| {
@@ -802,6 +831,12 @@ fn run(args: &[String]) -> Result<u8> {
                     recursive,
                 ));
             }
+            if summary {
+                let fleet = summarize_scan(&entries, skipped_non_elf, collected.excluded);
+                let rendered = render_fleet_summary(format, &fleet)?;
+                emit_output(&rendered, out.as_deref())?;
+                return Ok(0);
+            }
             let report_opts = BatchReportOptions {
                 skipped_non_elf,
                 excluded: collected.excluded,
@@ -819,6 +854,7 @@ fn run(args: &[String]) -> Result<u8> {
             out,
             quiet,
             all_symbols,
+            summary,
             recursive,
             fail_fast,
             excludes,
@@ -859,20 +895,26 @@ fn run(args: &[String]) -> Result<u8> {
                     fail_fast,
                 )?;
                 if !(quiet && report.passed && out.is_none()) {
-                    let report_opts = BatchReportOptions {
-                        skipped_non_elf,
-                        excluded,
-                        all_symbols,
-                    };
-                    emit_stream(out.as_deref(), |w| {
-                        write_tree_check_with_report_options(
-                            w,
-                            format,
-                            &report,
-                            &policy,
-                            report_opts,
-                        )
-                    })?;
+                    if summary {
+                        let fleet = summarize_tree_check(&report, skipped_non_elf, excluded);
+                        let rendered = render_fleet_summary(format, &fleet)?;
+                        emit_output(&rendered, out.as_deref())?;
+                    } else {
+                        let report_opts = BatchReportOptions {
+                            skipped_non_elf,
+                            excluded,
+                            all_symbols,
+                        };
+                        emit_stream(out.as_deref(), |w| {
+                            write_tree_check_with_report_options(
+                                w,
+                                format,
+                                &report,
+                                &policy,
+                                report_opts,
+                            )
+                        })?;
+                    }
                 }
                 return Ok(if report.passed { 0 } else { 1 });
             }
@@ -899,14 +941,27 @@ fn run(args: &[String]) -> Result<u8> {
                     }
                 }
                 if !(quiet && eval.passed && out.is_none()) {
-                    let rendered = render_check_with_options(
-                        format,
-                        &label,
-                        &analysis,
-                        &policy,
-                        &eval,
-                        all_symbols,
-                    );
+                    let rendered = if summary {
+                        let fleet = summarize_check(
+                            &[BatchCheckEntry {
+                                path: label,
+                                analysis,
+                                evaluation: eval.clone(),
+                            }],
+                            0,
+                            0,
+                        );
+                        render_fleet_summary(format, &fleet)?
+                    } else {
+                        render_check_with_options(
+                            format,
+                            &label,
+                            &analysis,
+                            &policy,
+                            &eval,
+                            all_symbols,
+                        )
+                    };
                     emit_output(&rendered, out.as_deref())?;
                 }
                 return Ok(if eval.passed { 0 } else { 1 });
@@ -1033,14 +1088,26 @@ fn run(args: &[String]) -> Result<u8> {
                 (entries, skipped_non_elf, collected.excluded, all_passed)
             };
             if !(quiet && all_passed && out.is_none()) {
-                let report_opts = BatchReportOptions {
-                    skipped_non_elf,
-                    excluded,
-                    all_symbols,
-                };
-                emit_stream(out.as_deref(), |w| {
-                    write_batch_check_with_report_options(w, format, &entries, &policy, report_opts)
-                })?;
+                if summary {
+                    let fleet = summarize_check(&entries, skipped_non_elf, excluded);
+                    let rendered = render_fleet_summary(format, &fleet)?;
+                    emit_output(&rendered, out.as_deref())?;
+                } else {
+                    let report_opts = BatchReportOptions {
+                        skipped_non_elf,
+                        excluded,
+                        all_symbols,
+                    };
+                    emit_stream(out.as_deref(), |w| {
+                        write_batch_check_with_report_options(
+                            w,
+                            format,
+                            &entries,
+                            &policy,
+                            report_opts,
+                        )
+                    })?;
+                }
             }
             Ok(if all_passed { 0 } else { 1 })
         }
@@ -1855,9 +1922,10 @@ fn parse_tree_args(args: &[String]) -> Result<Command> {
                         | OutputFormat::Json
                         | OutputFormat::Markdown
                         | OutputFormat::Html
+                        | OutputFormat::Dot
                 ) {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "tree does not support --format {raw} (expected text, json, markdown, or html)"
+                        "tree does not support --format {raw} (expected text, json, markdown, html, or dot)"
                     )));
                 }
             }
@@ -1888,7 +1956,7 @@ fn parse_tree_args(args: &[String]) -> Result<Command> {
 
     let Some(path) = path else {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat tree <binary> [--search-path <DIR>] [--sysroot <DIR>] [--use-env] [--no-default-paths] [--max-depth <N>] [--fail-on-missing] [--format text|json|markdown|html] [--out <FILE>] [--quiet]"
+            "usage: bincompat tree <binary> [--search-path <DIR>] [--sysroot <DIR>] [--use-env] [--no-default-paths] [--max-depth <N>] [--fail-on-missing] [--format text|json|markdown|html|dot] [--out <FILE>] [--quiet]"
                 .to_string(),
         ));
     };
@@ -2083,7 +2151,10 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
                 format = OutputFormat::parse(raw)?;
                 if matches!(
                     format,
-                    OutputFormat::Sarif | OutputFormat::Junit | OutputFormat::Csv
+                    OutputFormat::Sarif
+                        | OutputFormat::Junit
+                        | OutputFormat::Csv
+                        | OutputFormat::Dot
                 ) {
                     return Err(BincompatError::InvalidArgument(format!(
                         "targets does not support --format {raw} (expected text, json, markdown, github, or html)"
@@ -2230,8 +2301,10 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
 
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut format = OutputFormat::Text;
+    let mut raw_format: Option<String> = None;
     let mut out: Option<PathBuf> = None;
     let mut all_symbols = false;
+    let mut summary = false;
     let mut recursive = false;
     let mut excludes: Vec<String> = Vec::new();
     let mut after_sentinel = false;
@@ -2259,6 +2332,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
+                raw_format = Some(raw.to_string());
             }
             "-o" | "--out" => {
                 let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
@@ -2267,6 +2341,10 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
             "--all-symbols" => {
                 reject_inline_value(flag, inline)?;
                 all_symbols = true;
+            }
+            "--summary" => {
+                reject_inline_value(flag, inline)?;
+                summary = true;
             }
             "-r" | "--recursive" => {
                 reject_inline_value(flag, inline)?;
@@ -2289,9 +2367,26 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
         idx += 1;
     }
 
+    if summary {
+        if !matches!(
+            format,
+            OutputFormat::Text | OutputFormat::Json | OutputFormat::Markdown | OutputFormat::Csv
+        ) {
+            let label = raw_format.as_deref().unwrap_or(format.as_str());
+            return Err(BincompatError::InvalidArgument(format!(
+                "scan --summary does not support --format {label} (expected text, json, markdown, or csv)"
+            )));
+        }
+    } else if matches!(format, OutputFormat::Dot) {
+        let label = raw_format.as_deref().unwrap_or(format.as_str());
+        return Err(BincompatError::InvalidArgument(format!(
+            "scan does not support --format {label} (expected text, json, markdown, sarif, github, html, junit, or csv)"
+        )));
+    }
+
     if paths.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat scan <path>... [-r|--recursive] [--exclude <GLOB>] [--format text|json|markdown|sarif|github|html|junit|csv] [--out <FILE>] [--all-symbols]"
+            "usage: bincompat scan <path>... [-r|--recursive] [--exclude <GLOB>] [--summary] [--format text|json|markdown|sarif|github|html|junit|csv] [--out <FILE>] [--all-symbols]"
                 .to_string(),
         ));
     }
@@ -2300,6 +2395,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
         format,
         out,
         all_symbols,
+        summary,
         recursive,
         excludes,
     })
@@ -2351,7 +2447,7 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
-                if matches!(format, OutputFormat::Csv) {
+                if matches!(format, OutputFormat::Csv | OutputFormat::Dot) {
                     return Err(BincompatError::InvalidArgument(format!(
                         "diff does not support --format {raw} (expected text, json, markdown, sarif, github, html, or junit)"
                     )));
@@ -2473,6 +2569,8 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     let mut out: Option<PathBuf> = None;
     let mut quiet = false;
     let mut all_symbols = false;
+    let mut summary = false;
+    let mut raw_format: Option<String> = None;
     let mut recursive = false;
     let mut fail_fast = false;
     let mut tree = false;
@@ -2508,6 +2606,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
+                raw_format = Some(raw.to_string());
             }
             "-o" | "--out" => {
                 let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
@@ -2520,6 +2619,10 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             "--all-symbols" => {
                 reject_inline_value(flag, inline)?;
                 all_symbols = true;
+            }
+            "--summary" => {
+                reject_inline_value(flag, inline)?;
+                summary = true;
             }
             "-r" | "--recursive" => {
                 reject_inline_value(flag, inline)?;
@@ -2819,6 +2922,22 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         policy.set_max_version(family, ver);
     }
 
+    if summary {
+        if !matches!(
+            format,
+            OutputFormat::Text | OutputFormat::Json | OutputFormat::Markdown | OutputFormat::Csv
+        ) {
+            let label = raw_format.as_deref().unwrap_or(format.as_str());
+            return Err(BincompatError::InvalidArgument(format!(
+                "check --summary does not support --format {label} (expected text, json, markdown, or csv)"
+            )));
+        }
+    } else if matches!(format, OutputFormat::Dot) {
+        let label = raw_format.as_deref().unwrap_or(format.as_str());
+        return Err(BincompatError::InvalidArgument(format!(
+            "check does not support --format {label} (expected text, json, markdown, sarif, github, html, junit, or csv)"
+        )));
+    }
     if !tree {
         if let Some(flag_name) = tree_flag_used {
             return Err(BincompatError::InvalidArgument(format!(
@@ -2844,6 +2963,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         out,
         quiet,
         all_symbols,
+        summary,
         recursive,
         fail_fast,
         excludes,
@@ -3514,8 +3634,32 @@ mod tests {
                 format: OutputFormat::Html,
                 out: None,
                 all_symbols: false,
+                summary: false,
                 recursive: false,
                 excludes: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["scan", "--summary", "--format=csv", "app"])).unwrap(),
+            Command::Scan {
+                paths: vec![PathBuf::from("app")],
+                format: OutputFormat::Csv,
+                out: None,
+                all_symbols: false,
+                summary: true,
+                recursive: false,
+                excludes: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["tree", "--format=dot", "app"])).unwrap(),
+            Command::Tree {
+                path: PathBuf::from("app"),
+                options: TreeOptions::default(),
+                fail_on_missing: false,
+                format: OutputFormat::Dot,
+                out: None,
+                quiet: false,
             }
         );
         assert_eq!(
@@ -3565,6 +3709,7 @@ mod tests {
                 format: OutputFormat::Markdown,
                 out: Some(PathBuf::from("report.md")),
                 all_symbols: true,
+                summary: false,
                 recursive: true,
                 excludes: vec!["*.debug".to_string(), "tests/*".to_string()],
             }
@@ -3637,6 +3782,7 @@ mod tests {
             out,
             quiet,
             all_symbols,
+            summary,
             recursive,
             fail_fast,
             excludes,
@@ -3647,6 +3793,7 @@ mod tests {
         else {
             panic!("expected Command::Check");
         };
+        assert!(!summary);
         assert!(!tree);
         assert!(!fail_on_missing);
         assert_eq!(tree_options, TreeOptions::default());
@@ -3895,6 +4042,31 @@ mod tests {
             &["exports", "--summary=true", "lib.so"],
             &["exports", "--summary", "--format=html", "lib.so"],
             &["exports", "--summary", "--format=sarif", "lib.so"],
+            &["scan", "--summary=true", "a.elf"],
+            &["scan", "--summary", "--format=sarif", "a.elf"],
+            &["scan", "--summary", "--format=html", "a.elf"],
+            &["scan", "--format=dot", "a.elf"],
+            &["check", "--target=rhel-8", "--summary=true", "a.elf"],
+            &[
+                "check",
+                "--target=rhel-8",
+                "--summary",
+                "--format=junit",
+                "a.elf",
+            ],
+            &[
+                "check",
+                "--target=rhel-8",
+                "--summary",
+                "--format=html",
+                "a.elf",
+            ],
+            &["check", "--target=rhel-8", "--format=dot", "a.elf"],
+            &["diff", "--format=dot", "a.elf", "b.elf"],
+            &["matrix", "--format=dot", "a.elf"],
+            &["exports", "--format=dot", "lib.so"],
+            &["targets", "--format=dot"],
+            &["explain", "--format=dot", "BC001"],
             &["init", "a.toml", "b.toml"],
             &["init", "--stdout", "a.toml"],
             &["init", "--force=true"],
