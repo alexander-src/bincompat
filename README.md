@@ -23,6 +23,7 @@ bincompat scan --all-symbols /usr/bin/env
 bincompat check ./build/app \
   --target=rhel-8 \
   --forbid-rpath \
+  --forbid-textrel \
   --forbid-needed=libssl.so \
   --allow-needed=libc.so.6 \
   --require-hardening \
@@ -50,7 +51,7 @@ bincompat check ./build/app --target=rhel-8 --format=sarif -o bincompat.sarif
 bincompat targets
 ```
 
-All report commands accept `--format text|json|markdown|sarif|github`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `check` and `diff` accept `-q` / `--quiet` to suppress stdout when a gate passes (exit `0`). SARIF 2.1.0 emits rules `BC001`..`BC011` for `check` and `BC101`..`BC106` for `diff`.
+All report commands accept `--format text|json|markdown|sarif|github`, `-o` / `--out <FILE>`, `--flag=value` syntax for long options, and `--` before filenames starting with `-`. `scan` and `check` accept `--all-symbols`, and `check` and `diff` accept `-q` / `--quiet` to suppress stdout when a gate passes (exit `0`). SARIF 2.1.0 emits rules `BC001`..`BC012` for `check` and `BC101`..`BC106` for `diff`.
 
 Built-in `--target` presets: `centos-7` (`manylinux2014`, `rhel-7`), `rhel-8` (`rocky-8`, `manylinux_2_28`), `ubuntu-20.04`, `debian-11`, `rhel-9`, `ubuntu-22.04`, `debian-12`, `ubuntu-24.04`, `rhel-10` (`rocky-10`), and `debian-13`.
 

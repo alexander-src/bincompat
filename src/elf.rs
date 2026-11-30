@@ -1,5 +1,9 @@
+use std::borrow::Cow;
+use std::cell::RefCell;
+use std::collections::btree_map::Entry;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fs;
+use std::io::{Read, Seek, SeekFrom};
 use std::path::Path;
 
 use crate::error::{BincompatError, Result};
@@ -48,6 +52,7 @@ const DT_NULL: i64 = 0;
 const DT_NEEDED: i64 = 1;
 const DT_SONAME: i64 = 14;
 const DT_RPATH: i64 = 15;
+const DT_TEXTREL: i64 = 22;
 const DT_BIND_NOW: i64 = 24;
 const DT_RUNPATH: i64 = 29;
 const DT_FLAGS: i64 = 30;
@@ -55,6 +60,7 @@ const DT_RELRSZ: i64 = 35;
 const DT_RELR: i64 = 36;
 const DT_FLAGS_1: i64 = 0x6fff_fffb;
 
+const DF_TEXTREL: u64 = 0x4;
 const DF_BIND_NOW: u64 = 0x8;
 const DF_1_NOW: u64 = 0x1;
 const DF_1_PIE: u64 = 0x0800_0000;
@@ -223,6 +229,7 @@ pub struct BinaryAnalysis {
     pub dt_flags: u64,
     pub dt_flags_1: u64,
     pub has_dt_relr: bool,
+    pub has_textrel: bool,
     pub hardening: HardeningReport,
     pub fortified_symbols: Vec<String>,
     pub dynsym_count: usize,
@@ -256,6 +263,7 @@ struct DynamicInfo {
     dt_flags_1: u64,
     has_dt_bind_now: bool,
     has_dt_relr: bool,
+    has_textrel: bool,
 }
 
 #[derive(Debug, Clone, Copy)]
@@ -268,71 +276,160 @@ struct SectionHeader {
     sh_entsize: u64,
 }
 
-/// Reads and analyzes an ELF64 binary from disk.
+trait ElfSource {
+    fn len(&self) -> u64;
+    fn read_range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>>;
+}
+
+struct SliceSource<'a>(&'a [u8]);
+
+impl<'a> ElfSource for SliceSource<'a> {
+    fn len(&self) -> u64 {
+        self.0.len() as u64
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+        let start = usize::try_from(offset)
+            .map_err(|_| BincompatError::InvalidElf("offset overflows usize".to_string()))?;
+        let end = start
+            .checked_add(len)
+            .ok_or_else(|| BincompatError::InvalidElf("range overflows usize".to_string()))?;
+        self.0.get(start..end).map(Cow::Borrowed).ok_or_else(|| {
+            BincompatError::InvalidElf(format!(
+                "range {start}..{end} exceeds buffer size {}",
+                self.0.len()
+            ))
+        })
+    }
+}
+
+struct FileSource<'a> {
+    file: RefCell<fs::File>,
+    path: &'a Path,
+    file_len: u64,
+}
+
+impl<'a> ElfSource for FileSource<'a> {
+    fn len(&self) -> u64 {
+        self.file_len
+    }
+
+    fn read_range(&self, offset: u64, len: usize) -> Result<Cow<'_, [u8]>> {
+        if len == 0 {
+            return Ok(Cow::Owned(Vec::new()));
+        }
+        let mut file = self.file.borrow_mut();
+        file.seek(SeekFrom::Start(offset))
+            .map_err(|source| BincompatError::Io {
+                path: self.path.to_path_buf(),
+                source,
+            })?;
+        let mut buf = vec![0u8; len];
+        file.read_exact(&mut buf)
+            .map_err(|source| BincompatError::Io {
+                path: self.path.to_path_buf(),
+                source,
+            })?;
+        Ok(Cow::Owned(buf))
+    }
+}
+
+/// Reads and analyzes an ELF64 binary from disk using targeted header/section I/O.
 pub fn analyze_file(path: &Path) -> Result<BinaryAnalysis> {
-    let bytes = fs::read(path).map_err(|source| BincompatError::Io {
+    let file = fs::File::open(path).map_err(|source| BincompatError::Io {
         path: path.to_path_buf(),
         source,
     })?;
-    analyze_bytes(&bytes)
+    let file_len = file
+        .metadata()
+        .map_err(|source| BincompatError::Io {
+            path: path.to_path_buf(),
+            source,
+        })?
+        .len();
+    let source = FileSource {
+        file: RefCell::new(file),
+        path,
+        file_len,
+    };
+    analyze_source(&source)
 }
 
 /// Analyzes an ELF64 binary from an in-memory byte slice.
 pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
-    if bytes.len() < ELF64_EHDR_SIZE {
+    let source = SliceSource(bytes);
+    analyze_source(&source)
+}
+
+fn analyze_source<S: ElfSource>(source: &S) -> Result<BinaryAnalysis> {
+    let file_len = source.len();
+    if file_len < ELF64_EHDR_SIZE as u64 {
         return Err(BincompatError::InvalidElf(format!(
-            "file is {} bytes, smaller than 64-byte ELF64 header",
-            bytes.len()
+            "file is {file_len} bytes, smaller than 64-byte ELF64 header"
         )));
     }
-    if bytes[0..4] != ELF_MAGIC {
+    let ehdr = source.read_range(0, ELF64_EHDR_SIZE)?;
+    if ehdr[0..4] != ELF_MAGIC {
         return Err(BincompatError::InvalidElf(
             "missing 0x7F 'E' 'L' 'F' magic header".to_string(),
         ));
     }
 
-    let ei_class = bytes[4];
+    let ei_class = ehdr[4];
     if ei_class != ELFCLASS64 {
         return Err(BincompatError::UnsupportedClass(ei_class));
     }
-    let endian = match bytes[5] {
+    let endian = match ehdr[5] {
         ELFDATA2LSB => Endianness::Little,
         ELFDATA2MSB => Endianness::Big,
         other => return Err(BincompatError::UnsupportedEndianness(other)),
     };
 
-    let e_type = read_u16_or(endian, bytes, 16, "e_type")?;
-    let e_machine = read_u16_or(endian, bytes, 18, "e_machine")?;
-    let e_entry = read_u64_or(endian, bytes, 24, "e_entry")?;
-    let e_phoff = read_u64_or(endian, bytes, 32, "e_phoff")?;
-    let e_shoff = read_u64_or(endian, bytes, 40, "e_shoff")?;
-    let e_phentsize = read_u16_or(endian, bytes, 54, "e_phentsize")?;
-    let e_phnum = read_u16_or(endian, bytes, 56, "e_phnum")?;
-    let e_shentsize = read_u16_or(endian, bytes, 58, "e_shentsize")?;
-    let e_shnum_raw = read_u16_or(endian, bytes, 60, "e_shnum")?;
+    let e_type = read_u16_or(endian, &ehdr, 16, "e_type")?;
+    let e_machine = read_u16_or(endian, &ehdr, 18, "e_machine")?;
+    let e_entry = read_u64_or(endian, &ehdr, 24, "e_entry")?;
+    let e_phoff = read_u64_or(endian, &ehdr, 32, "e_phoff")?;
+    let e_shoff = read_u64_or(endian, &ehdr, 40, "e_shoff")?;
+    let e_phentsize = read_u16_or(endian, &ehdr, 54, "e_phentsize")?;
+    let e_phnum = read_u16_or(endian, &ehdr, 56, "e_phnum")?;
+    let e_shentsize = read_u16_or(endian, &ehdr, 58, "e_shentsize")?;
+    let e_shnum_raw = read_u16_or(endian, &ehdr, 60, "e_shnum")?;
 
     let (sections, sh0_info) =
-        parse_section_headers(bytes, endian, e_shoff, e_shentsize, e_shnum_raw)?;
-    let phdrs = parse_program_headers(bytes, endian, e_phoff, e_phentsize, e_phnum, sh0_info)?;
+        parse_section_headers(source, endian, e_shoff, e_shentsize, e_shnum_raw)?;
+    let phdrs = parse_program_headers(source, endian, e_phoff, e_phentsize, e_phnum, sh0_info)?;
 
+    let mut strtab_cache: BTreeMap<u32, Cow<'_, [u8]>> = BTreeMap::new();
     let mut is_dynamic = false;
     let mut dynamic_info = DynamicInfo::default();
 
     if let Some(dyn_shdr) = sections.iter().find(|s| s.sh_type == SHT_DYNAMIC) {
         is_dynamic = true;
-        let dyn_bytes = section_slice(bytes, dyn_shdr, "SHT_DYNAMIC")?;
-        let strtab = linked_strtab(bytes, &sections, dyn_shdr.sh_link, "SHT_DYNAMIC")?;
-        dynamic_info = parse_dynamic_section(dyn_bytes, dyn_shdr.sh_entsize, strtab, endian)?;
+        let dyn_bytes = read_section(source, dyn_shdr, "SHT_DYNAMIC")?;
+        let strtab = read_linked_strtab(
+            source,
+            &sections,
+            dyn_shdr.sh_link,
+            "SHT_DYNAMIC",
+            &mut strtab_cache,
+        )?;
+        dynamic_info = parse_dynamic_section(&dyn_bytes, dyn_shdr.sh_entsize, strtab, endian)?;
     }
 
     let mut requirements = Vec::new();
     let mut idx_to_req: BTreeMap<u16, usize> = BTreeMap::new();
 
     if let Some(verneed_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERNEED) {
-        let verneed_bytes = section_slice(bytes, verneed_shdr, "SHT_GNU_VERNEED")?;
-        let strtab = linked_strtab(bytes, &sections, verneed_shdr.sh_link, "SHT_GNU_VERNEED")?;
+        let verneed_bytes = read_section(source, verneed_shdr, "SHT_GNU_VERNEED")?;
+        let strtab = read_linked_strtab(
+            source,
+            &sections,
+            verneed_shdr.sh_link,
+            "SHT_GNU_VERNEED",
+            &mut strtab_cache,
+        )?;
         parse_verneed_section(
-            verneed_bytes,
+            &verneed_bytes,
             strtab,
             endian,
             &mut requirements,
@@ -344,7 +441,7 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
     let mut stack_canary = false;
     let mut fortified_symbols = Vec::new();
     if let Some(dynsym_shdr) = sections.iter().find(|s| s.sh_type == SHT_DYNSYM) {
-        let dynsym_bytes = section_slice(bytes, dynsym_shdr, "SHT_DYNSYM")?;
+        let dynsym_bytes = read_section(source, dynsym_shdr, "SHT_DYNSYM")?;
         let stride = checked_sym_stride(dynsym_shdr.sh_entsize, "SHT_DYNSYM")?;
         if dynsym_bytes.len() % stride != 0 {
             return Err(BincompatError::CorruptSection(format!(
@@ -354,22 +451,28 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
             )));
         }
         dynsym_count = dynsym_bytes.len() / stride;
-        let strtab = linked_strtab(bytes, &sections, dynsym_shdr.sh_link, "SHT_DYNSYM")?;
+        let strtab = read_linked_strtab(
+            source,
+            &sections,
+            dynsym_shdr.sh_link,
+            "SHT_DYNSYM",
+            &mut strtab_cache,
+        )?;
 
         let (found_canary, found_fortified) =
-            scan_dynsym_hardening(dynsym_bytes, stride, dynsym_count, strtab, endian)?;
+            scan_dynsym_hardening(&dynsym_bytes, stride, dynsym_count, strtab, endian)?;
         stack_canary = found_canary;
         fortified_symbols = found_fortified;
 
         if let Some(versym_shdr) = sections.iter().find(|s| s.sh_type == SHT_GNU_VERSYM) {
-            let versym_bytes = section_slice(bytes, versym_shdr, "SHT_GNU_VERSYM")?;
+            let versym_bytes = read_section(source, versym_shdr, "SHT_GNU_VERSYM")?;
             attribute_dynsym_versions(
-                dynsym_bytes,
+                &dynsym_bytes,
                 stride,
                 dynsym_count,
                 strtab,
                 versym_shdr,
-                versym_bytes,
+                &versym_bytes,
                 &sections,
                 endian,
                 &idx_to_req,
@@ -380,7 +483,7 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
 
     if !stack_canary {
         if let Some(symtab_shdr) = sections.iter().find(|s| s.sh_type == SHT_SYMTAB) {
-            let symtab_bytes = section_slice(bytes, symtab_shdr, "SHT_SYMTAB")?;
+            let symtab_bytes = read_section(source, symtab_shdr, "SHT_SYMTAB")?;
             let stride = checked_sym_stride(symtab_shdr.sh_entsize, "SHT_SYMTAB")?;
             if symtab_bytes.len() % stride != 0 {
                 return Err(BincompatError::CorruptSection(format!(
@@ -390,8 +493,14 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
                 )));
             }
             let sym_count = symtab_bytes.len() / stride;
-            let strtab = linked_strtab(bytes, &sections, symtab_shdr.sh_link, "SHT_SYMTAB")?;
-            if has_canary_symbol(symtab_bytes, stride, sym_count, strtab, endian, false)? {
+            let strtab = read_linked_strtab(
+                source,
+                &sections,
+                symtab_shdr.sh_link,
+                "SHT_SYMTAB",
+                &mut strtab_cache,
+            )?;
+            if has_canary_symbol(&symtab_bytes, stride, sym_count, strtab, endian, false)? {
                 stack_canary = true;
             }
         }
@@ -485,6 +594,7 @@ pub fn analyze_bytes(bytes: &[u8]) -> Result<BinaryAnalysis> {
         dt_flags: dynamic_info.dt_flags,
         dt_flags_1: dynamic_info.dt_flags_1,
         has_dt_relr: dynamic_info.has_dt_relr,
+        has_textrel: dynamic_info.has_textrel,
         hardening,
         fortified_symbols,
         dynsym_count,
@@ -648,8 +758,8 @@ fn read_u64_or(endian: Endianness, bytes: &[u8], off: usize, field: &str) -> Res
         .ok_or_else(|| BincompatError::InvalidElf(format!("truncated header field {field}")))
 }
 
-fn parse_program_headers(
-    bytes: &[u8],
+fn parse_program_headers<S: ElfSource>(
+    source: &S,
     endian: Endianness,
     e_phoff: u64,
     e_phentsize: u16,
@@ -681,48 +791,49 @@ fn parse_program_headers(
             "program header entry size {entsize} is smaller than {ELF64_PHDR_MIN_SIZE}"
         )));
     }
-    let phoff = usize::try_from(e_phoff)
-        .map_err(|_| BincompatError::InvalidElf("e_phoff overflows usize".to_string()))?;
-    let total = phnum
+    let table_len = phnum
         .checked_mul(entsize)
-        .and_then(|sz| phoff.checked_add(sz))
         .ok_or_else(|| BincompatError::InvalidElf("program header table overflows".to_string()))?;
-    if total > bytes.len() {
+    let total_end = e_phoff
+        .checked_add(table_len as u64)
+        .ok_or_else(|| BincompatError::InvalidElf("program header table overflows".to_string()))?;
+    if total_end > source.len() {
         return Err(BincompatError::InvalidElf(format!(
-            "program header table end {total} exceeds file size {}",
-            bytes.len()
+            "program header table end {total_end} exceeds file size {}",
+            source.len()
         )));
     }
 
+    let phdr_bytes = source.read_range(e_phoff, table_len)?;
     for i in 0..phnum {
-        let base = phoff + i * entsize;
+        let base = i * entsize;
         let p_type = endian
-            .read_u32(bytes, base)
+            .read_u32(&phdr_bytes, base)
             .ok_or_else(|| BincompatError::InvalidElf("truncated program header".to_string()))?;
-        let p_flags = endian.read_u32(bytes, base + 4).ok_or_else(|| {
+        let p_flags = endian.read_u32(&phdr_bytes, base + 4).ok_or_else(|| {
             BincompatError::InvalidElf("truncated program header p_flags".to_string())
         })?;
 
         match p_type {
             PT_INTERP => {
-                let p_offset = endian.read_u64(bytes, base + 8).ok_or_else(|| {
+                let p_offset = endian.read_u64(&phdr_bytes, base + 8).ok_or_else(|| {
                     BincompatError::InvalidElf("truncated PT_INTERP p_offset".to_string())
                 })?;
-                let p_filesz = endian.read_u64(bytes, base + 32).ok_or_else(|| {
+                let p_filesz = endian.read_u64(&phdr_bytes, base + 32).ok_or_else(|| {
                     BincompatError::InvalidElf("truncated PT_INTERP p_filesz".to_string())
                 })?;
-                let start = usize::try_from(p_offset).map_err(|_| {
-                    BincompatError::InvalidElf("PT_INTERP offset overflows usize".to_string())
+                let end = p_offset.checked_add(p_filesz).ok_or_else(|| {
+                    BincompatError::InvalidElf("PT_INTERP range overflows".to_string())
                 })?;
+                if end > source.len() {
+                    return Err(BincompatError::InvalidElf(
+                        "PT_INTERP exceeds file bounds".to_string(),
+                    ));
+                }
                 let len = usize::try_from(p_filesz).map_err(|_| {
                     BincompatError::InvalidElf("PT_INTERP size overflows usize".to_string())
                 })?;
-                let end = start.checked_add(len).ok_or_else(|| {
-                    BincompatError::InvalidElf("PT_INTERP range overflows".to_string())
-                })?;
-                let slice = bytes.get(start..end).ok_or_else(|| {
-                    BincompatError::InvalidElf("PT_INTERP exceeds file bounds".to_string())
-                })?;
+                let slice = source.read_range(p_offset, len)?;
                 let nul_pos = slice.iter().position(|&b| b == 0).unwrap_or(slice.len());
                 if info.interpreter.is_none() {
                     info.interpreter =
@@ -741,8 +852,8 @@ fn parse_program_headers(
     Ok(info)
 }
 
-fn parse_section_headers(
-    bytes: &[u8],
+fn parse_section_headers<S: ElfSource>(
+    source: &S,
     endian: Endianness,
     e_shoff: u64,
     e_shentsize: u16,
@@ -757,23 +868,22 @@ fn parse_section_headers(
             "section header entry size {entsize} is smaller than {ELF64_SHDR_MIN_SIZE}"
         )));
     }
-    let shoff = usize::try_from(e_shoff)
-        .map_err(|_| BincompatError::CorruptSection("e_shoff overflows usize".to_string()))?;
 
     let mut sh0_info = None;
     let shnum = if e_shnum_raw == 0 {
-        let first_end = shoff.checked_add(entsize).ok_or_else(|| {
+        let first_end = e_shoff.checked_add(entsize as u64).ok_or_else(|| {
             BincompatError::CorruptSection("section 0 header overflows".to_string())
         })?;
-        if first_end > bytes.len() {
+        if first_end > source.len() {
             return Err(BincompatError::CorruptSection(
                 "truncated section 0 header for extended section count".to_string(),
             ));
         }
-        let ext_shnum = endian.read_u64(bytes, shoff + 32).ok_or_else(|| {
+        let sh0 = source.read_range(e_shoff, entsize)?;
+        let ext_shnum = endian.read_u64(&sh0, 32).ok_or_else(|| {
             BincompatError::CorruptSection("truncated section 0 sh_size".to_string())
         })?;
-        sh0_info = Some(endian.read_u32(bytes, shoff + 44).ok_or_else(|| {
+        sh0_info = Some(endian.read_u32(&sh0, 44).ok_or_else(|| {
             BincompatError::CorruptSection("truncated section 0 sh_info".to_string())
         })?);
         usize::try_from(ext_shnum).map_err(|_| {
@@ -787,37 +897,40 @@ fn parse_section_headers(
         usize::from(e_shnum_raw)
     };
 
-    let total = shnum
+    let table_len = shnum
         .checked_mul(entsize)
-        .and_then(|sz| shoff.checked_add(sz))
         .ok_or_else(|| BincompatError::CorruptSection("section table overflows".to_string()))?;
-    if total > bytes.len() {
+    let total_end = e_shoff
+        .checked_add(table_len as u64)
+        .ok_or_else(|| BincompatError::CorruptSection("section table overflows".to_string()))?;
+    if total_end > source.len() {
         return Err(BincompatError::CorruptSection(format!(
-            "section header table end {total} exceeds file size {}",
-            bytes.len()
+            "section header table end {total_end} exceeds file size {}",
+            source.len()
         )));
     }
 
+    let shdr_bytes = source.read_range(e_shoff, table_len)?;
     let mut sections = Vec::with_capacity(shnum);
     for i in 0..shnum {
-        let base = shoff + i * entsize;
+        let base = i * entsize;
         let sh_type = endian
-            .read_u32(bytes, base + 4)
+            .read_u32(&shdr_bytes, base + 4)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_type".to_string()))?;
         let sh_offset = endian
-            .read_u64(bytes, base + 24)
+            .read_u64(&shdr_bytes, base + 24)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_offset".to_string()))?;
         let sh_size = endian
-            .read_u64(bytes, base + 32)
+            .read_u64(&shdr_bytes, base + 32)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_size".to_string()))?;
         let sh_link = endian
-            .read_u32(bytes, base + 40)
+            .read_u32(&shdr_bytes, base + 40)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_link".to_string()))?;
         let sh_info = endian
-            .read_u32(bytes, base + 44)
+            .read_u32(&shdr_bytes, base + 44)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_info".to_string()))?;
         let sh_entsize = endian
-            .read_u64(bytes, base + 56)
+            .read_u64(&shdr_bytes, base + 56)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_entsize".to_string()))?;
         sections.push(SectionHeader {
             sh_type,
@@ -834,33 +947,39 @@ fn parse_section_headers(
     Ok((sections, sh0_info))
 }
 
-fn section_slice<'a>(bytes: &'a [u8], shdr: &SectionHeader, label: &str) -> Result<&'a [u8]> {
+fn read_section<'a, S: ElfSource>(
+    source: &'a S,
+    shdr: &SectionHeader,
+    label: &str,
+) -> Result<Cow<'a, [u8]>> {
     if shdr.sh_type == SHT_NOBITS {
         return Err(BincompatError::CorruptSection(format!(
             "{label} unexpectedly has type SHT_NOBITS"
         )));
     }
-    let start = usize::try_from(shdr.sh_offset)
-        .map_err(|_| BincompatError::CorruptSection(format!("{label} offset overflows usize")))?;
+    let end = shdr
+        .sh_offset
+        .checked_add(shdr.sh_size)
+        .ok_or_else(|| BincompatError::CorruptSection(format!("{label} range overflows")))?;
+    if end > source.len() {
+        return Err(BincompatError::CorruptSection(format!(
+            "{label} range {}..{end} exceeds file size {}",
+            shdr.sh_offset,
+            source.len()
+        )));
+    }
     let len = usize::try_from(shdr.sh_size)
         .map_err(|_| BincompatError::CorruptSection(format!("{label} size overflows usize")))?;
-    let end = start
-        .checked_add(len)
-        .ok_or_else(|| BincompatError::CorruptSection(format!("{label} range overflows")))?;
-    bytes.get(start..end).ok_or_else(|| {
-        BincompatError::CorruptSection(format!(
-            "{label} range {start}..{end} exceeds file size {}",
-            bytes.len()
-        ))
-    })
+    source.read_range(shdr.sh_offset, len)
 }
 
-fn linked_strtab<'a>(
-    bytes: &'a [u8],
+fn read_linked_strtab<'c, 'a, S: ElfSource>(
+    source: &'a S,
     sections: &[SectionHeader],
     sh_link: u32,
     owner: &str,
-) -> Result<&'a [u8]> {
+    cache: &'c mut BTreeMap<u32, Cow<'a, [u8]>>,
+) -> Result<&'c [u8]> {
     let link_idx = usize::try_from(sh_link)
         .map_err(|_| BincompatError::CorruptSection(format!("{owner} sh_link overflows usize")))?;
     let shdr = sections.get(link_idx).ok_or_else(|| {
@@ -875,7 +994,14 @@ fn linked_strtab<'a>(
             shdr.sh_type
         )));
     }
-    section_slice(bytes, shdr, "SHT_STRTAB")
+    let cow: &'c Cow<'a, [u8]> = match cache.entry(sh_link) {
+        Entry::Occupied(entry) => entry.into_mut(),
+        Entry::Vacant(entry) => {
+            let data = read_section(source, shdr, "SHT_STRTAB")?;
+            entry.insert(data)
+        }
+    };
+    Ok(cow.as_ref())
 }
 
 fn read_cstr(strtab: &[u8], offset: u64, context: &str) -> Result<String> {
@@ -933,9 +1059,15 @@ fn parse_dynamic_section(
             }
             DT_SONAME => info.soname = Some(read_cstr(strtab, d_val, "DT_SONAME")?),
             DT_RPATH => info.rpath = Some(read_cstr(strtab, d_val, "DT_RPATH")?),
+            DT_TEXTREL => info.has_textrel = true,
             DT_BIND_NOW => info.has_dt_bind_now = true,
             DT_RUNPATH => info.runpath = Some(read_cstr(strtab, d_val, "DT_RUNPATH")?),
-            DT_FLAGS => info.dt_flags |= d_val,
+            DT_FLAGS => {
+                info.dt_flags |= d_val;
+                if (d_val & DF_TEXTREL) != 0 {
+                    info.has_textrel = true;
+                }
+            }
             DT_RELRSZ => {
                 if d_val > 0 {
                     info.has_dt_relr = true;
