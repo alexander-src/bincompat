@@ -8,8 +8,9 @@ use std::process::ExitCode;
 use bincompat::{
     analyze_file, diff_analyses, discover_targets, load_policy_config,
     render_batch_check_with_options, render_batch_scan_with_options, render_check_with_options,
-    render_diff, render_scan_with_options, render_targets, BatchCheckEntry, BatchScanEntry,
-    BincompatError, DiscoverOptions, OutputFormat, Policy, RelroStatus, Result, Version,
+    render_completions, render_diff, render_scan_with_options, render_targets, BatchCheckEntry,
+    BatchScanEntry, BincompatError, DiscoverOptions, OutputFormat, Policy, RelroStatus, Result,
+    Shell, Version,
 };
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -22,6 +23,7 @@ USAGE:
   bincompat check <path>... [options] [-- <path>...]
   bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
   bincompat targets [--format text|json|markdown|github] [--out <FILE>]
+  bincompat completions <bash|zsh|fish> [--out <FILE>]
   bincompat --help | --version
 
 GLOBAL OPTIONS:
@@ -160,6 +162,19 @@ OPTIONS:
 All value-taking long options accept both `--flag value` and `--flag=value`.
 ";
 
+const COMPLETIONS_USAGE: &str = "\
+bincompat completions - Generate shell completion scripts for bash, zsh, or fish
+
+USAGE:
+  bincompat completions <bash|zsh|fish> [options]
+
+OPTIONS:
+  -o, --out <FILE>             Write completion script to FILE instead of stdout
+  -h, --help                   Show this help message
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelpTopic {
     Global,
@@ -167,6 +182,7 @@ enum HelpTopic {
     Check,
     Diff,
     Targets,
+    Completions,
 }
 
 impl HelpTopic {
@@ -177,15 +193,21 @@ impl HelpTopic {
             Self::Check => CHECK_USAGE,
             Self::Diff => DIFF_USAGE,
             Self::Targets => TARGETS_USAGE,
+            Self::Completions => COMPLETIONS_USAGE,
         }
     }
 }
 
+#[derive(Debug, PartialEq, Eq)]
 enum Command {
     Help(HelpTopic),
     Version,
     Targets {
         format: OutputFormat,
+        out: Option<PathBuf>,
+    },
+    Completions {
+        shell: Shell,
         out: Option<PathBuf>,
     },
     Scan {
@@ -265,6 +287,11 @@ fn run(args: &[String]) -> Result<u8> {
         }
         Command::Targets { format, out } => {
             let rendered = render_targets(format);
+            emit_output(&rendered, out.as_deref())?;
+            Ok(0)
+        }
+        Command::Completions { shell, out } => {
+            let rendered = render_completions(shell);
             emit_output(&rendered, out.as_deref())?;
             Ok(0)
         }
@@ -392,7 +419,7 @@ fn run(args: &[String]) -> Result<u8> {
 fn parse_args(args: &[String]) -> Result<Command> {
     if args.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "missing subcommand (expected 'scan', 'check', 'diff', or 'targets'; run --help for usage)"
+            "missing subcommand (expected 'scan', 'check', 'diff', 'targets', or 'completions'; run --help for usage)"
                 .to_string(),
         ));
     }
@@ -402,11 +429,12 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "help" => parse_help_args(&args[1..]),
         "-V" | "--version" => Ok(Command::Version),
         "targets" => parse_targets_args(&args[1..]),
+        "completions" => parse_completions_args(&args[1..]),
         "scan" => parse_scan_args(&args[1..]),
         "check" => parse_check_args(&args[1..]),
         "diff" => parse_diff_args(&args[1..]),
         other => Err(BincompatError::InvalidArgument(format!(
-            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', or 'targets')"
+            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'targets', or 'completions')"
         ))),
     }
 }
@@ -420,9 +448,10 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         "check" => HelpTopic::Check,
         "diff" => HelpTopic::Diff,
         "targets" => HelpTopic::Targets,
+        "completions" => HelpTopic::Completions,
         other => {
             return Err(BincompatError::InvalidArgument(format!(
-                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', or 'targets')"
+                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'targets', or 'completions')"
             )));
         }
     };
@@ -543,6 +572,69 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
     }
 
     Ok(Command::Targets { format, out })
+}
+
+fn parse_completions_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Completions));
+    }
+
+    let mut shell: Option<Shell> = None;
+    let mut out: Option<PathBuf> = None;
+    let mut after_sentinel = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            if shell.is_some() {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unexpected extra positional argument '{arg}' for completions"
+                )));
+            }
+            shell = Some(Shell::parse(arg)?);
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Completions));
+            }
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
+                out = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unknown option '{arg}'"
+                )));
+            }
+            positional => {
+                if shell.is_some() {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "unexpected extra positional argument '{positional}' for completions"
+                    )));
+                }
+                shell = Some(Shell::parse(positional)?);
+            }
+        }
+        idx += 1;
+    }
+
+    let shell = shell.ok_or_else(|| {
+        BincompatError::InvalidArgument(
+            "usage: bincompat completions <bash|zsh|fish> [--out <FILE>]".to_string(),
+        )
+    })?;
+    Ok(Command::Completions { shell, out })
 }
 
 fn parse_scan_args(args: &[String]) -> Result<Command> {
@@ -966,4 +1058,261 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         recursive,
         fail_fast,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use bincompat::TargetLibc;
+
+    fn strs(items: &[&str]) -> Vec<String> {
+        items.iter().map(|s| (*s).to_string()).collect()
+    }
+
+    #[test]
+    fn parses_help_and_version_commands() {
+        assert_eq!(
+            parse_args(&strs(&["--help"])).unwrap(),
+            Command::Help(HelpTopic::Global)
+        );
+        assert_eq!(
+            parse_args(&strs(&["-h"])).unwrap(),
+            Command::Help(HelpTopic::Global)
+        );
+        assert_eq!(
+            parse_args(&strs(&["help"])).unwrap(),
+            Command::Help(HelpTopic::Global)
+        );
+        assert_eq!(
+            parse_args(&strs(&["help", "scan"])).unwrap(),
+            Command::Help(HelpTopic::Scan)
+        );
+        assert_eq!(
+            parse_args(&strs(&["help", "check"])).unwrap(),
+            Command::Help(HelpTopic::Check)
+        );
+        assert_eq!(
+            parse_args(&strs(&["help", "diff"])).unwrap(),
+            Command::Help(HelpTopic::Diff)
+        );
+        assert_eq!(
+            parse_args(&strs(&["help", "targets"])).unwrap(),
+            Command::Help(HelpTopic::Targets)
+        );
+        assert_eq!(
+            parse_args(&strs(&["help", "completions"])).unwrap(),
+            Command::Help(HelpTopic::Completions)
+        );
+        assert_eq!(parse_args(&strs(&["--version"])).unwrap(), Command::Version);
+        assert_eq!(parse_args(&strs(&["-V"])).unwrap(), Command::Version);
+        assert!(parse_args(&strs(&["help", "nonexistent"])).is_err());
+    }
+
+    #[test]
+    fn parses_scan_options_multi_paths_eq_flags_and_double_dash() {
+        let cmd = parse_args(&strs(&[
+            "scan",
+            "-r",
+            "--format=markdown",
+            "--out=report.md",
+            "--all-symbols",
+            "--",
+            "-leading-dash.elf",
+            "second.elf",
+        ]))
+        .unwrap();
+        assert_eq!(
+            cmd,
+            Command::Scan {
+                paths: vec![
+                    PathBuf::from("-leading-dash.elf"),
+                    PathBuf::from("second.elf"),
+                ],
+                format: OutputFormat::Markdown,
+                out: Some(PathBuf::from("report.md")),
+                all_symbols: true,
+                recursive: true,
+            }
+        );
+
+        assert_eq!(
+            parse_args(&strs(&["scan", "--help"])).unwrap(),
+            Command::Help(HelpTopic::Scan)
+        );
+        assert!(parse_args(&strs(&["scan"])).is_err());
+        assert!(parse_args(&strs(&["scan", "--recursive=true", "app"])).is_err());
+        assert!(parse_args(&strs(&["scan", "--all-symbols=1", "app"])).is_err());
+        assert!(parse_args(&strs(&["scan", "--out=", "app"])).is_err());
+    }
+
+    #[test]
+    fn parses_check_flags_policy_rules_config_and_sentinel() {
+        let dir = std::env::temp_dir().join(format!("bincompat_main_unit_{}", std::process::id()));
+        let _ = fs::remove_dir_all(&dir);
+        fs::create_dir_all(&dir).unwrap();
+        let cfg_file = dir.join("gate.toml");
+        fs::write(
+            &cfg_file,
+            "target = \"rhel-8\"\nmax_glibc = \"2.31\"\nforbid_rpath = true\n",
+        )
+        .unwrap();
+
+        let cmd = parse_args(&strs(&[
+            "check",
+            "-c",
+            cfg_file.to_str().unwrap(),
+            "--max-glibc=2.34",
+            "--max-glibcxx=3.4.30",
+            "--max-cxxabi",
+            "1.3.11",
+            "--max-version=GCC=4.2.0",
+            "--forbid-abi-tag=GLIBC_ABI_DT_RELR",
+            "--forbid-needed=libssl.so.1.1",
+            "--allow-needed=libc.so.6",
+            "--forbid-textrel",
+            "--require-pie",
+            "--require-relro=full",
+            "--require-nx",
+            "--require-canary",
+            "--require-fortify",
+            "-r",
+            "--fail-fast",
+            "--all-symbols",
+            "-q",
+            "--format=sarif",
+            "-o",
+            "gate.sarif",
+            "--",
+            "-weird.elf",
+        ]))
+        .unwrap();
+
+        let Command::Check {
+            paths,
+            policy,
+            format,
+            out,
+            quiet,
+            all_symbols,
+            recursive,
+            fail_fast,
+        } = cmd
+        else {
+            panic!("expected Command::Check");
+        };
+        assert_eq!(paths, vec![PathBuf::from("-weird.elf")]);
+        assert_eq!(format, OutputFormat::Sarif);
+        assert_eq!(out, Some(PathBuf::from("gate.sarif")));
+        assert!(quiet);
+        assert!(all_symbols);
+        assert!(recursive);
+        assert!(fail_fast);
+        assert_eq!(
+            policy.max_versions.get("GLIBC"),
+            Version::parse("2.34").as_ref()
+        );
+        assert_eq!(
+            policy.max_versions.get("GLIBCXX"),
+            Version::parse("3.4.30").as_ref()
+        );
+        assert_eq!(
+            policy.max_versions.get("CXXABI"),
+            Version::parse("1.3.11").as_ref()
+        );
+        assert_eq!(
+            policy.max_versions.get("GCC"),
+            Version::parse("4.2.0").as_ref()
+        );
+        assert_eq!(policy.effective_target_libc(), Some(TargetLibc::Glibc));
+        assert!(policy.forbid_rpath);
+        assert!(policy.forbid_textrel);
+        assert!(policy.require_pie);
+        assert_eq!(policy.min_relro, Some(RelroStatus::Full));
+        assert!(policy.require_nx);
+        assert!(policy.require_canary);
+        assert!(policy.require_fortify);
+        assert!(policy.forbid_needed.contains("libssl.so.1.1"));
+        assert!(policy.allow_needed.contains("libc.so.6"));
+
+        let _ = fs::remove_dir_all(&dir);
+    }
+
+    #[test]
+    fn parses_diff_targets_and_completions_commands() {
+        let diff_cmd = parse_args(&strs(&[
+            "diff",
+            "--format=github",
+            "-q",
+            "--out=diff.txt",
+            "--",
+            "-base.elf",
+            "-cand.elf",
+        ]))
+        .unwrap();
+        assert_eq!(
+            diff_cmd,
+            Command::Diff {
+                baseline: PathBuf::from("-base.elf"),
+                candidate: PathBuf::from("-cand.elf"),
+                format: OutputFormat::Github,
+                out: Some(PathBuf::from("diff.txt")),
+                quiet: true,
+            }
+        );
+
+        let targets_cmd = parse_args(&strs(&["targets", "--format=json", "--out=t.json"])).unwrap();
+        assert_eq!(
+            targets_cmd,
+            Command::Targets {
+                format: OutputFormat::Json,
+                out: Some(PathBuf::from("t.json")),
+            }
+        );
+
+        let comp_cmd = parse_args(&strs(&["completions", "ZSH", "-o", "_bincompat"])).unwrap();
+        assert_eq!(
+            comp_cmd,
+            Command::Completions {
+                shell: Shell::Zsh,
+                out: Some(PathBuf::from("_bincompat")),
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["completions", "--help"])).unwrap(),
+            Command::Help(HelpTopic::Completions)
+        );
+    }
+
+    #[test]
+    fn rejects_invalid_cli_arguments_cleanly() {
+        let invalid_cases: &[&[&str]] = &[
+            &[],
+            &["bogus"],
+            &["scan", "--unknown-flag", "app"],
+            &["scan", "--format"],
+            &["scan", "--format=yaml", "app"],
+            &["check", "app"],             // empty policy
+            &["check", "--target=rhel-8"], // missing path
+            &["check", "--config=", "app"],
+            &["check", "--fail-fast=1", "--target=rhel-8", "app"],
+            &["check", "--forbid-textrel=1", "app"],
+            &["check", "--quiet=1", "--target=rhel-8", "app"],
+            &["check", "--require-relro=invalid", "app"],
+            &["diff", "only-one.elf"],
+            &["diff", "a.elf", "b.elf", "c.elf"],
+            &["targets", "--format=sarif"],
+            &["targets", "unexpected-arg"],
+            &["completions"],
+            &["completions", "powershell"],
+            &["completions", "bash", "extra"],
+            &["completions", "--unknown", "bash"],
+        ];
+
+        for case in invalid_cases {
+            assert!(
+                parse_args(&strs(case)).is_err(),
+                "expected invalid CLI args to error: {case:?}"
+            );
+        }
+    }
 }
