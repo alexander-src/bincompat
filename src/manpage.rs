@@ -148,7 +148,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\"");
     let _ = writeln!(
         out,
-        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (or \\fBmd\\fR), \\fBsarif\\fR, \\fBgithub\\fR, \\fBhtml\\fR (self-contained dark/light zero-JS HTML report), or \\fBjunit\\fR (JUnit XML 1.0 test report)."
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (or \\fBmd\\fR), \\fBsarif\\fR, \\fBgithub\\fR, \\fBhtml\\fR (self-contained dark/light zero-JS HTML report), \\fBjunit\\fR (JUnit XML 1.0 test report), or \\fBcsv\\fR (strict RFC 4180 table)."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-o \", \" \\-\\-out \" \" \\fIFILE\\fR");
@@ -537,10 +537,16 @@ pub fn render_manpage() -> String {
         "Only display exported symbols whose bare or version-qualified name matches \\fIGLOB\\fR (*, ?)."
     );
     let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-summary");
+    let _ = writeln!(
+        out,
+        "Aggregate exported ABI inventory across one or more binaries by version tag, symbol type, binding, and visibility (supports \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, and \\fBcsv\\fR)."
+    );
+    let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\"");
     let _ = writeln!(
         out,
-        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, or \\fBhtml\\fR."
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBhtml\\fR, or \\fBcsv\\fR (RFC 4180 per-symbol table); with \\fB\\-\\-summary\\fR, accepts \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, or \\fBcsv\\fR."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BI \\-\\-theme \" auto|dark|light\"");
@@ -839,6 +845,10 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "bincompat exports /usr/lib/libz.so.1 \\-\\-filter='deflate*' \\-\\-format=html \\-\\-theme=dark \\-o exports.html"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat exports \\-r /usr/lib \\-\\-summary \\-\\-format=csv \\-o exports-summary.csv"
     );
     let _ = writeln!(out, "bincompat explain BC002");
     let _ = writeln!(out, "bincompat explain \\-\\-list \\-\\-format=json");

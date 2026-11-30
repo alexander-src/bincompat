@@ -46,8 +46,9 @@ pub use explain::{
 };
 pub use exports::{
     export_symbol_matches_glob, format_export_chunk, render_batch_exports, render_exports,
-    write_batch_exports, write_formatted_export_chunks, BatchExportEntry, ExportReportOptions,
-    FormattedExportChunk,
+    render_exports_summary, summarize_exports, write_batch_exports, write_formatted_export_chunks,
+    BatchExportEntry, ExportReportOptions, ExportVersionSummary, ExportsSummary,
+    ExportsSummaryAccumulator, FormattedExportChunk,
 };
 pub use html::HtmlTheme;
 pub use manpage::render_manpage;

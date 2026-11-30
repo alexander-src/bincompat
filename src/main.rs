@@ -16,16 +16,16 @@ use bincompat::{
     discover_targets, evaluate_matrix, format_export_chunk, is_json_snapshot_file,
     load_policy_config, load_scan_snapshot_with_kind, lookup_rule, parse_matrix_targets,
     render_batch_diff, render_batch_exports, render_check_with_options, render_completions,
-    render_diff, render_explain_list, render_explain_rule, render_exports, render_manpage,
-    render_matrix, render_scan_with_options, render_starter_config, render_targets, render_tree,
-    resolve_dependency_tree, try_analyze_elf64_file, try_analyze_elf64_file_for_exports,
-    write_batch_check_with_report_options, write_batch_scan_with_report_options,
-    write_formatted_export_chunks, write_tree_check_with_report_options, AnalyzeOptions,
-    BatchCheckEntry, BatchExportEntry, BatchReportOptions, BatchScanEntry, BinaryAnalysis,
-    BincompatError, CandidatePath, DiffOptions, DiscoverOptions, ExportReportOptions,
-    ExportsBaseline, HtmlTheme, MatrixMetadata, MatrixRenderOptions, MatrixTarget, OutputFormat,
-    Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry, SnapshotKind, TreeOptions,
-    Version, DEFAULT_INIT_TARGET,
+    render_diff, render_explain_list, render_explain_rule, render_exports, render_exports_summary,
+    render_manpage, render_matrix, render_scan_with_options, render_starter_config, render_targets,
+    render_tree, resolve_dependency_tree, try_analyze_elf64_file,
+    try_analyze_elf64_file_for_exports, write_batch_check_with_report_options,
+    write_batch_scan_with_report_options, write_formatted_export_chunks,
+    write_tree_check_with_report_options, AnalyzeOptions, BatchCheckEntry, BatchExportEntry,
+    BatchReportOptions, BatchScanEntry, BinaryAnalysis, BincompatError, CandidatePath, DiffOptions,
+    DiscoverOptions, ExportReportOptions, ExportsBaseline, ExportsSummaryAccumulator, HtmlTheme,
+    MatrixMetadata, MatrixRenderOptions, MatrixTarget, OutputFormat, Policy, RelroStatus, Result,
+    ScanSnapshot, Shell, SnapshotEntry, SnapshotKind, TreeOptions, Version, DEFAULT_INIT_TARGET,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -51,7 +51,7 @@ USAGE:
   bincompat --help | --version
 
 GLOBAL OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv (matrix)
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show help (global or per-subcommand)
   --                           Treat all remaining arguments as positional paths
@@ -118,6 +118,7 @@ EXPORTS OPTIONS:
   -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --filter <GLOB>              Filter exported symbols by * / ? glob (bare or qualified name)
+  --summary                    Aggregate exported ABI counts by version tag, type, and binding
   --theme <THEME>              HTML report theme: auto (default), dark, or light
 
 TREE OPTIONS:
@@ -145,7 +146,7 @@ OPTIONS:
   -r, --recursive              Descend recursively into subdirectories (default scans top-level
                                entries in directories; never follows symlinked directories)
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   --all-symbols                Show all versioned and fortified symbols without truncation
   -h, --help                   Show this help message
@@ -200,7 +201,7 @@ OPTIONS:
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --fail-fast                  Stop batch policy check after the first failing binary
   --all-symbols                Show all versioned and fortified symbols without truncation
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when policy check passes (exit 0)
   -h, --help                   Show this help message
@@ -250,7 +251,8 @@ OPTIONS:
   -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --filter <GLOB>              Only show exported symbols matching GLOB (* and ?, bare or @@VER)
-  --format <FMT>               Output format: text (default), json, html
+  --summary                    Aggregate exported ABI inventory by version tag, type, and binding
+  --format <FMT>               Output format: text (default), json, html, csv (or markdown with --summary)
   --theme <THEME>              HTML color theme: auto (default), dark, light
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
@@ -496,6 +498,7 @@ enum Command {
         format: OutputFormat,
         theme: HtmlTheme,
         filter: Option<String>,
+        summary: bool,
         out: Option<PathBuf>,
         recursive: bool,
         excludes: Vec<String>,
@@ -1214,10 +1217,63 @@ fn run(args: &[String]) -> Result<u8> {
             format,
             theme,
             filter,
+            summary,
             out,
             recursive,
             excludes,
         } => {
+            if summary {
+                let filter_ref = filter.as_deref();
+                if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
+                    let path = &paths[0];
+                    let analysis = analyze_file_for_exports(path, false)?;
+                    let mut acc = ExportsSummaryAccumulator::new(filter_ref);
+                    acc.add_analysis(&analysis);
+                    let report = acc.finish(0, 0);
+                    let rendered = render_exports_summary(format, &report)?;
+                    emit_output(&rendered, out.as_deref())?;
+                    return Ok(0);
+                }
+
+                let collected = collect_candidate_files(
+                    &paths,
+                    &DiscoverOptions {
+                        recursive,
+                        excludes,
+                    },
+                )?;
+                let (partials, skipped_non_elf) = process_candidates(&collected.files, |cand| {
+                    let maybe_analysis = if cand.explicit {
+                        Some(analyze_file_for_exports(&cand.path, false)?)
+                    } else {
+                        try_analyze_elf64_file_for_exports(&cand.path, false)?
+                    };
+                    match maybe_analysis {
+                        Some(analysis) => {
+                            let mut acc = ExportsSummaryAccumulator::new(filter_ref);
+                            acc.add_analysis(&analysis);
+                            Ok(Some(acc))
+                        }
+                        None => Ok(None),
+                    }
+                })?;
+                if partials.is_empty() {
+                    return Err(no_elf_targets_error(
+                        skipped_non_elf,
+                        collected.excluded,
+                        recursive,
+                    ));
+                }
+                let mut merged = ExportsSummaryAccumulator::new(filter_ref);
+                for part in partials {
+                    merged.merge(part);
+                }
+                let report = merged.finish(skipped_non_elf, collected.excluded);
+                let rendered = render_exports_summary(format, &report)?;
+                emit_output(&rendered, out.as_deref())?;
+                return Ok(0);
+            }
+
             let need_hardening = matches!(format, OutputFormat::Json);
             let report_opts = ExportReportOptions {
                 filter: filter.as_deref(),
@@ -1239,7 +1295,10 @@ fn run(args: &[String]) -> Result<u8> {
                     excludes,
                 },
             )?;
-            if matches!(format, OutputFormat::Text | OutputFormat::Json) {
+            if matches!(
+                format,
+                OutputFormat::Text | OutputFormat::Json | OutputFormat::Csv
+            ) {
                 let filter_ref = filter.as_deref();
                 let (chunks, skipped_non_elf) = process_candidates(&collected.files, |cand| {
                     let maybe_analysis = if cand.explicit {
@@ -1602,8 +1661,10 @@ fn parse_exports_args(args: &[String]) -> Result<Command> {
 
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut format = OutputFormat::Text;
+    let mut raw_format: Option<String> = None;
     let mut theme = HtmlTheme::Auto;
     let mut filter: Option<String> = None;
+    let mut summary = false;
     let mut out: Option<PathBuf> = None;
     let mut recursive = false;
     let mut excludes: Vec<String> = Vec::new();
@@ -1642,17 +1703,14 @@ fn parse_exports_args(args: &[String]) -> Result<Command> {
                 let raw = take_non_empty_value(args, &mut idx, "--filter", inline, "glob pattern")?;
                 filter = Some(raw.to_string());
             }
+            "--summary" => {
+                reject_inline_value(flag, inline)?;
+                summary = true;
+            }
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
-                if !matches!(
-                    format,
-                    OutputFormat::Text | OutputFormat::Json | OutputFormat::Html
-                ) {
-                    return Err(BincompatError::InvalidArgument(format!(
-                        "exports does not support --format {raw} (expected text, json, or html)"
-                    )));
-                }
+                raw_format = Some(raw.to_string());
             }
             "--theme" => {
                 let raw = take_value(args, &mut idx, "--theme", inline)?;
@@ -1674,9 +1732,29 @@ fn parse_exports_args(args: &[String]) -> Result<Command> {
         idx += 1;
     }
 
+    if summary {
+        if !matches!(
+            format,
+            OutputFormat::Text | OutputFormat::Json | OutputFormat::Markdown | OutputFormat::Csv
+        ) {
+            let label = raw_format.as_deref().unwrap_or(format.as_str());
+            return Err(BincompatError::InvalidArgument(format!(
+                "exports --summary does not support --format {label} (expected text, json, markdown, or csv)"
+            )));
+        }
+    } else if !matches!(
+        format,
+        OutputFormat::Text | OutputFormat::Json | OutputFormat::Html | OutputFormat::Csv
+    ) {
+        let label = raw_format.as_deref().unwrap_or(format.as_str());
+        return Err(BincompatError::InvalidArgument(format!(
+            "exports does not support --format {label} (expected text, json, html, or csv)"
+        )));
+    }
+
     if paths.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat exports <path>... [-r|--recursive] [--exclude <GLOB>] [--filter <GLOB>] [--format text|json|html] [--theme auto|dark|light] [--out <FILE>]"
+            "usage: bincompat exports <path>... [-r|--recursive] [--exclude <GLOB>] [--filter <GLOB>] [--summary] [--format text|json|html|csv|markdown] [--theme auto|dark|light] [--out <FILE>]"
                 .to_string(),
         ));
     }
@@ -1686,6 +1764,7 @@ fn parse_exports_args(args: &[String]) -> Result<Command> {
         format,
         theme,
         filter,
+        summary,
         out,
         recursive,
         excludes,
@@ -2180,11 +2259,6 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
-                if matches!(format, OutputFormat::Csv) {
-                    return Err(BincompatError::InvalidArgument(format!(
-                        "scan does not support --format {raw} (expected text, json, markdown, sarif, github, html, or junit)"
-                    )));
-                }
             }
             "-o" | "--out" => {
                 let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
@@ -2217,7 +2291,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
 
     if paths.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat scan <path>... [-r|--recursive] [--exclude <GLOB>] [--format text|json|markdown|sarif|github|html] [--out <FILE>] [--all-symbols]"
+            "usage: bincompat scan <path>... [-r|--recursive] [--exclude <GLOB>] [--format text|json|markdown|sarif|github|html|junit|csv] [--out <FILE>] [--all-symbols]"
                 .to_string(),
         ));
     }
@@ -2434,11 +2508,6 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
-                if matches!(format, OutputFormat::Csv) {
-                    return Err(BincompatError::InvalidArgument(format!(
-                        "check does not support --format {raw} (expected text, json, markdown, sarif, github, html, or junit)"
-                    )));
-                }
             }
             "-o" | "--out" => {
                 let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
@@ -3314,11 +3383,53 @@ mod tests {
                 format: OutputFormat::Html,
                 theme: HtmlTheme::Dark,
                 filter: Some("foo_*".to_string()),
+                summary: false,
                 out: Some(PathBuf::from("abi.html")),
                 recursive: true,
                 excludes: vec!["*.debug".to_string()],
             }
         );
+        assert_eq!(
+            parse_args(&strs(&[
+                "exports",
+                "-r",
+                "--summary",
+                "--format=markdown",
+                "/usr/lib"
+            ]))
+            .unwrap(),
+            Command::Exports {
+                paths: vec![PathBuf::from("/usr/lib")],
+                format: OutputFormat::Markdown,
+                theme: HtmlTheme::Auto,
+                filter: None,
+                summary: true,
+                out: None,
+                recursive: true,
+                excludes: Vec::new(),
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["exports", "--format=csv", "libfoo.so"])).unwrap(),
+            Command::Exports {
+                paths: vec![PathBuf::from("libfoo.so")],
+                format: OutputFormat::Csv,
+                theme: HtmlTheme::Auto,
+                filter: None,
+                summary: false,
+                out: None,
+                recursive: false,
+                excludes: Vec::new(),
+            }
+        );
+        assert!(parse_args(&strs(&[
+            "exports",
+            "--summary",
+            "--format=html",
+            "libfoo.so"
+        ]))
+        .is_err());
+        assert!(parse_args(&strs(&["exports", "--format=markdown", "libfoo.so"])).is_err());
         assert_eq!(
             parse_args(&strs(&["exports", "--help"])).unwrap(),
             Command::Help(HelpTopic::Exports)
@@ -3777,13 +3888,13 @@ mod tests {
             &["matrix", "-L", "/opt/lib", "a.elf"],
             &["matrix", "--sysroot=/rootfs", "a.elf"],
             &["matrix", "--tree", "--max-depth=0", "a.elf"],
-            &["scan", "--format=csv", "a.elf"],
-            &["check", "--target=rhel-8", "--format=csv", "a.elf"],
             &["diff", "--format=csv", "a.elf", "b.elf"],
             &["targets", "--format=csv"],
             &["tree", "--format=csv", "a.elf"],
-            &["exports", "--format=csv", "lib.so"],
             &["explain", "--format=csv", "BC001"],
+            &["exports", "--summary=true", "lib.so"],
+            &["exports", "--summary", "--format=html", "lib.so"],
+            &["exports", "--summary", "--format=sarif", "lib.so"],
             &["init", "a.toml", "b.toml"],
             &["init", "--stdout", "a.toml"],
             &["init", "--force=true"],

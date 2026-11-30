@@ -578,22 +578,14 @@ fn cli_matrix_csv_renders_all_targets_batch_rfc4180_quoting_and_rejects_csv_on_o
     assert_eq!(parsed_mem[1][5], "FAIL:BC008");
     assert_eq!(all_matrix_targets().len(), 15);
 
-    // 4. --format csv must be rejected cleanly on non-matrix commands
+    // 4. --format csv must still be rejected cleanly on commands that do not support CSV
     for args in [
-        vec!["scan", "--format=csv", app_a.to_str().unwrap()],
-        vec![
-            "check",
-            "--target=rhel-8",
-            "--format=csv",
-            app_a.to_str().unwrap(),
-        ],
         vec![
             "diff",
             "--format=csv",
             app_a.to_str().unwrap(),
             app_b.to_str().unwrap(),
         ],
-        vec!["exports", "--format=csv", app_a.to_str().unwrap()],
         vec!["tree", "--format=csv", app_a.to_str().unwrap()],
         vec!["targets", "--format=csv"],
         vec!["explain", "--format=csv", "BC001"],
