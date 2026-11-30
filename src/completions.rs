@@ -43,14 +43,15 @@ const DIFF_FORMAT_VALUES: &str = "text json markdown sarif github html junit";
 const MATRIX_FORMAT_VALUES: &str = "text json markdown html csv";
 const EXPORTS_FORMAT_VALUES: &str = "text json html csv markdown";
 const THEME_VALUES: &str = "auto dark light";
-const TREE_FORMAT_VALUES: &str = "text json markdown html";
+const TREE_FORMAT_VALUES: &str = "text json markdown html dot";
 const TARGETS_FORMAT_VALUES: &str = "text json markdown github html";
 const EXPLAIN_FORMAT_VALUES: &str = "text json";
 const RELRO_VALUES: &str = "partial full";
 const X86_ISA_VALUES: &str = "v1 v2 v3 v4";
 const SHELL_VALUES: &str = "bash zsh fish powershell";
 
-const SCAN_FLAGS: &str = "-r --recursive --exclude --format -o --out --all-symbols -h --help";
+const SCAN_FLAGS: &str =
+    "-r --recursive --exclude --format -o --out --all-symbols --summary -h --help";
 const CHECK_FLAGS: &str = "\
 -c --config --target --max-glibc --max-glibcxx --max-cxxabi --max-version \
 --forbid-abi-tag --forbid-needed --allow-needed --allow-symbol --ignore-weak-symbols \
@@ -58,7 +59,7 @@ const CHECK_FLAGS: &str = "\
 --require-pie --require-relro --require-nx --require-canary --require-fortify \
 --require-cet --require-bti --require-pac --max-x86-isa \
 --require-hardening --exports-baseline --tree -L --search-path --sysroot --use-env --no-default-paths \
---max-depth --fail-on-missing -r --recursive --exclude --fail-fast --all-symbols \
+--max-depth --fail-on-missing -r --recursive --exclude --fail-fast --all-symbols --summary \
 --format -o --out -q --quiet -h --help";
 const MATRIX_FLAGS: &str = "\
 -c --config --targets --allow-symbol --ignore-weak-symbols \
@@ -428,6 +429,10 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "                        '--summary[Aggregate fleet-wide ABI histograms]' \\"
+    );
+    let _ = writeln!(
+        out,
         "                        '(-o --out)'{{-o,--out}}'[Write report to FILE]:file:_files' \\"
     );
     let _ = writeln!(
@@ -585,6 +590,10 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                        '--format=[Output format]:format:({FORMAT_VALUES})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--summary[Aggregate fleet-wide ABI histograms]' \\"
     );
     let _ = writeln!(
         out,
@@ -1030,6 +1039,10 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from scan' -l summary -d 'Aggregate fleet-wide ABI histograms'"
+    );
+    let _ = writeln!(
+        out,
         "complete -c bincompat -n '__fish_seen_subcommand_from scan' -s o -l out -r -F -d 'Write report to FILE'"
     );
     let _ = writeln!(
@@ -1182,6 +1195,10 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_seen_subcommand_from check' -l all-symbols -d 'Show all symbols without truncation'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l summary -d 'Aggregate fleet-wide pass/warn/fail and histograms'"
     );
     let _ = writeln!(
         out,
@@ -1881,7 +1898,7 @@ mod tests {
                 );
             }
             for fmt in [
-                "text", "json", "markdown", "sarif", "github", "html", "junit", "csv",
+                "text", "json", "markdown", "sarif", "github", "html", "junit", "csv", "dot",
             ] {
                 assert!(
                     script.contains(fmt),

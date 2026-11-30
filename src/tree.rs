@@ -1718,27 +1718,28 @@ fn resolve_dependency_tree_inner(
     })
 }
 
-/// Renders a resolved ELF64 dependency tree in `text`, `json`, `markdown`, or `html` format.
+/// Renders a resolved ELF64 dependency tree in `text`, `json`, `markdown`, `html`, or Graphviz `dot` format.
 pub fn render_tree(format: OutputFormat, tree: &DependencyTree) -> Result<String> {
     match format {
         OutputFormat::Text => Ok(render_tree_text(tree)),
         OutputFormat::Json => Ok(render_tree_json(tree)),
         OutputFormat::Markdown => Ok(render_tree_markdown(tree)),
         OutputFormat::Html => Ok(render_tree_html(tree)),
+        OutputFormat::Dot => Ok(render_tree_dot(tree)),
         OutputFormat::Sarif => Err(BincompatError::InvalidArgument(
-            "tree does not support --format sarif (expected text, json, markdown, or html)"
+            "tree does not support --format sarif (expected text, json, markdown, html, or dot)"
                 .to_string(),
         )),
         OutputFormat::Github => Err(BincompatError::InvalidArgument(
-            "tree does not support --format github (expected text, json, markdown, or html)"
+            "tree does not support --format github (expected text, json, markdown, html, or dot)"
                 .to_string(),
         )),
         OutputFormat::Junit => Err(BincompatError::InvalidArgument(
-            "tree does not support --format junit (expected text, json, markdown, or html)"
+            "tree does not support --format junit (expected text, json, markdown, html, or dot)"
                 .to_string(),
         )),
         OutputFormat::Csv => Err(BincompatError::InvalidArgument(
-            "tree does not support --format csv (expected text, json, markdown, or html)"
+            "tree does not support --format csv (expected text, json, markdown, html, or dot)"
                 .to_string(),
         )),
     }
@@ -2313,6 +2314,270 @@ fn render_tree_markdown(tree: &DependencyTree) -> String {
     out
 }
 
+fn dot_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len() + 8);
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c if c.is_control() => {
+                let code = c as u32;
+                if code <= 0xff {
+                    let _ = write!(out, "\\x{code:02x}");
+                } else {
+                    let _ = write!(out, "\\u{code:04x}");
+                }
+            }
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[derive(Debug, Clone, PartialEq, Eq, PartialOrd, Ord)]
+enum DotNodeKey {
+    Resolved(PathBuf),
+    Missing(String),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+enum DotNodeKind {
+    Root,
+    Resolved,
+    DepthLimit,
+    Missing,
+}
+
+#[derive(Debug, Clone)]
+struct DotNode {
+    id: usize,
+    kind: DotNodeKind,
+    label_lines: Vec<String>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, PartialOrd, Ord)]
+enum DotEdgeKind {
+    Normal,
+    Missing,
+    Cycle,
+    DepthLimit,
+}
+
+struct DotEdge {
+    from: usize,
+    to: usize,
+    kind: DotEdgeKind,
+    label: String,
+}
+
+struct DotGraphBuilder {
+    node_ids: BTreeMap<DotNodeKey, usize>,
+    nodes: Vec<DotNode>,
+    seen_edges: BTreeSet<(usize, usize, DotEdgeKind)>,
+    edges: Vec<DotEdge>,
+}
+
+impl DotGraphBuilder {
+    fn new(tree: &DependencyTree) -> Self {
+        let root_key = DotNodeKey::Resolved(canonical_key(&tree.root_path));
+        let root_display = tree.root_path.display().to_string();
+        let mut label_lines = vec![
+            root_display,
+            format!(
+                "{} ({})",
+                tree.root_analysis.elf_type, tree.root_analysis.machine
+            ),
+        ];
+        let vers = format_versions_inline(&tree.root_analysis.max_versions);
+        if !vers.is_empty() {
+            label_lines.push(vers);
+        }
+        let mut node_ids = BTreeMap::new();
+        node_ids.insert(root_key, 0);
+        Self {
+            node_ids,
+            nodes: vec![DotNode {
+                id: 0,
+                kind: DotNodeKind::Root,
+                label_lines,
+            }],
+            seen_edges: BTreeSet::new(),
+            edges: Vec::new(),
+        }
+    }
+
+    fn ensure_node(&mut self, node: &DependencyNode) -> usize {
+        if node.status == DependencyStatus::Missing {
+            let key = DotNodeKey::Missing(node.needed.clone());
+            if let Some(&id) = self.node_ids.get(&key) {
+                return id;
+            }
+            let id = self.nodes.len();
+            self.node_ids.insert(key, id);
+            self.nodes.push(DotNode {
+                id,
+                kind: DotNodeKind::Missing,
+                label_lines: vec![node.needed.clone(), "(missing)".to_string()],
+            });
+            return id;
+        }
+
+        let resolved = node.resolved_path.as_deref();
+        let key = match resolved {
+            Some(p) => DotNodeKey::Resolved(canonical_key(p)),
+            None => DotNodeKey::Missing(node.needed.clone()),
+        };
+
+        let kind = match node.status {
+            DependencyStatus::DepthLimit => DotNodeKind::DepthLimit,
+            DependencyStatus::Missing => DotNodeKind::Missing,
+            DependencyStatus::Resolved | DependencyStatus::Seen | DependencyStatus::Cycle => {
+                DotNodeKind::Resolved
+            }
+        };
+
+        if let Some(&id) = self.node_ids.get(&key) {
+            if self.nodes[id].kind == DotNodeKind::DepthLimit && kind == DotNodeKind::Resolved {
+                self.nodes[id].kind = DotNodeKind::Resolved;
+            }
+            return id;
+        }
+
+        let id = self.nodes.len();
+        self.node_ids.insert(key, id);
+        let title = node.soname.as_deref().unwrap_or(&node.needed).to_string();
+        let mut label_lines = vec![title];
+        if let Some(p) = resolved {
+            label_lines.push(strip_windows_verbatim_path(p).display().to_string());
+        }
+        let vers = format_versions_inline(&node.max_versions);
+        if !vers.is_empty() {
+            label_lines.push(vers);
+        }
+        if kind == DotNodeKind::DepthLimit {
+            label_lines.push("[depth-limit]".to_string());
+        }
+        self.nodes.push(DotNode {
+            id,
+            kind,
+            label_lines,
+        });
+        id
+    }
+
+    fn visit_children(&mut self, parent_id: usize, children: &[DependencyNode]) {
+        for child in children {
+            let child_id = self.ensure_node(child);
+            let (edge_kind, label) = match child.status {
+                DependencyStatus::Missing => (DotEdgeKind::Missing, "missing".to_string()),
+                DependencyStatus::Cycle => (DotEdgeKind::Cycle, "cycle".to_string()),
+                DependencyStatus::DepthLimit => {
+                    (DotEdgeKind::DepthLimit, "depth-limit".to_string())
+                }
+                DependencyStatus::Resolved | DependencyStatus::Seen => {
+                    let src = child
+                        .source
+                        .map(ResolutionSource::as_str)
+                        .unwrap_or("needed");
+                    (DotEdgeKind::Normal, src.to_string())
+                }
+            };
+            if self.seen_edges.insert((parent_id, child_id, edge_kind)) {
+                self.edges.push(DotEdge {
+                    from: parent_id,
+                    to: child_id,
+                    kind: edge_kind,
+                    label,
+                });
+            }
+            if !child.children.is_empty() {
+                self.visit_children(child_id, &child.children);
+            }
+        }
+    }
+}
+
+fn render_tree_dot(tree: &DependencyTree) -> String {
+    let mut builder = DotGraphBuilder::new(tree);
+    builder.visit_children(0, &tree.root_children);
+
+    let mut out = String::with_capacity(
+        256 + builder.nodes.len().saturating_mul(110) + builder.edges.len().saturating_mul(64),
+    );
+    out.push_str("digraph bincompat {\n");
+    out.push_str("  rankdir=LR;\n");
+    out.push_str("  node [shape=box, fontname=\"Helvetica\", fontsize=10];\n");
+    out.push_str("  edge [fontname=\"Helvetica\", fontsize=9];\n");
+
+    for node in &builder.nodes {
+        let escaped_label = node
+            .label_lines
+            .iter()
+            .map(|line| dot_escape(line))
+            .collect::<Vec<_>>()
+            .join("\\n");
+        let style_attrs = match node.kind {
+            DotNodeKind::Root => {
+                "style=\"filled,bold\", fillcolor=\"#dbeafe\", color=\"#1d4ed8\""
+            }
+            DotNodeKind::Resolved => {
+                "style=\"filled\", fillcolor=\"#f8fafc\", color=\"#475569\""
+            }
+            DotNodeKind::DepthLimit => {
+                "style=\"filled,dotted\", fillcolor=\"#fef9c3\", color=\"#a16207\""
+            }
+            DotNodeKind::Missing => {
+                "style=\"filled,dashed\", fillcolor=\"#fee2e2\", color=\"#dc2626\", fontcolor=\"#991b1b\""
+            }
+        };
+        let _ = writeln!(
+            out,
+            "  \"n{}\" [label=\"{escaped_label}\", {style_attrs}];",
+            node.id
+        );
+    }
+
+    for edge in &builder.edges {
+        let escaped_label = dot_escape(&edge.label);
+        match edge.kind {
+            DotEdgeKind::Normal => {
+                let _ = writeln!(
+                    out,
+                    "  \"n{}\" -> \"n{}\" [label=\"{escaped_label}\"];",
+                    edge.from, edge.to
+                );
+            }
+            DotEdgeKind::Missing => {
+                let _ = writeln!(
+                    out,
+                    "  \"n{}\" -> \"n{}\" [label=\"{escaped_label}\", style=\"dashed\", color=\"#dc2626\", fontcolor=\"#dc2626\"];",
+                    edge.from, edge.to
+                );
+            }
+            DotEdgeKind::Cycle => {
+                let _ = writeln!(
+                    out,
+                    "  \"n{}\" -> \"n{}\" [label=\"{escaped_label}\", style=\"dashed\", color=\"#d97706\", fontcolor=\"#d97706\"];",
+                    edge.from, edge.to
+                );
+            }
+            DotEdgeKind::DepthLimit => {
+                let _ = writeln!(
+                    out,
+                    "  \"n{}\" -> \"n{}\" [label=\"{escaped_label}\", style=\"dotted\", color=\"#a16207\", fontcolor=\"#a16207\"];",
+                    edge.from, edge.to
+                );
+            }
+        }
+    }
+
+    out.push_str("}\n");
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2388,5 +2653,13 @@ mod tests {
         let arm_dirs = default_system_dirs("aarch64", None);
         assert!(arm_dirs.contains(&PathBuf::from("/lib/aarch64-linux-gnu")));
         assert!(arm_dirs.contains(&PathBuf::from("/usr/lib/aarch64-linux-gnu")));
+    }
+
+    #[test]
+    fn escapes_graphviz_dot_quotes_backslashes_and_control_chars() {
+        assert_eq!(
+            dot_escape("dir\\sub \"quoted\"\nline2\r\t\x01\x1f"),
+            "dir\\\\sub \\\"quoted\\\"\\nline2\\r\\t\\x01\\x1f"
+        );
     }
 }

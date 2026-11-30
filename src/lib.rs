@@ -61,11 +61,12 @@ pub use report::{
     render_batch_check, render_batch_check_with_options, render_batch_check_with_report_options,
     render_batch_diff, render_batch_scan, render_batch_scan_with_options,
     render_batch_scan_with_report_options, render_check, render_check_text,
-    render_check_with_options, render_diff, render_scan, render_scan_text,
+    render_check_with_options, render_diff, render_fleet_summary, render_scan, render_scan_text,
     render_scan_with_options, render_targets, render_tree_check, render_tree_check_with_options,
-    write_batch_check_with_report_options, write_batch_scan_with_report_options,
-    write_tree_check_with_report_options, BatchCheckEntry, BatchReportOptions, BatchScanEntry,
-    OutputFormat,
+    summarize_check, summarize_scan, summarize_tree_check, write_batch_check_with_report_options,
+    write_batch_scan_with_report_options, write_tree_check_with_report_options, BatchCheckEntry,
+    BatchReportOptions, BatchScanEntry, FleetSummary, FleetSummaryMode, OutputFormat,
+    SummaryCountBucket,
 };
 pub use snapshot::{
     is_json_snapshot_file, load_scan_snapshot, load_scan_snapshot_with_kind, parse_scan_snapshot,
