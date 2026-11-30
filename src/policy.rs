@@ -1,6 +1,9 @@
 use std::collections::{BTreeMap, BTreeSet};
 
-use crate::distro::{detect_dynamic_musl, lookup_distro, supported_target_ids};
+use crate::distro::{
+    detect_dynamic_musl, detect_glibc_dependency, is_musl_target_spec, lookup_distro,
+    supported_target_ids, TargetLibc,
+};
 use crate::elf::{AttributedSymbol, BinaryAnalysis, NxStatus, PieStatus, RelroStatus};
 use crate::error::{BincompatError, Result};
 use crate::version::{Version, VersionTag};
@@ -23,6 +26,7 @@ pub struct Policy {
     pub require_canary: bool,
     pub require_fortify: bool,
     pub require_glibc_abi: bool,
+    pub target_libc: Option<TargetLibc>,
 }
 
 impl Policy {
@@ -39,14 +43,30 @@ impl Policy {
             && !self.require_canary
             && !self.require_fortify
             && !self.require_glibc_abi
+            && self.target_libc.is_none()
+    }
+
+    /// Returns the effective target C library ABI enforced by this policy.
+    pub fn effective_target_libc(&self) -> Option<TargetLibc> {
+        self.target_libc.or(if self.require_glibc_abi {
+            Some(TargetLibc::Glibc)
+        } else {
+            None
+        })
     }
 
     pub fn set_max_version(&mut self, family: impl Into<String>, version: Version) {
         self.max_versions.insert(family.into(), version);
     }
 
-    /// Applies a built-in Linux distribution compatibility baseline (`--target`).
+    /// Applies a built-in Linux distribution compatibility baseline (`--target`),
+    /// supporting glibc distros as well as `alpine` / `musl`.
     pub fn apply_distro_target(&mut self, target: &str) -> Result<&'static str> {
+        if is_musl_target_spec(target) {
+            self.target_libc = Some(TargetLibc::Musl);
+            self.require_glibc_abi = false;
+            return Ok("alpine");
+        }
         let baseline = lookup_distro(target).ok_or_else(|| {
             BincompatError::InvalidArgument(format!(
                 "unknown --target '{target}' (supported: {})",
@@ -61,6 +81,7 @@ impl Policy {
             self.forbid_abi_tags.insert("GLIBC_ABI_DT_RELR".to_string());
         }
         self.require_glibc_abi = true;
+        self.target_libc = Some(TargetLibc::Glibc);
         Ok(baseline.id)
     }
 
@@ -118,14 +139,26 @@ impl Policy {
         let mut violations = Vec::new();
         let mut reported_dt_relr = false;
 
-        if self.require_glibc_abi {
-            if let Some(detail) = detect_dynamic_musl(analysis) {
-                violations.push(Violation::IncompatibleLibc {
-                    detected: "musl".to_string(),
-                    expected: "glibc".to_string(),
-                    detail,
-                });
+        match self.effective_target_libc() {
+            Some(TargetLibc::Glibc) => {
+                if let Some(detail) = detect_dynamic_musl(analysis) {
+                    violations.push(Violation::IncompatibleLibc {
+                        detected: "musl".to_string(),
+                        expected: "glibc".to_string(),
+                        detail,
+                    });
+                }
             }
+            Some(TargetLibc::Musl) => {
+                if let Some(detail) = detect_glibc_dependency(analysis) {
+                    violations.push(Violation::IncompatibleLibc {
+                        detected: "glibc".to_string(),
+                        expected: "musl".to_string(),
+                        detail,
+                    });
+                }
+            }
+            None => {}
         }
 
         for req in &analysis.requirements {

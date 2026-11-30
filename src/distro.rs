@@ -1,6 +1,22 @@
 use crate::elf::BinaryAnalysis;
 use crate::version::Version;
 
+/// Target C library ABI enforced by a policy (`--target`).
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum TargetLibc {
+    Glibc,
+    Musl,
+}
+
+impl TargetLibc {
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Glibc => "glibc",
+            Self::Musl => "musl",
+        }
+    }
+}
+
 /// Reference Linux distribution baseline for glibc, libstdc++, and DT_RELR support.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 pub struct DistroBaseline {
@@ -11,13 +27,20 @@ pub struct DistroBaseline {
     pub supports_dt_relr: bool,
 }
 
-/// Built-in reference baselines for common LTS and enterprise Linux distributions.
+/// Built-in reference baselines for common LTS, cloud, and enterprise Linux distributions.
 pub const DISTRO_BASELINES: &[DistroBaseline] = &[
     DistroBaseline {
         id: "centos-7",
         display_name: "CentOS / RHEL 7 (manylinux2014)",
         glibc: "2.17",
         glibcxx: "3.4.19",
+        supports_dt_relr: false,
+    },
+    DistroBaseline {
+        id: "amazon-linux-2",
+        display_name: "Amazon Linux 2",
+        glibc: "2.26",
+        glibcxx: "3.4.24",
         supports_dt_relr: false,
     },
     DistroBaseline {
@@ -44,6 +67,13 @@ pub const DISTRO_BASELINES: &[DistroBaseline] = &[
     DistroBaseline {
         id: "rhel-9",
         display_name: "RHEL / Rocky 9",
+        glibc: "2.34",
+        glibcxx: "3.4.29",
+        supports_dt_relr: false,
+    },
+    DistroBaseline {
+        id: "amazon-linux-2023",
+        display_name: "Amazon Linux 2023",
         glibc: "2.34",
         glibcxx: "3.4.29",
         supports_dt_relr: false,
@@ -83,6 +113,20 @@ pub const DISTRO_BASELINES: &[DistroBaseline] = &[
         glibcxx: "3.4.33",
         supports_dt_relr: true,
     },
+    DistroBaseline {
+        id: "fedora-42",
+        display_name: "Fedora 42",
+        glibc: "2.41",
+        glibcxx: "3.4.34",
+        supports_dt_relr: true,
+    },
+    DistroBaseline {
+        id: "ubuntu-26.04",
+        display_name: "Ubuntu 26.04 LTS",
+        glibc: "2.43",
+        glibcxx: "3.4.34",
+        supports_dt_relr: true,
+    },
 ];
 
 /// Compatibility result for one Linux distribution baseline.
@@ -93,31 +137,43 @@ pub struct DistroCompatibility {
     pub reasons: Vec<String>,
 }
 
-/// Looks up a built-in distribution target preset (case-insensitive, accepts common aliases).
+/// Returns true when `--target` selects an Alpine / musl target (`alpine`, `musl`, `alpine-linux`).
+pub fn is_musl_target_spec(spec: &str) -> bool {
+    let normalized = spec.trim().to_ascii_lowercase().replace('_', "-");
+    matches!(normalized.as_str(), "alpine" | "musl" | "alpine-linux")
+}
+
+/// Looks up a built-in glibc distribution target preset (case-insensitive, accepts common aliases).
 pub fn lookup_distro(spec: &str) -> Option<DistroBaseline> {
     let normalized = spec.trim().to_ascii_lowercase().replace('_', "-");
     let canonical = match normalized.as_str() {
         "centos-7" | "centos7" | "rhel-7" | "rhel7" | "el7" | "manylinux2014"
         | "manylinux-2-17" => "centos-7",
+        "amazon-linux-2" | "al2" | "amzn2" => "amazon-linux-2",
         "rhel-8" | "rhel8" | "rocky-8" | "rocky8" | "alma-8" | "el8" | "manylinux-2-28" => "rhel-8",
         "rhel-9" | "rhel9" | "rocky-9" | "rocky9" | "alma-9" | "el9" | "manylinux-2-34" => "rhel-9",
+        "amazon-linux-2023" | "al2023" | "amzn2023" => "amazon-linux-2023",
         "rhel-10" | "rhel10" | "rocky-10" | "rocky10" | "alma-10" | "el10" | "manylinux-2-39" => {
             "rhel-10"
         }
         "ubuntu-20.04" | "ubuntu20.04" | "focal" => "ubuntu-20.04",
-        "ubuntu-22.04" | "ubuntu22.04" | "jammy" => "ubuntu-22.04",
+        "ubuntu-22.04" | "ubuntu22.04" | "jammy" | "manylinux-2-35" => "ubuntu-22.04",
         "ubuntu-24.04" | "ubuntu24.04" | "noble" => "ubuntu-24.04",
+        "ubuntu-26.04" | "ubuntu26.04" | "resolute" => "ubuntu-26.04",
         "debian-11" | "debian11" | "bullseye" => "debian-11",
-        "debian-12" | "debian12" | "bookworm" => "debian-12",
+        "debian-12" | "debian12" | "bookworm" | "manylinux-2-36" => "debian-12",
         "debian-13" | "debian13" | "trixie" => "debian-13",
+        "fedora-42" | "fedora42" | "f42" => "fedora-42",
         other => other,
     };
     DISTRO_BASELINES.iter().copied().find(|d| d.id == canonical)
 }
 
-/// Returns the sorted list of canonical distribution target IDs accepted by `--target`.
+/// Returns the canonical distribution target IDs accepted by `--target` (including `alpine`).
 pub fn supported_target_ids() -> Vec<&'static str> {
-    DISTRO_BASELINES.iter().map(|d| d.id).collect()
+    let mut ids: Vec<&'static str> = DISTRO_BASELINES.iter().map(|d| d.id).collect();
+    ids.push("alpine");
+    ids
 }
 
 /// Detects a dynamically linked musl binary from `PT_INTERP` (`ld-musl-*`) or
@@ -136,6 +192,33 @@ pub(crate) fn detect_dynamic_musl(analysis: &BinaryAnalysis) -> Option<String> {
                 return Some(format!("DT_NEEDED {lib}"));
             }
         }
+    }
+    None
+}
+
+/// Detects a glibc/libstdc++ dependency from `PT_INTERP` (`ld-linux*`/`ld64.so*`),
+/// `DT_NEEDED` (`libc.so.6`), or `GLIBC`/`GLIBCXX` symbol version requirements.
+/// Returns `None` for static binaries and pure dynamic musl binaries.
+pub(crate) fn detect_glibc_dependency(analysis: &BinaryAnalysis) -> Option<String> {
+    if let Some(interp) = &analysis.interpreter {
+        let base = interp.rsplit('/').next().unwrap_or(interp.as_str());
+        if base.starts_with("ld-linux") || base.starts_with("ld64.so") {
+            return Some(format!("PT_INTERP {interp}"));
+        }
+    }
+    if analysis.is_dynamic {
+        for lib in &analysis.needed {
+            let base = lib.rsplit('/').next().unwrap_or(lib.as_str());
+            if base == "libc.so.6" || base.starts_with("libc.so.6.") {
+                return Some(format!("DT_NEEDED {lib}"));
+            }
+        }
+    }
+    if let Some(ver) = analysis.max_versions.get("GLIBC") {
+        return Some(format!("GLIBC_{ver} symbol version requirement"));
+    }
+    if let Some(ver) = analysis.max_versions.get("GLIBCXX") {
+        return Some(format!("GLIBCXX_{ver} symbol version requirement"));
     }
     None
 }
@@ -208,5 +291,51 @@ mod tests {
         assert_eq!(lookup_distro("rocky-10").unwrap().id, "rhel-10");
         assert_eq!(lookup_distro("rhel-10").unwrap().glibcxx, "3.4.33");
         assert!(lookup_distro("unknown-os").is_none());
+
+        // New cloud and modern distro baselines and aliases
+        let al2 = lookup_distro("amazon-linux-2").unwrap();
+        assert_eq!(al2.glibc, "2.26");
+        assert_eq!(al2.glibcxx, "3.4.24");
+        assert!(!al2.supports_dt_relr);
+        assert_eq!(lookup_distro("al2").unwrap().id, "amazon-linux-2");
+        assert_eq!(lookup_distro("amzn2").unwrap().id, "amazon-linux-2");
+
+        let al2023 = lookup_distro("amazon-linux-2023").unwrap();
+        assert_eq!(al2023.glibc, "2.34");
+        assert_eq!(al2023.glibcxx, "3.4.29");
+        assert!(!al2023.supports_dt_relr);
+        assert_eq!(lookup_distro("AL2023").unwrap().id, "amazon-linux-2023");
+        assert_eq!(lookup_distro("amzn2023").unwrap().id, "amazon-linux-2023");
+
+        let f42 = lookup_distro("fedora-42").unwrap();
+        assert_eq!(f42.glibc, "2.41");
+        assert_eq!(f42.glibcxx, "3.4.34");
+        assert!(f42.supports_dt_relr);
+        assert_eq!(lookup_distro("f42").unwrap().id, "fedora-42");
+
+        let u2604 = lookup_distro("ubuntu-26.04").unwrap();
+        assert_eq!(u2604.glibc, "2.43");
+        assert_eq!(u2604.glibcxx, "3.4.34");
+        assert!(u2604.supports_dt_relr);
+        assert_eq!(lookup_distro("ubuntu26.04").unwrap().id, "ubuntu-26.04");
+        assert_eq!(lookup_distro("resolute").unwrap().id, "ubuntu-26.04");
+
+        // Modern manylinux aliases
+        assert_eq!(lookup_distro("manylinux_2_35").unwrap().id, "ubuntu-22.04");
+        assert_eq!(lookup_distro("manylinux-2-35").unwrap().id, "ubuntu-22.04");
+        assert_eq!(lookup_distro("manylinux_2_36").unwrap().id, "debian-12");
+        assert_eq!(lookup_distro("manylinux-2-36").unwrap().id, "debian-12");
+    }
+
+    #[test]
+    fn recognizes_musl_target_specs() {
+        assert!(is_musl_target_spec("alpine"));
+        assert!(is_musl_target_spec("ALPINE"));
+        assert!(is_musl_target_spec("musl"));
+        assert!(is_musl_target_spec("alpine-linux"));
+        assert!(is_musl_target_spec("alpine_linux"));
+        assert!(!is_musl_target_spec("rhel-8"));
+        assert!(!is_musl_target_spec("ubuntu-24.04"));
+        assert!(supported_target_ids().contains(&"alpine"));
     }
 }

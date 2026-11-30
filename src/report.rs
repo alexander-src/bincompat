@@ -201,6 +201,12 @@ pub fn render_batch_check_with_options(
 pub fn render_targets(format: OutputFormat) -> String {
     match format {
         OutputFormat::Text => {
+            let id_width = DISTRO_BASELINES
+                .iter()
+                .map(|d| d.id.len())
+                .max()
+                .unwrap_or(0)
+                .max(14);
             let distro_width = DISTRO_BASELINES
                 .iter()
                 .map(|d| d.display_name.len())
@@ -211,25 +217,32 @@ pub fn render_targets(format: OutputFormat) -> String {
             let _ = writeln!(out, "bincompat targets (built-in Linux distro baselines)");
             let _ = writeln!(
                 out,
-                "  {:<14} {:<width$} {:<8} {:<9} DT_RELR",
+                "  {:<idw$} {:<width$} {:<8} {:<9} DT_RELR",
                 "TARGET",
                 "DISTRO",
                 "GLIBC",
                 "GLIBCXX",
+                idw = id_width,
                 width = distro_width
             );
             for d in DISTRO_BASELINES {
                 let _ = writeln!(
                     out,
-                    "  {:<14} {:<width$} {:<8} {:<9} {}",
+                    "  {:<idw$} {:<width$} {:<8} {:<9} {}",
                     d.id,
                     d.display_name,
                     d.glibc,
                     d.glibcxx,
                     if d.supports_dt_relr { "yes" } else { "no" },
+                    idw = id_width,
                     width = distro_width
                 );
             }
+            let _ = writeln!(out);
+            let _ = writeln!(
+                out,
+                "Musl / Alpine target: use --target alpine (aliases: musl, alpine-linux) to allow static or musl-linked binaries and reject glibc dependencies."
+            );
             out
         }
         OutputFormat::Json => {
@@ -252,7 +265,11 @@ pub fn render_targets(format: OutputFormat) -> String {
                 let _ = writeln!(out, "      \"supports_dt_relr\": {}", d.supports_dt_relr);
                 let _ = writeln!(out, "    }}{comma}");
             }
-            let _ = writeln!(out, "  ]");
+            let _ = writeln!(out, "  ],");
+            let _ = writeln!(
+                out,
+                "  \"musl_targets\": [\"alpine\", \"musl\", \"alpine-linux\"]"
+            );
             let _ = writeln!(out, "}}");
             out
         }
@@ -272,14 +289,19 @@ pub fn render_targets(format: OutputFormat) -> String {
                     if d.supports_dt_relr { "yes" } else { "no" }
                 );
             }
+            let _ = writeln!(
+                out,
+                "\nMusl / Alpine target: use `--target alpine` (aliases: `musl`, `alpine-linux`)."
+            );
             out
         }
         OutputFormat::Github => {
-            let summary = DISTRO_BASELINES
+            let mut parts: Vec<String> = DISTRO_BASELINES
                 .iter()
                 .map(|d| format!("{} (glibc {}, glibcxx {})", d.id, d.glibc, d.glibcxx))
-                .collect::<Vec<_>>()
-                .join(", ");
+                .collect();
+            parts.push("alpine (musl)".to_string());
+            let summary = parts.join(", ");
             format!(
                 "::notice title={}::{}\n",
                 github_escape_property("bincompat targets"),
@@ -2666,8 +2688,8 @@ fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     if policy.require_fortify {
         rules.push("require-fortify".to_string());
     }
-    if policy.require_glibc_abi {
-        rules.push("target-libc=glibc".to_string());
+    if let Some(libc) = policy.effective_target_libc() {
+        rules.push(format!("target-libc={}", libc.as_str()));
     }
     rules
 }

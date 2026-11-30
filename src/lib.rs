@@ -1,5 +1,6 @@
 #![forbid(unsafe_code)]
 
+pub mod config;
 pub mod diff;
 pub mod distro;
 pub mod elf;
@@ -9,10 +10,11 @@ pub mod report;
 pub mod version;
 pub mod walk;
 
+pub use config::{load_policy_config, parse_policy_config, PolicyConfig};
 pub use diff::{diff_analyses, BinaryDiff, DiffImprovements, DiffRegression};
 pub use distro::{
-    evaluate_distro_matrix, lookup_distro, supported_target_ids, DistroBaseline,
-    DistroCompatibility, DISTRO_BASELINES,
+    evaluate_distro_matrix, is_musl_target_spec, lookup_distro, supported_target_ids,
+    DistroBaseline, DistroCompatibility, TargetLibc, DISTRO_BASELINES,
 };
 pub use elf::{
     analyze_bytes, analyze_file, AbiTagRequirement, AttributedSymbol, BinaryAnalysis, Endianness,

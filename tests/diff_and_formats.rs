@@ -3228,3 +3228,374 @@ fn sarif_invocations_diff_baseline_property_and_check_all_symbols() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_config_file_precedence_and_error_reporting() {
+    let dir = std::env::temp_dir().join(format!("bincompat_cfg_cli_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let mut spec_231 = default_spec();
+    spec_231.glibc_tag = "GLIBC_2.31";
+    spec_231.glibc_sym = "pthread_clockjoin_np";
+    let elf_231 = dir.join("glibc231.elf");
+    fs::write(&elf_231, build_elf(&spec_231)).unwrap();
+
+    let mut spec_234 = default_spec();
+    spec_234.glibc_tag = "GLIBC_2.34";
+    spec_234.glibc_sym = "pthread_create";
+    let elf_234 = dir.join("glibc234.elf");
+    fs::write(&elf_234, build_elf(&spec_234)).unwrap();
+
+    let elf_textrel = dir.join("textrel.elf");
+    fs::write(
+        &elf_textrel,
+        build_rich_elf(None, None, false, false, true, false, &[]),
+    )
+    .unwrap();
+
+    let cfg_path = dir.join("bincompat.toml");
+    fs::write(
+        &cfg_path,
+        r#"
+# Release gate policy
+target = "rhel-8"
+max_glibc = "2.31"
+forbid_rpath = true
+forbid_textrel = true
+forbid_needed = [
+  "libssl.so.1.1",
+]
+
+[max_versions]
+CXXABI = "1.3.11"
+"#,
+    )
+    .unwrap();
+
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    // 1. Config override (max_glibc = 2.31) overrides config target (rhel-8 = 2.28)
+    let pass_231 = Command::new(bin)
+        .args(["check", "-c"])
+        .arg(&cfg_path)
+        .arg(&elf_231)
+        .output()
+        .unwrap();
+    assert_eq!(pass_231.status.code(), Some(0));
+
+    // 2. CLI explicit override (--max-glibc=2.28) overrides config max_glibc (2.31)
+    let fail_override = Command::new(bin)
+        .args([
+            "check",
+            &format!("--config={}", cfg_path.display()),
+            "--max-glibc=2.28",
+        ])
+        .arg(&elf_231)
+        .output()
+        .unwrap();
+    assert_eq!(fail_override.status.code(), Some(1));
+    assert!(String::from_utf8(fail_override.stdout)
+        .unwrap()
+        .contains("exceeds max GLIBC 2.28"));
+
+    // 3. glibc 2.34 fails config (max_glibc = 2.31), but passes when CLI overrides --target or --max-glibc
+    let fail_234 = Command::new(bin)
+        .args(["check", "--config"])
+        .arg(&cfg_path)
+        .arg(&elf_234)
+        .output()
+        .unwrap();
+    assert_eq!(fail_234.status.code(), Some(1));
+
+    let pass_cli_target = Command::new(bin)
+        .args([
+            "check",
+            &format!("--config={}", cfg_path.display()),
+            "--target=al2023",
+        ])
+        .arg(&elf_234)
+        .output()
+        .unwrap();
+    assert_eq!(pass_cli_target.status.code(), Some(0));
+
+    let pass_cli_max = Command::new(bin)
+        .args([
+            "check",
+            &format!("--config={}", cfg_path.display()),
+            "--max-glibc=2.34",
+        ])
+        .arg(&elf_234)
+        .output()
+        .unwrap();
+    assert_eq!(pass_cli_max.status.code(), Some(0));
+
+    // 4. Config forbid_textrel enforces BC012 cleanly
+    let fail_textrel = Command::new(bin)
+        .args([
+            "check",
+            &format!("--config={}", cfg_path.display()),
+            "--format=sarif",
+        ])
+        .arg(&elf_textrel)
+        .output()
+        .unwrap();
+    assert_eq!(fail_textrel.status.code(), Some(1));
+    let sarif_str = String::from_utf8(fail_textrel.stdout).unwrap();
+    assert_valid_json(&sarif_str);
+    assert!(sarif_str.contains("\"ruleId\": \"BC012\", \"ruleIndex\": 11"));
+
+    // 5. Invalid config syntax returns exit 2 with filename and exact 1-based line number
+    let bad_cfg = dir.join("broken.toml");
+    fs::write(&bad_cfg, "target = \"rhel-8\"\n\nnot_a_real_key = true\n").unwrap();
+    let bad_out = Command::new(bin)
+        .args(["check", "-c"])
+        .arg(&bad_cfg)
+        .arg(&elf_231)
+        .output()
+        .unwrap();
+    assert_eq!(bad_out.status.code(), Some(2));
+    let stderr = String::from_utf8_lossy(&bad_out.stderr);
+    assert!(stderr.contains("broken.toml"));
+    assert!(stderr.contains("line 3: unknown config key 'not_a_real_key'"));
+
+    let help = Command::new(bin)
+        .args(["check", "--help"])
+        .output()
+        .unwrap();
+    assert_eq!(help.status.code(), Some(0));
+    assert!(String::from_utf8(help.stdout)
+        .unwrap()
+        .contains("-c, --config"));
+
+    let _ = fs::remove_dir_all(&dir);
+}
+
+#[test]
+fn alpine_musl_target_and_expanded_distro_targets_output() {
+    // 1. Static binary
+    let mut static_ehdr = Vec::with_capacity(64);
+    static_ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    static_ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut static_ehdr, 2); // ET_EXEC
+    put_u16(&mut static_ehdr, 62);
+    put_u32(&mut static_ehdr, 1);
+    put_u64(&mut static_ehdr, 0x401000);
+    put_u64(&mut static_ehdr, 0);
+    put_u64(&mut static_ehdr, 0);
+    put_u32(&mut static_ehdr, 0);
+    put_u16(&mut static_ehdr, 64);
+    put_u16(&mut static_ehdr, 56);
+    put_u16(&mut static_ehdr, 0);
+    put_u16(&mut static_ehdr, 64);
+    put_u16(&mut static_ehdr, 0);
+    put_u16(&mut static_ehdr, 0);
+    let static_analysis = analyze_bytes(&static_ehdr).unwrap();
+
+    // 2. Dynamic musl binary (no GLIBC/GLIBCXX)
+    let musl_bytes = build_minimal_dynamic_elf(
+        Some("/lib/ld-musl-x86_64.so.1"),
+        &["libc.musl-x86_64.so.1"],
+        &[],
+    );
+    let musl_analysis = analyze_bytes(&musl_bytes).unwrap();
+
+    // 3. Dynamic glibc binary & glibc DSO
+    let glibc_bytes = build_elf(&default_spec());
+    let glibc_analysis = analyze_bytes(&glibc_bytes).unwrap();
+    let glibc_dso_bytes = build_minimal_dynamic_elf(None, &["libc.so.6"], &[]);
+    let glibc_dso_analysis = analyze_bytes(&glibc_dso_bytes).unwrap();
+
+    for spec in ["alpine", "musl", "alpine-linux"] {
+        let mut policy = Policy::default();
+        assert_eq!(policy.apply_distro_target(spec).unwrap(), "alpine");
+        assert!(!policy.is_empty());
+
+        assert!(policy.evaluate(&static_analysis).passed);
+        assert!(policy.evaluate(&musl_analysis).passed);
+
+        for bad in [&glibc_analysis, &glibc_dso_analysis] {
+            let eval = policy.evaluate(bad);
+            assert!(!eval.passed);
+            assert!(eval.violations.iter().any(|v| matches!(
+                v,
+                Violation::IncompatibleLibc {
+                    detected,
+                    expected,
+                    ..
+                } if detected == "glibc" && expected == "musl"
+            )));
+        }
+    }
+
+    // Verify all 5 output formats for --target alpine failing on a glibc binary
+    let mut alpine = Policy::default();
+    alpine.apply_distro_target("alpine").unwrap();
+    let fail_eval = alpine.evaluate(&glibc_analysis);
+
+    let txt = render_check(
+        OutputFormat::Text,
+        "app.elf",
+        &glibc_analysis,
+        &alpine,
+        &fail_eval,
+    );
+    assert!(txt.contains("target-libc=musl"));
+    assert!(txt.contains("dynamic glibc binary"));
+    assert!(txt.contains("incompatible with musl target"));
+
+    let json = render_check(
+        OutputFormat::Json,
+        "app.elf",
+        &glibc_analysis,
+        &alpine,
+        &fail_eval,
+    );
+    assert_valid_json(&json);
+    assert!(json.contains("\"rule_id\": \"BC008\""));
+    assert!(json.contains("\"detected\": \"glibc\", \"expected\": \"musl\""));
+
+    let md = render_check(
+        OutputFormat::Markdown,
+        "app.elf",
+        &glibc_analysis,
+        &alpine,
+        &fail_eval,
+    );
+    assert!(md.contains("| `BC008` |"));
+    assert!(md.contains("`target-libc=musl`"));
+
+    let sarif = render_check(
+        OutputFormat::Sarif,
+        "app.elf",
+        &glibc_analysis,
+        &alpine,
+        &fail_eval,
+    );
+    assert_valid_json(&sarif);
+    assert!(sarif.contains("\"ruleId\": \"BC008\", \"ruleIndex\": 7"));
+    assert!(sarif.contains("incompatible with musl target"));
+
+    let gh = render_check(
+        OutputFormat::Github,
+        "app.elf",
+        &glibc_analysis,
+        &alpine,
+        &fail_eval,
+    );
+    assert!(gh.contains("::error file=app.elf,title=bincompat BC008::"));
+    assert!(gh.contains("incompatible with musl target"));
+
+    // Verify CLI `bincompat targets` across text, json, markdown, github + CLI `--target` aliases
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+
+    let t_text = Command::new(bin).args(["targets"]).output().unwrap();
+    assert_eq!(t_text.status.code(), Some(0));
+    let t_text_str = String::from_utf8(t_text.stdout).unwrap();
+    for id in [
+        "amazon-linux-2",
+        "amazon-linux-2023",
+        "fedora-42",
+        "ubuntu-26.04",
+        "--target alpine",
+    ] {
+        assert!(
+            t_text_str.contains(id),
+            "missing {id} in targets text:\n{t_text_str}"
+        );
+    }
+
+    let t_json = Command::new(bin)
+        .args(["targets", "--format=json"])
+        .output()
+        .unwrap();
+    assert_eq!(t_json.status.code(), Some(0));
+    let t_json_str = String::from_utf8(t_json.stdout).unwrap();
+    assert_valid_json(&t_json_str);
+    for needle in [
+        "\"id\": \"amazon-linux-2\"",
+        "\"id\": \"amazon-linux-2023\"",
+        "\"id\": \"fedora-42\"",
+        "\"id\": \"ubuntu-26.04\"",
+        "\"musl_targets\": [\"alpine\", \"musl\", \"alpine-linux\"]",
+    ] {
+        assert!(
+            t_json_str.contains(needle),
+            "missing {needle} in targets json:\n{t_json_str}"
+        );
+    }
+
+    let t_md = Command::new(bin)
+        .args(["targets", "--format=markdown"])
+        .output()
+        .unwrap();
+    assert_eq!(t_md.status.code(), Some(0));
+    let t_md_str = String::from_utf8(t_md.stdout).unwrap();
+    assert!(t_md_str.contains("| `amazon-linux-2` |"));
+    assert!(t_md_str.contains("| `ubuntu-26.04` |"));
+    assert!(t_md_str.contains("`--target alpine`"));
+
+    let t_gh = Command::new(bin)
+        .args(["targets", "--format=github"])
+        .output()
+        .unwrap();
+    assert_eq!(t_gh.status.code(), Some(0));
+    let t_gh_str = String::from_utf8(t_gh.stdout).unwrap();
+    assert!(t_gh_str.contains("amazon-linux-2023"));
+    assert!(t_gh_str.contains("alpine (musl)"));
+
+    // CLI end-to-end --target alpine + new aliases
+    let dir = std::env::temp_dir().join(format!("bincompat_alpine_cli_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+    let static_path = dir.join("static.elf");
+    let musl_path = dir.join("musl.elf");
+    let glibc_path = dir.join("glibc.elf");
+    fs::write(&static_path, &static_ehdr).unwrap();
+    fs::write(&musl_path, &musl_bytes).unwrap();
+    fs::write(&glibc_path, &glibc_bytes).unwrap();
+
+    for path in [&static_path, &musl_path] {
+        let ok = Command::new(bin)
+            .args(["check", "--target=alpine"])
+            .arg(path)
+            .output()
+            .unwrap();
+        assert_eq!(ok.status.code(), Some(0));
+    }
+    let fail = Command::new(bin)
+        .args(["check", "--target=alpine"])
+        .arg(&glibc_path)
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(1));
+
+    for alias in [
+        "al2023",
+        "f42",
+        "resolute",
+        "manylinux_2_35",
+        "manylinux_2_36",
+    ] {
+        let ok = Command::new(bin)
+            .args(["check", &format!("--target={alias}")])
+            .arg(&glibc_path)
+            .output()
+            .unwrap();
+        assert_eq!(
+            ok.status.code(),
+            Some(0),
+            "expected --target={alias} to pass on GLIBC_2.28 binary"
+        );
+    }
+
+    // amazon-linux-2 (glibc 2.26) fails on GLIBC_2.28 binary
+    let al2_fail = Command::new(bin)
+        .args(["check", "--target=al2"])
+        .arg(&glibc_path)
+        .output()
+        .unwrap();
+    assert_eq!(al2_fail.status.code(), Some(1));
+
+    let _ = fs::remove_dir_all(&dir);
+}
