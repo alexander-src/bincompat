@@ -1174,3 +1174,394 @@ fn detects_fortified_dynsym_symbols_and_ignores_defined_exports_and_stack_canary
         assert!(unfortified.fortified_symbols.is_empty());
     }
 }
+
+#[test]
+fn covers_all_elf_error_variants_without_panicking() {
+    use std::error::Error;
+
+    // BincompatError::Io + Display + Error::source()
+    let missing_path = std::env::temp_dir().join(format!(
+        "bincompat_does_not_exist_{}.elf",
+        std::process::id()
+    ));
+    let io_err = analyze_file(&missing_path).expect_err("missing path must fail");
+    assert!(matches!(io_err, BincompatError::Io { .. }));
+    assert!(!io_err.to_string().is_empty());
+    assert!(io_err.source().is_some());
+
+    // Truncated headers and non-ELF magic -> InvalidElf
+    for bad in [&[][..], &[0x7f, b'E', b'L', b'F'][..], &[0u8; 63][..]] {
+        let err = analyze_bytes(bad).expect_err("truncated ELF must fail");
+        assert!(matches!(err, BincompatError::InvalidElf(_)));
+        assert!(!err.to_string().is_empty());
+    }
+
+    let mut non_elf = vec![0u8; 64];
+    non_elf[0..4].copy_from_slice(b"MZ\x90\x00");
+    let err = analyze_bytes(&non_elf).expect_err("non-ELF magic must fail");
+    assert!(matches!(err, BincompatError::InvalidElf(_)));
+
+    // UnsupportedClass (ELF32 and invalid class)
+    let base = build_synthetic_dynamic_elf(true);
+    for bad_class in [1u8, 99u8] {
+        let mut elf = base.clone();
+        elf[4] = bad_class;
+        let err = analyze_bytes(&elf).expect_err("unsupported EI_CLASS must fail");
+        assert!(matches!(err, BincompatError::UnsupportedClass(c) if c == bad_class));
+        assert!(!err.to_string().is_empty());
+    }
+
+    // UnsupportedEndianness (EI_DATA != 1 and != 2)
+    for bad_data in [0u8, 3u8] {
+        let mut elf = base.clone();
+        elf[5] = bad_data;
+        let err = analyze_bytes(&elf).expect_err("unsupported EI_DATA must fail");
+        assert!(matches!(err, BincompatError::UnsupportedEndianness(d) if d == bad_data));
+        assert!(!err.to_string().is_empty());
+    }
+
+    // Program header table errors -> InvalidElf
+    let mut small_phentsize = base.clone();
+    small_phentsize[54..56].copy_from_slice(&32u16.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&small_phentsize).unwrap_err(),
+        BincompatError::InvalidElf(_)
+    ));
+
+    let mut oob_phdrs = base.clone();
+    oob_phdrs[56..58].copy_from_slice(&100u16.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&oob_phdrs).unwrap_err(),
+        BincompatError::InvalidElf(_)
+    ));
+
+    let mut overflow_phoff = base.clone();
+    overflow_phoff[32..40].copy_from_slice(&u64::MAX.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&overflow_phoff).unwrap_err(),
+        BincompatError::InvalidElf(_)
+    ));
+
+    // Corrupt PT_INTERP bounds and overflow -> InvalidElf
+    let mut oob_interp = base.clone();
+    oob_interp[64 + 32..64 + 40].copy_from_slice(&999_999u64.to_le_bytes()); // p_filesz
+    assert!(matches!(
+        analyze_bytes(&oob_interp).unwrap_err(),
+        BincompatError::InvalidElf(_)
+    ));
+
+    let mut overflow_interp = base.clone();
+    overflow_interp[64 + 8..64 + 16].copy_from_slice(&u64::MAX.to_le_bytes()); // p_offset
+    assert!(matches!(
+        analyze_bytes(&overflow_interp).unwrap_err(),
+        BincompatError::InvalidElf(_)
+    ));
+
+    // Section header table errors -> CorruptSection
+    let shoff = u64::from_le_bytes(base[40..48].try_into().unwrap()) as usize;
+    let dynstr_shdr = shoff + 64;
+    let dyn_shdr = shoff + 2 * 64;
+    let dynsym_shdr = shoff + 3 * 64;
+    let versym_shdr = shoff + 4 * 64;
+    let verneed_shdr = shoff + 5 * 64;
+
+    let mut small_shentsize = base.clone();
+    small_shentsize[58..60].copy_from_slice(&32u16.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&small_shentsize).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    let mut shn_xindex = base.clone();
+    shn_xindex[60..62].copy_from_slice(&0xffffu16.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&shn_xindex).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    let mut trunc_sh0 = base.clone();
+    trunc_sh0[60..62].copy_from_slice(&0u16.to_le_bytes());
+    trunc_sh0[40..48].copy_from_slice(&((base.len() - 16) as u64).to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&trunc_sh0).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    let mut oob_shdrs = base.clone();
+    oob_shdrs[60..62].copy_from_slice(&50u16.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&oob_shdrs).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    // SHT_NOBITS for linked .dynstr -> CorruptSection
+    let mut nobits_dynstr = base.clone();
+    nobits_dynstr[dynstr_shdr + 4..dynstr_shdr + 8].copy_from_slice(&8u32.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&nobits_dynstr).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    // Invalid sh_link (out of range and pointing to non-SHT_STRTAB) -> CorruptSection
+    for bad_link in [2u32, 99u32] {
+        let mut bad_dyn_link = base.clone();
+        bad_dyn_link[dyn_shdr + 40..dyn_shdr + 44].copy_from_slice(&bad_link.to_le_bytes());
+        assert!(matches!(
+            analyze_bytes(&bad_dyn_link).unwrap_err(),
+            BincompatError::CorruptSection(_)
+        ));
+    }
+
+    // Unterminated string table -> CorruptSection
+    let dynstr_off =
+        u64::from_le_bytes(base[dynstr_shdr + 24..dynstr_shdr + 32].try_into().unwrap()) as usize;
+    let dynstr_sz =
+        u64::from_le_bytes(base[dynstr_shdr + 32..dynstr_shdr + 40].try_into().unwrap()) as usize;
+    let mut unterminated = base.clone();
+    for b in &mut unterminated[dynstr_off..dynstr_off + dynstr_sz] {
+        if *b == 0 {
+            *b = b'A';
+        }
+    }
+    assert!(matches!(
+        analyze_bytes(&unterminated).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    // Out-of-bounds string offset in DT_NEEDED -> CorruptSection
+    let dyn_off =
+        u64::from_le_bytes(base[dyn_shdr + 24..dyn_shdr + 32].try_into().unwrap()) as usize;
+    let mut bad_str_off = base.clone();
+    bad_str_off[dyn_off + 8..dyn_off + 16].copy_from_slice(&99_999u64.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&bad_str_off).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    // SHT_DYNSYM sh_entsize < 24 and non-multiple size -> CorruptSection
+    let mut small_sym_entsize = base.clone();
+    small_sym_entsize[dynsym_shdr + 56..dynsym_shdr + 64].copy_from_slice(&16u64.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&small_sym_entsize).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    let mut bad_dynsym_sz = base.clone();
+    bad_dynsym_sz[dynsym_shdr + 32..dynsym_shdr + 40].copy_from_slice(&25u64.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&bad_dynsym_sz).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    // SHT_GNU_VERSYM shorter than dynsym_count * 2 -> CorruptSection
+    let mut short_versym = base.clone();
+    short_versym[versym_shdr + 32..versym_shdr + 40].copy_from_slice(&4u64.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&short_versym).unwrap_err(),
+        BincompatError::CorruptSection(_)
+    ));
+
+    // SHT_DYNAMIC size not a multiple of 16 -> CorruptDynamic
+    let mut bad_dyn_sz = base.clone();
+    bad_dyn_sz[dyn_shdr + 32..dyn_shdr + 40].copy_from_slice(&18u64.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&bad_dyn_sz).unwrap_err(),
+        BincompatError::CorruptDynamic(_)
+    ));
+
+    // SHT_GNU_VERNEED errors -> CorruptVerneed
+    let verneed_off = u64::from_le_bytes(
+        base[verneed_shdr + 24..verneed_shdr + 32]
+            .try_into()
+            .unwrap(),
+    ) as usize;
+
+    let mut bad_vn_ver = base.clone();
+    bad_vn_ver[verneed_off..verneed_off + 2].copy_from_slice(&2u16.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&bad_vn_ver).unwrap_err(),
+        BincompatError::CorruptVerneed(_)
+    ));
+
+    let mut trunc_vn_sec = base.clone();
+    trunc_vn_sec[verneed_shdr + 32..verneed_shdr + 40].copy_from_slice(&8u64.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&trunc_vn_sec).unwrap_err(),
+        BincompatError::CorruptVerneed(_)
+    ));
+
+    let mut oob_vn_aux = base.clone();
+    oob_vn_aux[verneed_off + 8..verneed_off + 12].copy_from_slice(&9_999u32.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&oob_vn_aux).unwrap_err(),
+        BincompatError::CorruptVerneed(_)
+    ));
+
+    let mut early_vna_term = base.clone();
+    // Vernaux 0 at verneed_off + 16 has vna_next at +12; set to 0 while vn_cnt = 3
+    early_vna_term[verneed_off + 16 + 12..verneed_off + 16 + 16]
+        .copy_from_slice(&0u32.to_le_bytes());
+    assert!(matches!(
+        analyze_bytes(&early_vna_term).unwrap_err(),
+        BincompatError::CorruptVerneed(_)
+    ));
+
+    // CLI WriteIo failure when writing --out to a nonexistent parent directory returns exit 2
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let bad_out = std::env::temp_dir()
+        .join(format!("bincompat_missing_dir_{}", std::process::id()))
+        .join("nested")
+        .join("out.json");
+    let write_fail = Command::new(bin)
+        .args(["targets", "--format=json", "--out"])
+        .arg(&bad_out)
+        .output()
+        .unwrap();
+    assert_eq!(write_fail.status.code(), Some(2));
+    assert!(String::from_utf8_lossy(&write_fail.stderr).contains("failed to write"));
+}
+
+#[test]
+fn handles_dt_rpath_and_dt_runpath_separately_and_together() {
+    let build_search_path_elf = |rpath: Option<&str>, runpath: Option<&str>| -> Vec<u8> {
+        let mut dynstr = StrTab::new();
+        let s_libc = dynstr.push("libc.so.6");
+        let s_rpath = rpath.map(|s| dynstr.push(s));
+        let s_runpath = runpath.map(|s| dynstr.push(s));
+
+        let mut dynamic = Vec::new();
+        put_i64(&mut dynamic, 1, true); // DT_NEEDED
+        put_u64(&mut dynamic, u64::from(s_libc), true);
+        if let Some(off) = s_rpath {
+            put_i64(&mut dynamic, 15, true); // DT_RPATH
+            put_u64(&mut dynamic, u64::from(off), true);
+        }
+        if let Some(off) = s_runpath {
+            put_i64(&mut dynamic, 29, true); // DT_RUNPATH
+            put_u64(&mut dynamic, u64::from(off), true);
+        }
+        put_i64(&mut dynamic, 0, true);
+        put_u64(&mut dynamic, 0, true);
+
+        let mut elf = vec![0u8; 64];
+        let dynstr_off = elf.len() as u64;
+        elf.extend_from_slice(&dynstr.bytes);
+        while elf.len() % 8 != 0 {
+            elf.push(0);
+        }
+        let dynamic_off = elf.len() as u64;
+        elf.extend_from_slice(&dynamic);
+
+        let shoff = elf.len() as u64;
+        push_shdr(&mut elf, true, 0, 0, 0, 0, 0);
+        push_shdr(
+            &mut elf,
+            true,
+            3,
+            dynstr_off,
+            dynstr.bytes.len() as u64,
+            0,
+            0,
+        );
+        push_shdr(&mut elf, true, 6, dynamic_off, dynamic.len() as u64, 1, 16);
+
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3, true);
+        put_u16(&mut ehdr, 62, true);
+        put_u32(&mut ehdr, 1, true);
+        put_u64(&mut ehdr, 0, true);
+        put_u64(&mut ehdr, 0, true);
+        put_u64(&mut ehdr, shoff, true);
+        put_u32(&mut ehdr, 0, true);
+        put_u16(&mut ehdr, 64, true);
+        put_u16(&mut ehdr, 56, true);
+        put_u16(&mut ehdr, 0, true);
+        put_u16(&mut ehdr, 64, true);
+        put_u16(&mut ehdr, 3, true);
+        put_u16(&mut ehdr, 0, true);
+        elf[0..64].copy_from_slice(&ehdr);
+        elf
+    };
+
+    let forbid_rpath = Policy {
+        forbid_rpath: true,
+        ..Policy::default()
+    };
+
+    let rpath_only = analyze_bytes(&build_search_path_elf(Some("/opt/rpath"), None)).unwrap();
+    assert_eq!(rpath_only.rpath.as_deref(), Some("/opt/rpath"));
+    assert_eq!(rpath_only.runpath, None);
+    let eval_rpath = forbid_rpath.evaluate(&rpath_only);
+    assert_eq!(
+        eval_rpath.violations,
+        vec![Violation::ForbiddenRpath {
+            kind: "DT_RPATH".to_string(),
+            value: "/opt/rpath".to_string(),
+        }]
+    );
+
+    let runpath_only = analyze_bytes(&build_search_path_elf(None, Some("$ORIGIN/lib"))).unwrap();
+    assert_eq!(runpath_only.rpath, None);
+    assert_eq!(runpath_only.runpath.as_deref(), Some("$ORIGIN/lib"));
+    let eval_runpath = forbid_rpath.evaluate(&runpath_only);
+    assert_eq!(
+        eval_runpath.violations,
+        vec![Violation::ForbiddenRpath {
+            kind: "DT_RUNPATH".to_string(),
+            value: "$ORIGIN/lib".to_string(),
+        }]
+    );
+
+    let both = analyze_bytes(&build_search_path_elf(
+        Some("/opt/rpath"),
+        Some("$ORIGIN/lib"),
+    ))
+    .unwrap();
+    assert_eq!(both.rpath.as_deref(), Some("/opt/rpath"));
+    assert_eq!(both.runpath.as_deref(), Some("$ORIGIN/lib"));
+    let eval_both = forbid_rpath.evaluate(&both);
+    assert_eq!(
+        eval_both.violations,
+        vec![
+            Violation::ForbiddenRpath {
+                kind: "DT_RPATH".to_string(),
+                value: "/opt/rpath".to_string(),
+            },
+            Violation::ForbiddenRpath {
+                kind: "DT_RUNPATH".to_string(),
+                value: "$ORIGIN/lib".to_string(),
+            },
+        ]
+    );
+}
+
+#[test]
+fn resolves_extended_e_shnum_from_section_zero_sh_size() {
+    for le in [true, false] {
+        let mut elf = build_synthetic_dynamic_elf(le);
+        let shoff = if le {
+            u64::from_le_bytes(elf[40..48].try_into().unwrap())
+        } else {
+            u64::from_be_bytes(elf[40..48].try_into().unwrap())
+        } as usize;
+
+        // Set e_shnum = 0 and store actual section count (6) in section 0 sh_size.
+        elf[60..62].copy_from_slice(&0u16.to_le_bytes());
+        let ext_shnum = if le {
+            6u64.to_le_bytes()
+        } else {
+            6u64.to_be_bytes()
+        };
+        elf[shoff + 32..shoff + 40].copy_from_slice(&ext_shnum);
+
+        let report = analyze_bytes(&elf).expect("extended e_shnum via sh0.sh_size should parse");
+        assert_eq!(report.needed, vec!["libc.so.6", "libstdc++.so.6"]);
+        assert_eq!(
+            report.max_versions.get("GLIBC"),
+            Some(&Version::parse("2.38").unwrap())
+        );
+        assert_eq!(report.abi_tags.len(), 1);
+    }
+}
