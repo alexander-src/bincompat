@@ -2,6 +2,21 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.8.0] - 2026-11-30
+
+### Starter Config Generator (`bincompat init`) and Matrix RFC 4180 CSV Output
+- Added `bincompat init [PATH]` (`src/config.rs`, `src/main.rs`) to write an annotated starter `bincompat.toml` (default `./bincompat.toml`, `--target <DISTRO>` with alias normalization, `--stdout` to preview without writing, and atomic `OpenOptions::create_new(true)` overwrite protection bypassed only by `--force`), documenting hardening checks, symbol suppressions, directory excludes, `exports_baseline`, and `[max_versions]` overrides (#30).
+- Added strict RFC 4180 CSV output (`--format csv`) for `bincompat matrix` (`src/matrix.rs`, `src/report.rs`, `src/main.rs`) emitting `path,arch,oldest_glibc_target,<target_ids...>` with exact field quoting for `,`, `"`, `\r`, and `\n` and `PASS` / `FAIL:<rules>` cells, while rejecting `--format csv` with a clear diagnostic on non-matrix subcommands (#30).
+- Wired `init` and `matrix --format csv` into all 4 shell completion scripts (`bash`, `zsh`, `fish`, `powershell`), `bincompat man` roff documentation, `README.md`, and integration tests in `tests/init_and_matrix_csv.rs` (#30).
+
+### Shared Transitive Dependency Parse Cache (`TreeParseCache`) and 2,000-Case Fuzz Suite
+- Added a canonical-path `TreeParseCache` (`src/tree.rs`, re-exported in `src/lib.rs` alongside `resolve_dependency_tree_with_cache`, `check_dependency_trees_with_cache`, and `collect_dependency_tree_analyses_with_cache`) caching canonical paths, directory existence checks, ELF64 header probes, lightweight `CachedDeps` edge lists, and full `Arc<BinaryAnalysis>` instances across dependency-tree traversals (#31).
+- Added a zero-duplicate-RSS `ClosureWalker` used by `check_dependency_trees_with_cache` and `collect_dependency_tree_analyses_with_cache` so shared DSOs across multi-binary `--tree` sweeps are parsed at most once with owned `BinaryAnalysis` moves, zero `.clone()` duplication, and borrowed search-dir probes, plus immediate release of analyzed inputs in `bincompat matrix` after evaluation, verified with `oa compare` across 833 `/usr/bin` (`g*`, `l*`, `s*`) ELF64s (9 interleaved pairs, 2 warmups, identical stdout SHA-256, Mann-Whitney `p = 0.0004`, `#31`):
+  - `matrix --tree --format csv`: `464.43 ms -> 101.73 ms` (`4.66x`, peak RSS `47,012 KiB -> 45,896 KiB`, `-2.4%`, SHA-256 `4cf583516a65dc81..`).
+  - `check --tree --max-glibc 2.99 --format json`: `454.38 ms -> 100.17 ms` (`4.51x`, peak RSS `46,288 KiB -> 42,780 KiB`, `-7.6%`, SHA-256 `0a366e2fe8838fdc..`).
+  - 40 `/usr/bin` ELF64s `matrix --tree --format csv`: `20.00 ms -> 17.77 ms` (`1.13x`, peak RSS `22,924 KiB -> 22,904 KiB`, `-0.1%`, SHA-256 `d399412c26833111..`).
+- Added a 2,000-case deterministic adversarial test suite (`tests/fuzz_verdef_and_matrix.rs`) covering 1,200 `.gnu.version_d` / LLD-mold shared `Elf64_Verdaux` / stripped `PT_DYNAMIC` mutations, 800 hostile filename/SONAME/symbol renders across all 5 `matrix` formats (strict RFC 4180 CSV round-trip, strict RFC 8259 JSON validation, and HTML XSS assertions), all 15 `init` targets plus 22 aliases, and `TreeParseCache` deduplication and cycle parity (#31).
+
 ## [0.7.0] - 2026-11-30
 
 ### Single-Pass Multi-Distro Compatibility Matrix (`bincompat matrix`)
