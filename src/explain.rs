@@ -321,15 +321,7 @@ pub fn render_explain_list(format: OutputFormat) -> Result<String> {
 }
 
 fn format_name(format: OutputFormat) -> &'static str {
-    match format {
-        OutputFormat::Text => "text",
-        OutputFormat::Json => "json",
-        OutputFormat::Markdown => "markdown",
-        OutputFormat::Sarif => "sarif",
-        OutputFormat::Github => "github",
-        OutputFormat::Html => "html",
-        OutputFormat::Junit => "junit",
-    }
+    format.as_str()
 }
 
 fn render_rule_text(rule: &RuleDoc) -> String {

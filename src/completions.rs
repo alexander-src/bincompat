@@ -37,9 +37,9 @@ impl Shell {
 }
 
 const SUBCOMMANDS: &str =
-    "scan check matrix diff exports tree explain targets completions man help";
+    "scan check matrix diff exports tree init explain targets completions man help";
 const FORMAT_VALUES: &str = "text json markdown sarif github html junit";
-const MATRIX_FORMAT_VALUES: &str = "text json markdown html";
+const MATRIX_FORMAT_VALUES: &str = "text json markdown html csv";
 const EXPORTS_FORMAT_VALUES: &str = "text json html";
 const THEME_VALUES: &str = "auto dark light";
 const TREE_FORMAT_VALUES: &str = "text json markdown html";
@@ -74,6 +74,7 @@ const EXPORTS_FLAGS: &str = "\
 const TREE_FLAGS: &str = "\
 -L --search-path --sysroot --use-env --no-default-paths --max-depth --fail-on-missing \
 --format -o --out -q --quiet -h --help";
+const INIT_FLAGS: &str = "--target --force --stdout -h --help";
 const EXPLAIN_FLAGS: &str = "--list --format -o --out -h --help";
 const TARGETS_FLAGS: &str = "--format -o --out -h --help";
 const COMPLETIONS_FLAGS: &str = "-o --out -h --help";
@@ -273,6 +274,19 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(out, "            fi");
     let _ = writeln!(out, "            ;;");
+    let _ = writeln!(out, "        init)");
+    let _ = writeln!(out, "            if [[ \"$cur\" == -* ]]; then");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{INIT_FLAGS}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            else");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -f -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            fi");
+    let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "        explain)");
     let _ = writeln!(out, "            if [[ \"$cur\" == -* ]]; then");
     let _ = writeln!(
@@ -314,7 +328,7 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "        help)");
     let _ = writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"scan check matrix diff exports tree explain targets completions man\" -- \"$cur\") )"
+        "            COMPREPLY=( $(compgen -W \"scan check matrix diff exports tree init explain targets completions man\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "    esac");
@@ -353,6 +367,10 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "        'tree:Statically resolve ELF64 DT_NEEDED dependencies without executing the binary'"
+    );
+    let _ = writeln!(
+        out,
+        "        'init:Generate an annotated starter bincompat.toml policy configuration'"
     );
     let _ = writeln!(
         out,
@@ -833,6 +851,26 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(out, "                        '1:binary:_files'");
     let _ = writeln!(out, "                    ;;");
+    let _ = writeln!(out, "                init)");
+    let _ = writeln!(out, "                    _arguments \\");
+    let _ = writeln!(
+        out,
+        "                        '--target=[Target distro baseline]:target:({target_ids})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--force[Overwrite existing config file]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--stdout[Print starter config to stdout instead of writing a file]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-h --help)'{{-h,--help}}'[Show help]' \\"
+    );
+    let _ = writeln!(out, "                        '1::file:_files'");
+    let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "                explain)");
     let _ = writeln!(out, "                    _arguments \\");
     let _ = writeln!(
@@ -894,7 +932,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "                help)");
     let _ = writeln!(
         out,
-        "                    _arguments '1:subcommand:(scan check matrix diff exports tree explain targets completions man)'"
+        "                    _arguments '1:subcommand:(scan check matrix diff exports tree init explain targets completions man)'"
     );
     let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "            esac");
@@ -940,6 +978,10 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_use_subcommand' -a tree -d 'Statically resolve ELF64 DT_NEEDED dependency tree'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_use_subcommand' -a init -d 'Generate starter bincompat.toml config'"
     );
     let _ = writeln!(
         out,
@@ -1401,6 +1443,25 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(out);
 
+    // init
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from init' -l target -r -a '{target_ids}' -d 'Target distro baseline'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from init' -l force -d 'Overwrite existing config file'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from init' -l stdout -d 'Print starter config to stdout'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from init' -s h -l help -d 'Show help'"
+    );
+    let _ = writeln!(out);
+
     // explain
     let _ = writeln!(
         out,
@@ -1462,7 +1523,7 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check matrix diff exports tree explain targets completions man' -d 'Subcommand'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check matrix diff exports tree init explain targets completions man' -d 'Subcommand'"
     );
     out
 }
@@ -1478,7 +1539,7 @@ fn ps_quote_words(words: &str) -> String {
 fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let ps_subcommands = ps_quote_words(SUBCOMMANDS);
     let ps_help_topics =
-        ps_quote_words("scan check matrix diff exports tree explain targets completions man");
+        ps_quote_words("scan check matrix diff exports tree init explain targets completions man");
     let ps_formats = ps_quote_words(FORMAT_VALUES);
     let ps_matrix_formats = ps_quote_words(MATRIX_FORMAT_VALUES);
     let ps_exports_formats = ps_quote_words(EXPORTS_FORMAT_VALUES);
@@ -1497,6 +1558,7 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let ps_diff_flags = ps_quote_words(DIFF_FLAGS);
     let ps_exports_flags = ps_quote_words(EXPORTS_FLAGS);
     let ps_tree_flags = ps_quote_words(TREE_FLAGS);
+    let ps_init_flags = ps_quote_words(INIT_FLAGS);
     let ps_explain_flags = ps_quote_words(EXPLAIN_FLAGS);
     let ps_targets_flags = ps_quote_words(TARGETS_FLAGS);
     let ps_completions_flags = ps_quote_words(COMPLETIONS_FLAGS);
@@ -1649,6 +1711,10 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
         out,
         "        'tree' {{ if ($isFlag) {{ & $emit @({ps_tree_flags}) 'ParameterName' }} }}"
     );
+    let _ = writeln!(
+        out,
+        "        'init' {{ if ($isFlag) {{ & $emit @({ps_init_flags}) 'ParameterName' }} }}"
+    );
     let _ = writeln!(out, "        'explain' {{");
     let _ = writeln!(
         out,
@@ -1716,6 +1782,7 @@ mod tests {
             "diff",
             "exports",
             "tree",
+            "init",
             "explain",
             "targets",
             "completions",
@@ -1725,6 +1792,8 @@ mod tests {
         let required_flags = [
             "target",
             "targets",
+            "force",
+            "stdout",
             "config",
             "format",
             "out",
@@ -1792,7 +1861,7 @@ mod tests {
                 );
             }
             for fmt in [
-                "text", "json", "markdown", "sarif", "github", "html", "junit",
+                "text", "json", "markdown", "sarif", "github", "html", "junit", "csv",
             ] {
                 assert!(
                     script.contains(fmt),

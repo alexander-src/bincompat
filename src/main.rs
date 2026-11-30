@@ -17,15 +17,15 @@ use bincompat::{
     load_policy_config, load_scan_snapshot_with_kind, lookup_rule, parse_matrix_targets,
     render_batch_diff, render_batch_exports, render_check_with_options, render_completions,
     render_diff, render_explain_list, render_explain_rule, render_exports, render_manpage,
-    render_matrix, render_scan_with_options, render_targets, render_tree, resolve_dependency_tree,
-    try_analyze_elf64_file, try_analyze_elf64_file_for_exports,
+    render_matrix, render_scan_with_options, render_starter_config, render_targets, render_tree,
+    resolve_dependency_tree, try_analyze_elf64_file, try_analyze_elf64_file_for_exports,
     write_batch_check_with_report_options, write_batch_scan_with_report_options,
     write_formatted_export_chunks, write_tree_check_with_report_options, AnalyzeOptions,
     BatchCheckEntry, BatchExportEntry, BatchReportOptions, BatchScanEntry, BinaryAnalysis,
     BincompatError, CandidatePath, DiffOptions, DiscoverOptions, ExportReportOptions,
     ExportsBaseline, HtmlTheme, MatrixMetadata, MatrixRenderOptions, MatrixTarget, OutputFormat,
     Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry, SnapshotKind, TreeOptions,
-    Version,
+    Version, DEFAULT_INIT_TARGET,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -43,6 +43,7 @@ USAGE:
   bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
   bincompat exports <path>... [options] [-- <path>...]
   bincompat tree <binary> [options] [-- <binary>]
+  bincompat init [path] [--target <DISTRO>] [--force] [--stdout]
   bincompat explain <RULE_ID|--list> [--format text|json] [--out <FILE>]
   bincompat targets [--format text|json|markdown|github|html] [--out <FILE>]
   bincompat completions <bash|zsh|fish|powershell> [--out <FILE>]
@@ -50,7 +51,7 @@ USAGE:
   bincompat --help | --version
 
 GLOBAL OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv (matrix)
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show help (global or per-subcommand)
   --                           Treat all remaining arguments as positional paths
@@ -376,12 +377,29 @@ OPTIONS:
   --use-env                    Also search LD_LIBRARY_PATH during --tree resolution
   --no-default-paths           Skip standard system library search directories during --tree
   --max-depth <N>              Maximum transitive recursion depth for --tree (default: 32)
-  --format <FMT>               Output format: text (default), json, markdown, html
+  --format <FMT>               Output format: text (default), json, markdown, html, csv
   --theme <MODE>               HTML report theme: auto (default), dark, light
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
   --                           Treat all remaining arguments as positional paths
 
+All value-taking long options accept both `--flag value` and `--flag=value`.
+";
+
+const INIT_USAGE: &str = "\
+bincompat init - Generate an annotated starter bincompat.toml policy configuration
+
+USAGE:
+  bincompat init [path] [options] [-- [path]]
+
+OPTIONS:
+  --target <DISTRO>            Target Linux distribution preset (default: rhel-8; see `bincompat targets`)
+  --force                      Overwrite existing config file at path
+  --stdout                     Print generated bincompat.toml to stdout instead of writing a file
+  -h, --help                   Show this help message
+  --                           Treat the remaining argument as the output path
+
+When path is omitted without --stdout, writes ./bincompat.toml and refuses to overwrite an existing file unless --force is passed.
 All value-taking long options accept both `--flag value` and `--flag=value`.
 ";
 
@@ -394,6 +412,7 @@ enum HelpTopic {
     Diff,
     Exports,
     Tree,
+    Init,
     Explain,
     Targets,
     Completions,
@@ -410,6 +429,7 @@ impl HelpTopic {
             Self::Diff => DIFF_USAGE,
             Self::Exports => EXPORTS_USAGE,
             Self::Tree => TREE_USAGE,
+            Self::Init => INIT_USAGE,
             Self::Explain => EXPLAIN_USAGE,
             Self::Targets => TARGETS_USAGE,
             Self::Completions => COMPLETIONS_USAGE,
@@ -499,6 +519,12 @@ enum Command {
         excludes: Vec<String>,
         tree: bool,
         tree_options: TreeOptions,
+    },
+    Init {
+        path: PathBuf,
+        target: Option<String>,
+        force: bool,
+        stdout: bool,
     },
 }
 
@@ -1399,6 +1425,67 @@ fn run(args: &[String]) -> Result<u8> {
             emit_output(&rendered, out.as_deref())?;
             Ok(0)
         }
+        Command::Init {
+            path,
+            target,
+            force,
+            stdout,
+        } => {
+            let rendered = render_starter_config(target.as_deref())?;
+            if stdout {
+                emit_output(&rendered, None)?;
+                return Ok(0);
+            }
+            if force {
+                fs::write(&path, rendered.as_bytes()).map_err(|source| {
+                    BincompatError::WriteIo {
+                        path: path.clone(),
+                        source,
+                    }
+                })?;
+            } else {
+                let mut file = fs::OpenOptions::new()
+                    .write(true)
+                    .create_new(true)
+                    .open(&path)
+                    .map_err(|source| {
+                        if source.kind() == io::ErrorKind::AlreadyExists {
+                            BincompatError::InvalidArgument(format!(
+                                "refusing to overwrite existing config '{}' (pass --force to overwrite or --stdout to preview)",
+                                path.display()
+                            ))
+                        } else {
+                            BincompatError::WriteIo {
+                                path: path.clone(),
+                                source,
+                            }
+                        }
+                    })?;
+                file.write_all(rendered.as_bytes())
+                    .map_err(|source| BincompatError::WriteIo {
+                        path: path.clone(),
+                        source,
+                    })?;
+            }
+            let effective_target = target
+                .as_deref()
+                .map(|raw| {
+                    if bincompat::is_musl_target_spec(raw) {
+                        "alpine"
+                    } else if let Some(b) = bincompat::lookup_distro(raw) {
+                        b.id
+                    } else {
+                        raw
+                    }
+                })
+                .unwrap_or(DEFAULT_INIT_TARGET);
+            println!(
+                "wrote starter config to {} (target = \"{}\")",
+                path.display(),
+                effective_target
+            );
+            Ok(0)
+        }
     }
 }
 
@@ -1456,7 +1543,7 @@ fn classify_diff_input(path: &Path) -> Result<DiffInput> {
 fn parse_args(args: &[String]) -> Result<Command> {
     if args.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "missing subcommand (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
+            "missing subcommand (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'init', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
                 .to_string(),
         ));
     }
@@ -1475,8 +1562,9 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "diff" => parse_diff_args(&args[1..]),
         "exports" => parse_exports_args(&args[1..]),
         "tree" => parse_tree_args(&args[1..]),
+        "init" => parse_init_args(&args[1..]),
         other => Err(BincompatError::InvalidArgument(format!(
-            "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man')"
+            "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'init', 'explain', 'targets', 'completions', or 'man')"
         ))),
     }
 }
@@ -1492,13 +1580,14 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         "diff" => HelpTopic::Diff,
         "exports" => HelpTopic::Exports,
         "tree" => HelpTopic::Tree,
+        "init" => HelpTopic::Init,
         "explain" => HelpTopic::Explain,
         "targets" => HelpTopic::Targets,
         "completions" => HelpTopic::Completions,
         "man" => HelpTopic::Man,
         other => {
             return Err(BincompatError::InvalidArgument(format!(
-                "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'explain', 'targets', 'completions', or 'man')"
+                "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'init', 'explain', 'targets', 'completions', or 'man')"
             )));
         }
     };
@@ -1912,7 +2001,10 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
-                if matches!(format, OutputFormat::Sarif | OutputFormat::Junit) {
+                if matches!(
+                    format,
+                    OutputFormat::Sarif | OutputFormat::Junit | OutputFormat::Csv
+                ) {
                     return Err(BincompatError::InvalidArgument(format!(
                         "targets does not support --format {raw} (expected text, json, markdown, github, or html)"
                     )));
@@ -2087,6 +2179,11 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
+                if matches!(format, OutputFormat::Csv) {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "scan does not support --format {raw} (expected text, json, markdown, sarif, github, html, or junit)"
+                    )));
+                }
             }
             "-o" | "--out" => {
                 let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
@@ -2179,6 +2276,11 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
+                if matches!(format, OutputFormat::Csv) {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "diff does not support --format {raw} (expected text, json, markdown, sarif, github, html, or junit)"
+                    )));
+                }
             }
             "-o" | "--out" => {
                 let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
@@ -2331,6 +2433,11 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
+                if matches!(format, OutputFormat::Csv) {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "check does not support --format {raw} (expected text, json, markdown, sarif, github, html, or junit)"
+                    )));
+                }
             }
             "-o" | "--out" => {
                 let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
@@ -2731,9 +2838,10 @@ fn parse_matrix_args(args: &[String]) -> Result<Command> {
                         | OutputFormat::Json
                         | OutputFormat::Markdown
                         | OutputFormat::Html
+                        | OutputFormat::Csv
                 ) {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "matrix does not support --format {raw} (expected text, json, markdown, or html)"
+                        "matrix does not support --format {raw} (expected text, json, markdown, html, or csv)"
                     )));
                 }
             }
@@ -2980,7 +3088,7 @@ fn parse_matrix_args(args: &[String]) -> Result<Command> {
 
     if paths.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat matrix <path>... [--targets <t1,t2,...>] [--config <FILE>] [--allow-symbol <SPEC>] [--ignore-weak-symbols] [--require-hardening] [-r|--recursive] [--exclude <GLOB>] [--tree] [--format text|json|markdown|html] [--theme auto|dark|light] [--out <FILE>]"
+            "usage: bincompat matrix <path>... [--targets <t1,t2,...>] [--config <FILE>] [--allow-symbol <SPEC>] [--ignore-weak-symbols] [--require-hardening] [-r|--recursive] [--exclude <GLOB>] [--tree] [--format text|json|markdown|html|csv] [--theme auto|dark|light] [--out <FILE>]"
                 .to_string(),
         ));
     }
@@ -2996,6 +3104,85 @@ fn parse_matrix_args(args: &[String]) -> Result<Command> {
         excludes,
         tree,
         tree_options,
+    })
+}
+
+fn parse_init_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Init));
+    }
+
+    let mut explicit_path: Option<PathBuf> = None;
+    let mut target: Option<String> = None;
+    let mut force = false;
+    let mut stdout = false;
+    let mut after_sentinel = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            if explicit_path.is_some() {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unexpected extra positional argument '{arg}' for init"
+                )));
+            }
+            explicit_path = Some(PathBuf::from(arg));
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Init));
+            }
+            "--target" => {
+                let raw = take_non_empty_value(args, &mut idx, "--target", inline, "distro")?;
+                target = Some(raw.to_string());
+            }
+            "--force" => {
+                reject_inline_value(flag, inline)?;
+                force = true;
+            }
+            "--stdout" => {
+                reject_inline_value(flag, inline)?;
+                stdout = true;
+            }
+            other if other.starts_with('-') => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unknown option '{arg}'"
+                )));
+            }
+            positional => {
+                if explicit_path.is_some() {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "unexpected extra positional argument '{positional}' for init"
+                    )));
+                }
+                explicit_path = Some(PathBuf::from(positional));
+            }
+        }
+        idx += 1;
+    }
+
+    if stdout && explicit_path.is_some() {
+        return Err(BincompatError::InvalidArgument(
+            "cannot combine --stdout with an output file path on 'init'".to_string(),
+        ));
+    }
+
+    Ok(Command::Init {
+        path: explicit_path.unwrap_or_else(|| PathBuf::from("bincompat.toml")),
+        target,
+        force,
+        stdout,
     })
 }
 
@@ -3065,6 +3252,47 @@ mod tests {
         assert_eq!(
             parse_args(&strs(&["matrix", "--help"])).unwrap(),
             Command::Help(HelpTopic::Matrix)
+        );
+        assert_eq!(
+            parse_args(&strs(&["help", "init"])).unwrap(),
+            Command::Help(HelpTopic::Init)
+        );
+        assert_eq!(
+            parse_args(&strs(&["init", "--help"])).unwrap(),
+            Command::Help(HelpTopic::Init)
+        );
+        assert_eq!(
+            parse_args(&strs(&["init"])).unwrap(),
+            Command::Init {
+                path: PathBuf::from("bincompat.toml"),
+                target: None,
+                force: false,
+                stdout: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&[
+                "init",
+                "ci/policy.toml",
+                "--target=ubuntu-22.04",
+                "--force",
+            ]))
+            .unwrap(),
+            Command::Init {
+                path: PathBuf::from("ci/policy.toml"),
+                target: Some("ubuntu-22.04".to_string()),
+                force: true,
+                stdout: false,
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["init", "--target", "alpine", "--stdout"])).unwrap(),
+            Command::Init {
+                path: PathBuf::from("bincompat.toml"),
+                target: Some("alpine".to_string()),
+                force: false,
+                stdout: true,
+            }
         );
         assert_eq!(
             parse_args(&strs(&[
@@ -3548,6 +3776,19 @@ mod tests {
             &["matrix", "-L", "/opt/lib", "a.elf"],
             &["matrix", "--sysroot=/rootfs", "a.elf"],
             &["matrix", "--tree", "--max-depth=0", "a.elf"],
+            &["scan", "--format=csv", "a.elf"],
+            &["check", "--target=rhel-8", "--format=csv", "a.elf"],
+            &["diff", "--format=csv", "a.elf", "b.elf"],
+            &["targets", "--format=csv"],
+            &["tree", "--format=csv", "a.elf"],
+            &["exports", "--format=csv", "lib.so"],
+            &["explain", "--format=csv", "BC001"],
+            &["init", "a.toml", "b.toml"],
+            &["init", "--stdout", "a.toml"],
+            &["init", "--force=true"],
+            &["init", "--stdout=true"],
+            &["init", "--target="],
+            &["init", "--unknown"],
             &["explain"],
             &["explain", "--list", "BC001"],
             &["explain", "BC001", "BC002"],

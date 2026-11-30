@@ -19,7 +19,7 @@ const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 const TOOL_INFO_URI: &str = "https://github.com/alexander-src/bincompat";
 const SARIF_SCHEMA_URI: &str = "https://json.schemastore.org/sarif-2.1.0.json";
 
-/// Output format supported across `scan`, `check`, and `diff`.
+/// Output format supported across `bincompat` reporting subcommands.
 #[derive(Debug, Clone, Copy, PartialEq, Eq, Default)]
 pub enum OutputFormat {
     #[default]
@@ -30,6 +30,7 @@ pub enum OutputFormat {
     Github,
     Html,
     Junit,
+    Csv,
 }
 
 impl OutputFormat {
@@ -42,9 +43,23 @@ impl OutputFormat {
             "github" => Ok(Self::Github),
             "html" => Ok(Self::Html),
             "junit" | "junit-xml" => Ok(Self::Junit),
+            "csv" => Ok(Self::Csv),
             _ => Err(BincompatError::InvalidArgument(format!(
-                "unknown --format '{spec}' (expected text, json, markdown, sarif, github, html, or junit)"
+                "unknown --format '{spec}' (expected text, json, markdown, sarif, github, html, junit, or csv)"
             ))),
+        }
+    }
+
+    pub fn as_str(self) -> &'static str {
+        match self {
+            Self::Text => "text",
+            Self::Json => "json",
+            Self::Markdown => "markdown",
+            Self::Sarif => "sarif",
+            Self::Github => "github",
+            Self::Html => "html",
+            Self::Junit => "junit",
+            Self::Csv => "csv",
         }
     }
 }
@@ -99,6 +114,7 @@ pub fn render_scan_with_options(
         OutputFormat::Github => render_scan_github(path_label, analysis),
         OutputFormat::Html => render_scan_html(path_label, analysis, symbol_limit),
         OutputFormat::Junit => render_scan_junit(path_label, analysis),
+        OutputFormat::Csv => render_scan_text_with_limit(path_label, analysis, symbol_limit),
     }
 }
 
@@ -141,6 +157,9 @@ pub fn render_check_with_options(
         OutputFormat::Github => render_check_github_with_limit(path_label, eval, symbol_limit),
         OutputFormat::Html => render_check_html(path_label, analysis, policy, eval, symbol_limit),
         OutputFormat::Junit => render_check_junit_with_limit(path_label, eval, symbol_limit),
+        OutputFormat::Csv => {
+            render_check_text_with_limit(path_label, analysis, policy, eval, symbol_limit)
+        }
     }
 }
 
@@ -159,6 +178,7 @@ pub fn render_diff(
         OutputFormat::Github => render_diff_github(baseline_label, candidate_label, diff),
         OutputFormat::Html => render_diff_html(baseline_label, candidate_label, diff),
         OutputFormat::Junit => render_diff_junit(baseline_label, candidate_label, diff),
+        OutputFormat::Csv => render_diff_text(baseline_label, candidate_label, diff),
     }
 }
 
@@ -172,6 +192,7 @@ pub fn render_batch_diff(format: OutputFormat, report: &BatchDiffReport) -> Stri
         OutputFormat::Github => render_batch_diff_github(report),
         OutputFormat::Html => render_batch_diff_html(report),
         OutputFormat::Junit => render_batch_diff_junit(report),
+        OutputFormat::Csv => render_batch_diff_text(report),
     }
 }
 
@@ -235,6 +256,12 @@ pub fn render_batch_scan_with_report_options(
             options.all_symbols,
         ),
         OutputFormat::Junit => render_batch_scan_junit(entries),
+        OutputFormat::Csv => render_batch_scan_text(
+            entries,
+            options.skipped_non_elf,
+            options.excluded,
+            options.all_symbols,
+        ),
     }
 }
 
@@ -458,6 +485,14 @@ fn render_batch_check_inner(
             tree_ctx.fail_on_missing,
         ),
         OutputFormat::Junit => render_batch_check_junit(entries, symbol_limit, tree_ctx),
+        OutputFormat::Csv => render_batch_check_text(
+            entries,
+            policy,
+            options.skipped_non_elf,
+            options.excluded,
+            symbol_limit,
+            tree_ctx,
+        ),
     }
 }
 
@@ -537,7 +572,7 @@ pub fn render_targets(format: OutputFormat) -> String {
             let _ = writeln!(out, "}}");
             out
         }
-        OutputFormat::Markdown | OutputFormat::Sarif | OutputFormat::Junit => {
+        OutputFormat::Markdown | OutputFormat::Sarif | OutputFormat::Junit | OutputFormat::Csv => {
             let mut out = String::new();
             let _ = writeln!(out, "## bincompat targets\n");
             let _ = writeln!(out, "| Target | Distro | GLIBC | GLIBCXX | DT_RELR |");
@@ -5262,6 +5297,9 @@ mod tests {
             OutputFormat::parse("JUNIT-XML").unwrap(),
             OutputFormat::Junit
         );
+        assert_eq!(OutputFormat::parse("csv").unwrap(), OutputFormat::Csv);
+        assert_eq!(OutputFormat::parse("CSV").unwrap(), OutputFormat::Csv);
+        assert_eq!(OutputFormat::Csv.as_str(), "csv");
         assert!(OutputFormat::parse("yaml").is_err());
     }
 

@@ -319,7 +319,7 @@ pub fn evaluate_matrix(
     }
 }
 
-/// Renders a [`MatrixReport`] in `text`, `json`, `markdown`, or `html` format.
+/// Renders a [`MatrixReport`] in `text`, `json`, `markdown`, `html`, or `csv` format.
 pub fn render_matrix(
     format: OutputFormat,
     report: &MatrixReport,
@@ -330,22 +330,11 @@ pub fn render_matrix(
         OutputFormat::Json => Ok(render_matrix_json(report)),
         OutputFormat::Markdown => Ok(render_matrix_markdown(report)),
         OutputFormat::Html => Ok(render_matrix_html(report, options)),
+        OutputFormat::Csv => Ok(render_matrix_csv(report)),
         other => Err(BincompatError::InvalidArgument(format!(
-            "matrix does not support --format {} (expected text, json, markdown, or html)",
-            format_name(other)
+            "matrix does not support --format {} (expected text, json, markdown, html, or csv)",
+            other.as_str()
         ))),
-    }
-}
-
-fn format_name(format: OutputFormat) -> &'static str {
-    match format {
-        OutputFormat::Text => "text",
-        OutputFormat::Json => "json",
-        OutputFormat::Markdown => "markdown",
-        OutputFormat::Sarif => "sarif",
-        OutputFormat::Github => "github",
-        OutputFormat::Html => "html",
-        OutputFormat::Junit => "junit",
     }
 }
 
@@ -876,9 +865,73 @@ fn render_matrix_markdown(report: &MatrixReport) -> String {
     out
 }
 
+fn push_csv_field(out: &mut String, field: &str) {
+    let needs_quotes = field
+        .as_bytes()
+        .iter()
+        .any(|&b| matches!(b, b',' | b'"' | b'\r' | b'\n'));
+    if !needs_quotes {
+        out.push_str(field);
+        return;
+    }
+    out.push('"');
+    for ch in field.chars() {
+        if ch == '"' {
+            out.push_str("\"\"");
+        } else {
+            out.push(ch);
+        }
+    }
+    out.push('"');
+}
+
+fn render_matrix_csv(report: &MatrixReport) -> String {
+    let mut out = String::with_capacity(
+        256 + report
+            .entries
+            .len()
+            .saturating_mul(64 + report.targets.len().saturating_mul(16)),
+    );
+    out.push_str("path,arch,oldest_glibc_target");
+    for target in &report.targets {
+        out.push(',');
+        push_csv_field(&mut out, target.id);
+    }
+    out.push('\n');
+
+    let mut cell_buf = String::with_capacity(32);
+    for entry in &report.entries {
+        push_csv_field(&mut out, &entry.path);
+        out.push(',');
+        push_csv_field(&mut out, &entry.machine);
+        out.push(',');
+        push_csv_field(&mut out, entry.oldest_glibc_target.as_deref().unwrap_or(""));
+        for cell in &entry.results {
+            out.push(',');
+            if cell.passed {
+                out.push_str("PASS");
+            } else {
+                cell_buf.clear();
+                cell_buf.push_str("FAIL:");
+                for (i, rule) in cell.blocking_rules.iter().enumerate() {
+                    if i > 0 {
+                        cell_buf.push(';');
+                    }
+                    cell_buf.push_str(rule);
+                }
+                push_csv_field(&mut out, &cell_buf);
+            }
+        }
+        out.push('\n');
+    }
+
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::elf::{NxStatus, PieStatus, RelroStatus};
 
     #[test]
     fn parses_targets_with_aliases_dedup_and_order() {
@@ -914,5 +967,74 @@ mod tests {
             Some("rhel-8")
         );
         assert_eq!(select_oldest_glibc_target(&["alpine".to_string()]), None);
+    }
+
+    #[test]
+    fn csv_escapes_rfc4180_special_characters_and_formats_pass_fail_cells() {
+        let targets = parse_matrix_targets(&["centos-7,rhel-8,alpine".to_string()]).unwrap();
+        let entry = MatrixBinaryEntry {
+            path: "dir, \"quoted\"\nline\r/app".to_string(),
+            elf_type: "ET_DYN".to_string(),
+            machine: "x86-64".to_string(),
+            endianness: Endianness::Little,
+            is_dynamic: true,
+            soname: None,
+            max_versions: BTreeMap::new(),
+            has_dt_relr: false,
+            hardening: HardeningReport {
+                pie: PieStatus::Pie,
+                relro: RelroStatus::Full,
+                nx: NxStatus::Enabled,
+                stack_canary: true,
+            },
+            supported_targets: vec!["rhel-8".to_string()],
+            oldest_glibc_target: Some("rhel-8".to_string()),
+            suppressed_symbols: Vec::new(),
+            results: vec![
+                MatrixTargetResult {
+                    target_id: "centos-7",
+                    display_name: "CentOS / RHEL 7 (manylinux2014)",
+                    libc: TargetLibc::Glibc,
+                    passed: false,
+                    blocking_rules: vec!["BC001".to_string(), "BC002".to_string()],
+                    reasons: vec!["GLIBC_2.28".to_string()],
+                },
+                MatrixTargetResult {
+                    target_id: "rhel-8",
+                    display_name: "RHEL / Rocky 8",
+                    libc: TargetLibc::Glibc,
+                    passed: true,
+                    blocking_rules: Vec::new(),
+                    reasons: Vec::new(),
+                },
+                MatrixTargetResult {
+                    target_id: "alpine",
+                    display_name: "Alpine Linux (musl)",
+                    libc: TargetLibc::Musl,
+                    passed: false,
+                    blocking_rules: vec!["BC008".to_string()],
+                    reasons: vec!["dynamic glibc".to_string()],
+                },
+            ],
+        };
+        let report = MatrixReport {
+            targets,
+            entries: vec![entry],
+            overall_supported_targets: vec!["rhel-8".to_string()],
+            overall_oldest_glibc_target: Some("rhel-8".to_string()),
+            extra_policy_rules: Vec::new(),
+            skipped_non_elf: 0,
+            excluded: 0,
+            tree_mode: false,
+            missing_libraries: Vec::new(),
+            cycle_count: 0,
+            depth_limited_count: 0,
+        };
+        let csv =
+            render_matrix(OutputFormat::Csv, &report, MatrixRenderOptions::default()).unwrap();
+        assert_eq!(
+            csv,
+            "path,arch,oldest_glibc_target,centos-7,rhel-8,alpine\n\"dir, \"\"quoted\"\"\nline\r/app\",x86-64,rhel-8,FAIL:BC001;BC002,PASS,FAIL:BC008\n"
+        );
     }
 }

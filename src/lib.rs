@@ -19,7 +19,10 @@ pub mod version;
 pub mod walk;
 
 pub use completions::{render_completions, Shell};
-pub use config::{load_policy_config, parse_policy_config, PolicyConfig};
+pub use config::{
+    load_policy_config, parse_policy_config, render_starter_config, PolicyConfig,
+    DEFAULT_INIT_TARGET,
+};
 pub use diff::{
     diff_analyses, diff_analyses_with_options, diff_directories, diff_directory_and_snapshot,
     diff_directory_and_snapshot_with_mode, diff_exported_abi_only, diff_snapshot_and_directory,
