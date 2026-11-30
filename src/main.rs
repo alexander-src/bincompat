@@ -6,8 +6,10 @@ use std::path::{Path, PathBuf};
 use std::process::ExitCode;
 
 use bincompat::{
-    analyze_file, diff_analyses, render_check_with_options, render_diff, render_scan_with_options,
-    render_targets, BincompatError, OutputFormat, Policy, Result, Version,
+    analyze_file, diff_analyses, discover_targets, render_batch_check_with_options,
+    render_batch_scan_with_options, render_check_with_options, render_diff,
+    render_scan_with_options, render_targets, BatchCheckEntry, BatchScanEntry, BincompatError,
+    DiscoverOptions, OutputFormat, Policy, Result, Version,
 };
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -16,8 +18,8 @@ const USAGE: &str = "\
 bincompat - Zero-dependency ELF64 Linux binary portability and hardening CI gate
 
 USAGE:
-  bincompat scan <path> [options] [-- <path>]
-  bincompat check <path> [options] [-- <path>]
+  bincompat scan <path>... [options] [-- <path>...]
+  bincompat check <path>... [options] [-- <path>...]
   bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
   bincompat targets [--format text|json|markdown|github] [--out <FILE>]
   bincompat --help | --version
@@ -31,6 +33,7 @@ GLOBAL OPTIONS:
 All value-taking long options accept both `--flag value` and `--flag=value`.
 
 SCAN OPTIONS:
+  -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
   --all-symbols                Show all versioned and fortified symbols without truncation
 
 CHECK OPTIONS:
@@ -51,6 +54,8 @@ CHECK OPTIONS:
   --require-canary             Fail if no stack canary symbol reference is found
   --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
+  --fail-fast                  Stop batch policy check after the first failing binary
   --all-symbols                Show all versioned and fortified symbols without truncation
   -q, --quiet                  Suppress stdout report when check passes (exit 0)
 
@@ -60,16 +65,18 @@ DIFF OPTIONS:
 EXIT CODES:
   0  Scan succeeded, policy check passed, or diff found no regressions
   1  Policy check failed or diff detected portability/hardening regressions
-  2  Usage, I/O, or ELF parsing error
+  2  Usage, I/O, no ELF64 binaries discovered, or ELF parsing error
 ";
 
 const SCAN_USAGE: &str = "\
 bincompat scan - Inspect ELF64 portability, symbol versions, and hardening metadata
 
 USAGE:
-  bincompat scan [options] [--] <path>
+  bincompat scan [options] [--] <path>...
 
 OPTIONS:
+  -r, --recursive              Descend recursively into subdirectories (default scans top-level
+                               entries in directories; never follows symlinked directories)
   --format <FMT>               Output format: text (default), json, markdown, sarif, github
   -o, --out <FILE>             Write report to FILE instead of stdout
   --all-symbols                Show all versioned and fortified symbols without truncation
@@ -77,13 +84,14 @@ OPTIONS:
   --                           End of options (allows paths starting with '-')
 
 All value-taking long options accept both `--flag value` and `--flag=value`.
+Passing a directory skips non-ELF and ELF32 files automatically; explicit single file paths are parsed strictly.
 ";
 
 const CHECK_USAGE: &str = "\
-bincompat check - Gate an ELF64 binary against portability and hardening policies
+bincompat check - Gate ELF64 binaries against portability and hardening policies
 
 USAGE:
-  bincompat check [options] [--] <path>
+  bincompat check [options] [--] <path>...
 
 OPTIONS:
   --target <DISTRO>            Apply distro preset (centos-7, rhel-8, ubuntu-20.04, debian-11,
@@ -103,6 +111,9 @@ OPTIONS:
   --require-canary             Fail if no stack canary symbol reference is found
   --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  -r, --recursive              Descend recursively into subdirectories (default scans top-level
+                               entries in directories; never follows symlinked directories)
+  --fail-fast                  Stop batch policy check after the first failing binary
   --all-symbols                Show all versioned and fortified symbols without truncation
   --format <FMT>               Output format: text (default), json, markdown, sarif, github
   -o, --out <FILE>             Write report to FILE instead of stdout
@@ -112,6 +123,7 @@ OPTIONS:
 
 All value-taking long options accept both `--flag value` and `--flag=value`.
 Explicit --max-* flags always override --target defaults regardless of flag order.
+Passing a directory skips non-ELF and ELF32 files automatically; explicit single file paths are parsed strictly.
 ";
 
 const DIFF_USAGE: &str = "\
@@ -173,18 +185,21 @@ enum Command {
         out: Option<PathBuf>,
     },
     Scan {
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         format: OutputFormat,
         out: Option<PathBuf>,
         all_symbols: bool,
+        recursive: bool,
     },
     Check {
-        path: PathBuf,
+        paths: Vec<PathBuf>,
         policy: Policy,
         format: OutputFormat,
         out: Option<PathBuf>,
         quiet: bool,
         all_symbols: bool,
+        recursive: bool,
+        fail_fast: bool,
     },
     Diff {
         baseline: PathBuf,
@@ -219,6 +234,21 @@ fn emit_output(rendered: &str, out: Option<&Path>) -> Result<()> {
     }
 }
 
+fn is_existing_dir(path: &Path) -> bool {
+    fs::metadata(path).map(|m| m.is_dir()).unwrap_or(false)
+}
+
+fn no_elf_targets_error(skipped_non_elf: usize, recursive: bool) -> BincompatError {
+    let hint = if recursive {
+        ""
+    } else {
+        "; pass -r/--recursive to descend into subdirectories"
+    };
+    BincompatError::InvalidArgument(format!(
+        "no ELF64 binaries found (skipped {skipped_non_elf} non-ELF file(s){hint})"
+    ))
+}
+
 fn run(args: &[String]) -> Result<u8> {
     match parse_args(args)? {
         Command::Help(topic) => {
@@ -235,40 +265,104 @@ fn run(args: &[String]) -> Result<u8> {
             Ok(0)
         }
         Command::Scan {
-            path,
+            paths,
             format,
             out,
             all_symbols,
+            recursive,
         } => {
-            let analysis = analyze_file(&path)?;
-            let label = path.display().to_string();
-            let rendered = render_scan_with_options(format, &label, &analysis, all_symbols);
+            if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
+                let path = &paths[0];
+                let analysis = analyze_file(path)?;
+                let label = path.display().to_string();
+                let rendered = render_scan_with_options(format, &label, &analysis, all_symbols);
+                emit_output(&rendered, out.as_deref())?;
+                return Ok(0);
+            }
+
+            let discovered = discover_targets(&paths, DiscoverOptions { recursive })?;
+            if discovered.elf_files.is_empty() {
+                return Err(no_elf_targets_error(discovered.skipped_non_elf, recursive));
+            }
+            let mut entries = Vec::with_capacity(discovered.elf_files.len());
+            for path in discovered.elf_files {
+                let analysis = analyze_file(&path)?;
+                entries.push(BatchScanEntry {
+                    path: path.display().to_string(),
+                    analysis,
+                });
+            }
+            let rendered = render_batch_scan_with_options(
+                format,
+                &entries,
+                discovered.skipped_non_elf,
+                all_symbols,
+            );
             emit_output(&rendered, out.as_deref())?;
             Ok(0)
         }
         Command::Check {
-            path,
+            paths,
             policy,
             format,
             out,
             quiet,
             all_symbols,
+            recursive,
+            fail_fast,
         } => {
-            let analysis = analyze_file(&path)?;
-            let eval = policy.evaluate(&analysis);
-            if !(quiet && eval.passed && out.is_none()) {
-                let label = path.display().to_string();
-                let rendered = render_check_with_options(
+            if paths.len() == 1 && !recursive && !is_existing_dir(&paths[0]) {
+                let path = &paths[0];
+                let analysis = analyze_file(path)?;
+                let eval = policy.evaluate(&analysis);
+                if !(quiet && eval.passed && out.is_none()) {
+                    let label = path.display().to_string();
+                    let rendered = render_check_with_options(
+                        format,
+                        &label,
+                        &analysis,
+                        &policy,
+                        &eval,
+                        all_symbols,
+                    );
+                    emit_output(&rendered, out.as_deref())?;
+                }
+                return Ok(if eval.passed { 0 } else { 1 });
+            }
+
+            let discovered = discover_targets(&paths, DiscoverOptions { recursive })?;
+            if discovered.elf_files.is_empty() {
+                return Err(no_elf_targets_error(discovered.skipped_non_elf, recursive));
+            }
+            let mut entries = Vec::with_capacity(discovered.elf_files.len());
+            let mut all_passed = true;
+            for path in discovered.elf_files {
+                let analysis = analyze_file(&path)?;
+                let evaluation = policy.evaluate(&analysis);
+                let passed = evaluation.passed;
+                entries.push(BatchCheckEntry {
+                    path: path.display().to_string(),
+                    analysis,
+                    evaluation,
+                });
+                if !passed {
+                    all_passed = false;
+                    if fail_fast {
+                        break;
+                    }
+                }
+            }
+            if !(quiet && all_passed && out.is_none()) {
+                let rendered = render_batch_check_with_options(
                     format,
-                    &label,
-                    &analysis,
+                    &entries,
                     &policy,
-                    &eval,
+                    discovered.skipped_non_elf,
                     all_symbols,
                 );
                 emit_output(&rendered, out.as_deref())?;
             }
-            Ok(if eval.passed { 0 } else { 1 })
+            Ok(if all_passed { 0 } else { 1 })
         }
         Command::Diff {
             baseline,
@@ -452,10 +546,11 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
         return Ok(Command::Help(HelpTopic::Scan));
     }
 
-    let mut path: Option<PathBuf> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
     let mut format = OutputFormat::Text;
     let mut out: Option<PathBuf> = None;
     let mut all_symbols = false;
+    let mut recursive = false;
     let mut after_sentinel = false;
     let mut idx = 0usize;
 
@@ -467,12 +562,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
             continue;
         }
         if after_sentinel {
-            if path.is_some() {
-                return Err(BincompatError::InvalidArgument(format!(
-                    "unexpected extra positional argument '{arg}'"
-                )));
-            }
-            path = Some(PathBuf::from(arg));
+            paths.push(PathBuf::from(arg));
             idx += 1;
             continue;
         }
@@ -495,34 +585,34 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 all_symbols = true;
             }
+            "-r" | "--recursive" => {
+                reject_inline_value(flag, inline)?;
+                recursive = true;
+            }
             other if other.starts_with('-') => {
                 return Err(BincompatError::InvalidArgument(format!(
                     "unknown option '{arg}'"
                 )));
             }
             positional => {
-                if path.is_some() {
-                    return Err(BincompatError::InvalidArgument(format!(
-                        "unexpected extra positional argument '{positional}'"
-                    )));
-                }
-                path = Some(PathBuf::from(positional));
+                paths.push(PathBuf::from(positional));
             }
         }
         idx += 1;
     }
 
-    let path = path.ok_or_else(|| {
-        BincompatError::InvalidArgument(
-            "usage: bincompat scan <path> [--format text|json|markdown|sarif|github] [--out <FILE>] [--all-symbols]"
+    if paths.is_empty() {
+        return Err(BincompatError::InvalidArgument(
+            "usage: bincompat scan <path>... [-r|--recursive] [--format text|json|markdown|sarif|github] [--out <FILE>] [--all-symbols]"
                 .to_string(),
-        )
-    })?;
+        ));
+    }
     Ok(Command::Scan {
-        path,
+        paths,
         format,
         out,
         all_symbols,
+        recursive,
     })
 }
 
@@ -618,7 +708,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         return Ok(Command::Help(HelpTopic::Check));
     }
 
-    let mut path: Option<PathBuf> = None;
+    let mut paths: Vec<PathBuf> = Vec::new();
     let mut policy = Policy::default();
     let mut targets: Vec<String> = Vec::new();
     let mut explicit_max_versions: Vec<(String, Version)> = Vec::new();
@@ -626,6 +716,8 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     let mut out: Option<PathBuf> = None;
     let mut quiet = false;
     let mut all_symbols = false;
+    let mut recursive = false;
+    let mut fail_fast = false;
     let mut after_sentinel = false;
     let mut idx = 0usize;
 
@@ -637,12 +729,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             continue;
         }
         if after_sentinel {
-            if path.is_some() {
-                return Err(BincompatError::InvalidArgument(format!(
-                    "unexpected extra positional argument '{arg}'"
-                )));
-            }
-            path = Some(PathBuf::from(arg));
+            paths.push(PathBuf::from(arg));
             idx += 1;
             continue;
         }
@@ -668,6 +755,14 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
             "--all-symbols" => {
                 reject_inline_value(flag, inline)?;
                 all_symbols = true;
+            }
+            "-r" | "--recursive" => {
+                reject_inline_value(flag, inline)?;
+                recursive = true;
+            }
+            "--fail-fast" => {
+                reject_inline_value(flag, inline)?;
+                fail_fast = true;
             }
             "--target" => {
                 let raw = take_value(args, &mut idx, "--target", inline)?;
@@ -754,12 +849,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 )));
             }
             positional => {
-                if path.is_some() {
-                    return Err(BincompatError::InvalidArgument(format!(
-                        "unexpected extra positional argument '{positional}'"
-                    )));
-                }
-                path = Some(PathBuf::from(positional));
+                paths.push(PathBuf::from(positional));
             }
         }
         idx += 1;
@@ -774,9 +864,11 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         policy.set_max_version(family, ver);
     }
 
-    let path = path.ok_or_else(|| {
-        BincompatError::InvalidArgument("usage: bincompat check <path> [options]".to_string())
-    })?;
+    if paths.is_empty() {
+        return Err(BincompatError::InvalidArgument(
+            "usage: bincompat check <path>... [options]".to_string(),
+        ));
+    }
     if policy.is_empty() {
         return Err(BincompatError::InvalidArgument(
             "check requires at least one constraint (--target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, or --require-hardening)"
@@ -784,11 +876,13 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
         ));
     }
     Ok(Command::Check {
-        path,
+        paths,
         policy,
         format,
         out,
         quiet,
         all_symbols,
+        recursive,
+        fail_fast,
     })
 }
