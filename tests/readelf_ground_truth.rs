@@ -462,3 +462,150 @@ int main(int argc, char** argv) {
 
     let _ = fs::remove_dir_all(&tmp_dir);
 }
+
+#[derive(Debug, Default, PartialEq, Eq)]
+struct ReadelfGnuProps {
+    cet_ibt: bool,
+    cet_shstk: bool,
+    aarch64_bti: bool,
+    aarch64_pac: bool,
+    x86_isa_level: Option<u8>,
+}
+
+fn readelf_gnu_properties(path: &Path) -> ReadelfGnuProps {
+    let out = Command::new("readelf")
+        .arg("-n")
+        .arg(path)
+        .output()
+        .expect("readelf -n failed");
+    assert!(out.status.success());
+    let text = String::from_utf8_lossy(&out.stdout);
+    let mut props = ReadelfGnuProps::default();
+    let mut in_gnu_property = false;
+
+    for line in text.lines() {
+        if line.starts_with("Displaying notes found in:") {
+            in_gnu_property = false;
+            continue;
+        }
+        if line.contains("NT_GNU_PROPERTY_TYPE_0") {
+            in_gnu_property = true;
+            if let Some((_, rest)) = line.split_once("Properties:") {
+                parse_readelf_property_line(rest.trim(), &mut props);
+            }
+            continue;
+        }
+        if !in_gnu_property {
+            continue;
+        }
+        let trimmed = line.trim();
+        if let Some(rest) = trimmed.strip_prefix("Properties:") {
+            parse_readelf_property_line(rest.trim(), &mut props);
+        } else if !trimmed.is_empty() {
+            parse_readelf_property_line(trimmed, &mut props);
+        }
+    }
+
+    props
+}
+
+fn parse_readelf_property_line(line: &str, props: &mut ReadelfGnuProps) {
+    if let Some(rest) = line.strip_prefix("x86 feature:") {
+        for tok in rest.split(',').map(str::trim) {
+            match tok {
+                "IBT" => props.cet_ibt = true,
+                "SHSTK" => props.cet_shstk = true,
+                _ => {}
+            }
+        }
+    } else if let Some(rest) = line.strip_prefix("AArch64 feature:") {
+        for tok in rest.split(',').map(str::trim) {
+            match tok {
+                "BTI" => props.aarch64_bti = true,
+                "PAC" => props.aarch64_pac = true,
+                _ => {}
+            }
+        }
+    } else if let Some(rest) = line.strip_prefix("x86 ISA needed:") {
+        let mut level = props.x86_isa_level.unwrap_or(0);
+        for tok in rest.split(',').map(str::trim) {
+            let parsed = match tok {
+                "x86-64-baseline" => 1,
+                "x86-64-v2" => 2,
+                "x86-64-v3" => 3,
+                "x86-64-v4" => 4,
+                _ => 0,
+            };
+            if parsed > level {
+                level = parsed;
+            }
+        }
+        if level > 0 {
+            props.x86_isa_level = Some(level);
+        }
+    }
+}
+
+#[test]
+fn matches_readelf_gnu_properties_on_live_linux_binaries() {
+    if !cfg!(target_os = "linux") || !command_available("readelf") {
+        return;
+    }
+
+    let env_path = Path::new("/usr/bin/env");
+    if !env_path.exists() {
+        return;
+    }
+
+    let candidates = ["/usr/bin/env", "/usr/bin/ls", "/usr/bin/gcc"];
+    let mut checked = 0usize;
+    for raw in candidates {
+        let path = Path::new(raw);
+        if !path.exists() {
+            continue;
+        }
+        let analysis = analyze_file(path).expect("failed to analyze live Linux binary");
+        let expected = readelf_gnu_properties(path);
+        assert_eq!(
+            analysis.gnu_properties.cet_ibt, expected.cet_ibt,
+            "cet_ibt mismatch vs readelf -n on {raw}"
+        );
+        assert_eq!(
+            analysis.gnu_properties.cet_shstk, expected.cet_shstk,
+            "cet_shstk mismatch vs readelf -n on {raw}"
+        );
+        assert_eq!(
+            analysis.gnu_properties.aarch64_bti, expected.aarch64_bti,
+            "aarch64_bti mismatch vs readelf -n on {raw}"
+        );
+        assert_eq!(
+            analysis.gnu_properties.aarch64_pac, expected.aarch64_pac,
+            "aarch64_pac mismatch vs readelf -n on {raw}"
+        );
+        assert_eq!(
+            analysis.gnu_properties.x86_isa_level(),
+            expected.x86_isa_level,
+            "x86_isa_level mismatch vs readelf -n on {raw}"
+        );
+        checked += 1;
+    }
+    assert!(checked >= 1);
+
+    // Cross-check CLI scan JSON output on /usr/bin/env
+    let cli = env!("CARGO_BIN_EXE_bincompat");
+    let env_expected = readelf_gnu_properties(env_path);
+    let scan = Command::new(cli)
+        .args(["scan", "--format=json"])
+        .arg(env_path)
+        .output()
+        .unwrap();
+    assert_eq!(scan.status.code(), Some(0));
+    let json = String::from_utf8(scan.stdout).unwrap();
+    assert!(json.contains(&format!("\"cet_ibt\": {}", env_expected.cet_ibt)));
+    assert!(json.contains(&format!("\"cet_shstk\": {}", env_expected.cet_shstk)));
+    let expected_isa_json = match env_expected.x86_isa_level {
+        Some(lvl) => format!("\"x86_isa_level\": {lvl}"),
+        None => "\"x86_isa_level\": null".to_string(),
+    };
+    assert!(json.contains(&expected_isa_json));
+}

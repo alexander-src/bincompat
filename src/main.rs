@@ -57,6 +57,10 @@ CHECK OPTIONS:
   --require-nx                 Fail if PT_GNU_STACK is missing or executable
   --require-canary             Fail if no stack canary symbol reference is found
   --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
+  --require-cet                Fail if an x86-64 binary lacks Intel CET (IBT + SHSTK)
+  --require-bti                Fail if an AArch64 binary lacks ARM64 BTI
+  --require-pac                Fail if an AArch64 binary lacks ARM64 PAC
+  --max-x86-isa <LEVEL>        Fail if x86-64 ISA note exceeds LEVEL (v1, v2, v3, or v4)
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
   -r, --recursive              Descend recursively into subdirectories (never follows symlinks)
   --fail-fast                  Stop batch policy check after the first failing binary
@@ -116,6 +120,10 @@ OPTIONS:
   --require-nx                 Fail if PT_GNU_STACK is missing or executable
   --require-canary             Fail if no stack canary symbol reference is found
   --require-fortify            Fail if a dynamic glibc binary imports no __*_chk symbols
+  --require-cet                Fail if an x86-64 binary lacks Intel CET (IBT + SHSTK)
+  --require-bti                Fail if an AArch64 binary lacks ARM64 BTI
+  --require-pac                Fail if an AArch64 binary lacks ARM64 PAC
+  --max-x86-isa <LEVEL>        Fail if x86-64 ISA note exceeds LEVEL (v1, v2, v3, or v4)
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
   -r, --recursive              Descend recursively into subdirectories (default scans top-level
                                entries in directories; never follows symlinked directories)
@@ -813,6 +821,10 @@ struct CliPolicyOverrides {
     require_nx: bool,
     require_canary: bool,
     require_fortify: bool,
+    require_cet: bool,
+    require_bti: bool,
+    require_pac: bool,
+    max_x86_isa: Option<u8>,
     require_hardening: bool,
 }
 
@@ -955,6 +967,22 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 cli.require_fortify = true;
             }
+            "--require-cet" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_cet = true;
+            }
+            "--require-bti" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_bti = true;
+            }
+            "--require-pac" => {
+                reject_inline_value(flag, inline)?;
+                cli.require_pac = true;
+            }
+            "--max-x86-isa" => {
+                let raw = take_value(args, &mut idx, "--max-x86-isa", inline)?;
+                cli.max_x86_isa = Some(Policy::parse_x86_isa_level(raw)?);
+            }
             "--require-hardening" => {
                 reject_inline_value(flag, inline)?;
                 cli.require_hardening = true;
@@ -1033,6 +1061,18 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     if cli.require_fortify {
         policy.require_fortify = true;
     }
+    if cli.require_cet {
+        policy.require_cet = true;
+    }
+    if cli.require_bti {
+        policy.require_bti = true;
+    }
+    if cli.require_pac {
+        policy.require_pac = true;
+    }
+    if let Some(level) = cli.max_x86_isa {
+        policy.max_x86_isa = Some(level);
+    }
     for tag in cli.forbid_abi_tags {
         policy.forbid_abi_tags.insert(tag);
     }
@@ -1053,7 +1093,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     }
     if policy.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "check requires at least one constraint (--config, --target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, or --require-hardening)"
+            "check requires at least one constraint (--config, --target, --max-glibc, --max-glibcxx, --max-cxxabi, --max-version, --forbid-abi-tag, --forbid-needed, --allow-needed, --forbid-rpath, --forbid-textrel, --require-pie, --require-relro, --require-nx, --require-canary, --require-fortify, --require-cet, --require-bti, --require-pac, --max-x86-isa, or --require-hardening)"
                 .to_string(),
         ));
     }
@@ -1184,6 +1224,10 @@ mod tests {
             "--require-nx",
             "--require-canary",
             "--require-fortify",
+            "--require-cet",
+            "--require-bti",
+            "--require-pac",
+            "--max-x86-isa=v3",
             "-r",
             "--fail-fast",
             "--all-symbols",
@@ -1240,6 +1284,10 @@ mod tests {
         assert!(policy.require_nx);
         assert!(policy.require_canary);
         assert!(policy.require_fortify);
+        assert!(policy.require_cet);
+        assert!(policy.require_bti);
+        assert!(policy.require_pac);
+        assert_eq!(policy.max_x86_isa, Some(3));
         assert!(policy.forbid_needed.contains("libssl.so.1.1"));
         assert!(policy.allow_needed.contains("libc.so.6"));
 
@@ -1307,6 +1355,11 @@ mod tests {
             &["check", "--forbid-textrel=1", "app"],
             &["check", "--quiet=1", "--target=rhel-8", "app"],
             &["check", "--require-relro=invalid", "app"],
+            &["check", "--require-cet=1", "app"],
+            &["check", "--require-bti=true", "app"],
+            &["check", "--require-pac=true", "app"],
+            &["check", "--max-x86-isa=v5", "app"],
+            &["check", "--max-x86-isa"],
             &["diff", "only-one.elf"],
             &["diff", "a.elf", "b.elf", "c.elf"],
             &["targets", "--format=sarif"],

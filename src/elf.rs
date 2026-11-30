@@ -34,16 +34,27 @@ const PT_DYNAMIC: u32 = 2;
 const PT_INTERP: u32 = 3;
 const PT_GNU_STACK: u32 = 0x6474_e551;
 const PT_GNU_RELRO: u32 = 0x6474_e552;
+const PT_GNU_PROPERTY: u32 = 0x6474_e553;
 
 const PF_X: u32 = 0x1;
 
 const SHT_SYMTAB: u32 = 2;
 const SHT_STRTAB: u32 = 3;
 const SHT_DYNAMIC: u32 = 6;
+const SHT_NOTE: u32 = 7;
 const SHT_NOBITS: u32 = 8;
 const SHT_DYNSYM: u32 = 11;
 const SHT_GNU_VERNEED: u32 = 0x6fff_fffe;
 const SHT_GNU_VERSYM: u32 = 0x6fff_ffff;
+
+const NT_GNU_PROPERTY_TYPE_0: u32 = 5;
+const GNU_PROPERTY_AARCH64_FEATURE_1_AND: u32 = 0xc000_0000;
+const GNU_PROPERTY_X86_FEATURE_1_AND: u32 = 0xc000_0002;
+const GNU_PROPERTY_X86_ISA_1_NEEDED: u32 = 0xc000_8002;
+const GNU_PROPERTY_X86_FEATURE_1_IBT: u32 = 0x1;
+const GNU_PROPERTY_X86_FEATURE_1_SHSTK: u32 = 0x2;
+const GNU_PROPERTY_AARCH64_FEATURE_1_BTI: u32 = 0x1;
+const GNU_PROPERTY_AARCH64_FEATURE_1_PAC: u32 = 0x2;
 
 const SHN_UNDEF: u16 = 0;
 const SHN_XINDEX: u16 = 0xffff;
@@ -227,6 +238,50 @@ pub struct HardeningReport {
     pub stack_canary: bool,
 }
 
+/// Hardware security and microarchitecture metadata parsed from
+/// `PT_GNU_PROPERTY` or `.note.gnu.property` (`NT_GNU_PROPERTY_TYPE_0`).
+#[derive(Debug, Clone, Copy, Default, PartialEq, Eq)]
+pub struct GnuProperties {
+    pub cet_ibt: bool,
+    pub cet_shstk: bool,
+    pub aarch64_bti: bool,
+    pub aarch64_pac: bool,
+    pub x86_isa_needed: Option<u32>,
+}
+
+impl GnuProperties {
+    /// Returns the highest required x86-64 microarchitecture level (`1..=4`) from
+    /// `GNU_PROPERTY_X86_ISA_1_NEEDED`, or `None` if no ISA bit is set.
+    pub fn x86_isa_level(&self) -> Option<u8> {
+        let bits = self.x86_isa_needed?;
+        if (bits & 0x8) != 0 {
+            Some(4)
+        } else if (bits & 0x4) != 0 {
+            Some(3)
+        } else if (bits & 0x2) != 0 {
+            Some(2)
+        } else if (bits & 0x1) != 0 {
+            Some(1)
+        } else {
+            None
+        }
+    }
+
+    /// Returns true when both Intel CET IBT and SHSTK bits are set.
+    pub fn has_cet(&self) -> bool {
+        self.cet_ibt && self.cet_shstk
+    }
+
+    /// Returns true when no GNU property feature bits or x86 ISA levels are present.
+    pub fn is_empty(&self) -> bool {
+        !self.cet_ibt
+            && !self.cet_shstk
+            && !self.aarch64_bti
+            && !self.aarch64_pac
+            && self.x86_isa_level().is_none()
+    }
+}
+
 /// Complete portability and hardening analysis for an ELF64 binary.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct BinaryAnalysis {
@@ -244,6 +299,7 @@ pub struct BinaryAnalysis {
     pub has_dt_relr: bool,
     pub has_textrel: bool,
     pub hardening: HardeningReport,
+    pub gnu_properties: GnuProperties,
     pub fortified_symbols: Vec<String>,
     pub dynsym_count: usize,
     pub requirements: Vec<VersionRequirement>,
@@ -272,6 +328,13 @@ struct DynamicSegment {
     p_filesz: u64,
 }
 
+#[derive(Debug, Clone, Copy)]
+struct PropertySegment {
+    p_offset: u64,
+    p_filesz: u64,
+    p_align: u64,
+}
+
 #[derive(Debug, Default)]
 struct ProgramHeaderInfo {
     interpreter: Option<String>,
@@ -279,6 +342,7 @@ struct ProgramHeaderInfo {
     gnu_stack_flags: Option<u32>,
     loads: Vec<LoadSegment>,
     dynamic_segment: Option<DynamicSegment>,
+    property_segments: Vec<PropertySegment>,
 }
 
 #[derive(Debug, Default)]
@@ -309,11 +373,13 @@ struct DynamicInfo {
 
 #[derive(Debug, Clone, Copy)]
 struct SectionHeader {
+    sh_name: u32,
     sh_type: u32,
     sh_offset: u64,
     sh_size: u64,
     sh_link: u32,
     sh_info: u32,
+    sh_addralign: u64,
     sh_entsize: u64,
 }
 
@@ -435,9 +501,17 @@ fn analyze_source<S: ElfSource>(source: &S) -> Result<BinaryAnalysis> {
     let e_phnum = read_u16_or(endian, &ehdr, 56, "e_phnum")?;
     let e_shentsize = read_u16_or(endian, &ehdr, 58, "e_shentsize")?;
     let e_shnum_raw = read_u16_or(endian, &ehdr, 60, "e_shnum")?;
+    let e_shstrndx_raw = read_u16_or(endian, &ehdr, 62, "e_shstrndx")?;
 
     let (sections, sh0_info) =
         parse_section_headers(source, endian, e_shoff, e_shentsize, e_shnum_raw)?;
+    let shstrndx = if e_shstrndx_raw == SHN_XINDEX {
+        sections.first().map(|s| s.sh_link as usize)
+    } else if e_shstrndx_raw == SHN_UNDEF {
+        None
+    } else {
+        Some(usize::from(e_shstrndx_raw))
+    };
     let phdrs = parse_program_headers(source, endian, e_phoff, e_phentsize, e_phnum, sh0_info)?;
 
     let mut strtab_cache: BTreeMap<u32, Cow<'_, [u8]>> = BTreeMap::new();
@@ -613,6 +687,14 @@ fn analyze_source<S: ElfSource>(source: &S) -> Result<BinaryAnalysis> {
         }
     }
 
+    let gnu_properties = parse_gnu_properties(
+        source,
+        &phdrs.property_segments,
+        &sections,
+        shstrndx,
+        endian,
+    )?;
+
     let hardening = HardeningReport {
         pie: compute_pie_status(
             e_type,
@@ -703,6 +785,7 @@ fn analyze_source<S: ElfSource>(source: &S) -> Result<BinaryAnalysis> {
         has_dt_relr: dynamic_info.has_dt_relr,
         has_textrel: dynamic_info.has_textrel,
         hardening,
+        gnu_properties,
         fortified_symbols,
         dynsym_count,
         requirements,
@@ -980,6 +1063,22 @@ fn parse_program_headers<S: ElfSource>(
             PT_GNU_STACK => {
                 info.gnu_stack_flags = Some(p_flags);
             }
+            PT_GNU_PROPERTY => {
+                let p_offset = endian.read_u64(&phdr_bytes, base + 8).ok_or_else(|| {
+                    BincompatError::InvalidElf("truncated PT_GNU_PROPERTY p_offset".to_string())
+                })?;
+                let p_filesz = endian.read_u64(&phdr_bytes, base + 32).ok_or_else(|| {
+                    BincompatError::InvalidElf("truncated PT_GNU_PROPERTY p_filesz".to_string())
+                })?;
+                let p_align = endian.read_u64(&phdr_bytes, base + 48).ok_or_else(|| {
+                    BincompatError::InvalidElf("truncated PT_GNU_PROPERTY p_align".to_string())
+                })?;
+                info.property_segments.push(PropertySegment {
+                    p_offset,
+                    p_filesz,
+                    p_align,
+                });
+            }
             _ => {}
         }
     }
@@ -1048,6 +1147,9 @@ fn parse_section_headers<S: ElfSource>(
     let mut sections = Vec::with_capacity(shnum);
     for i in 0..shnum {
         let base = i * entsize;
+        let sh_name = endian
+            .read_u32(&shdr_bytes, base)
+            .ok_or_else(|| BincompatError::CorruptSection("truncated sh_name".to_string()))?;
         let sh_type = endian
             .read_u32(&shdr_bytes, base + 4)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_type".to_string()))?;
@@ -1063,15 +1165,20 @@ fn parse_section_headers<S: ElfSource>(
         let sh_info = endian
             .read_u32(&shdr_bytes, base + 44)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_info".to_string()))?;
+        let sh_addralign = endian
+            .read_u64(&shdr_bytes, base + 48)
+            .ok_or_else(|| BincompatError::CorruptSection("truncated sh_addralign".to_string()))?;
         let sh_entsize = endian
             .read_u64(&shdr_bytes, base + 56)
             .ok_or_else(|| BincompatError::CorruptSection("truncated sh_entsize".to_string()))?;
         sections.push(SectionHeader {
+            sh_name,
             sh_type,
             sh_offset,
             sh_size,
             sh_link,
             sh_info,
+            sh_addralign,
             sh_entsize,
         });
     }
@@ -1956,6 +2063,242 @@ fn attribute_dynsym_versions_slice(
         }
     }
 
+    Ok(())
+}
+
+fn align_up_usize(val: usize, align: usize) -> Option<usize> {
+    if align <= 1 {
+        return Some(val);
+    }
+    let rem = val % align;
+    if rem == 0 {
+        Some(val)
+    } else {
+        val.checked_add(align - rem)
+    }
+}
+
+fn parse_gnu_properties<S: ElfSource>(
+    source: &S,
+    property_segments: &[PropertySegment],
+    sections: &[SectionHeader],
+    shstrndx: Option<usize>,
+    endian: Endianness,
+) -> Result<GnuProperties> {
+    let mut props = GnuProperties::default();
+    if !property_segments.is_empty() {
+        for seg in property_segments {
+            if seg.p_filesz == 0 {
+                continue;
+            }
+            let end = seg.p_offset.checked_add(seg.p_filesz).ok_or_else(|| {
+                BincompatError::CorruptSection("PT_GNU_PROPERTY range overflows".to_string())
+            })?;
+            if end > source.len() {
+                return Err(BincompatError::CorruptSection(format!(
+                    "PT_GNU_PROPERTY range {}..{end} exceeds file size {}",
+                    seg.p_offset,
+                    source.len()
+                )));
+            }
+            let len = usize::try_from(seg.p_filesz).map_err(|_| {
+                BincompatError::CorruptSection("PT_GNU_PROPERTY size overflows usize".to_string())
+            })?;
+            let bytes = source.read_range(seg.p_offset, len)?;
+            let note_align = if seg.p_align == 4 { 4 } else { 8 };
+            parse_gnu_property_notes(&bytes, note_align, endian, &mut props, true)?;
+        }
+        return Ok(props);
+    }
+
+    // Fallback for binaries without PT_GNU_PROPERTY (for example ET_REL object files
+    // or older toolchains emitting .note.gnu.property as SHT_NOTE only).
+    let has_note_section = sections
+        .iter()
+        .any(|s| s.sh_type == SHT_NOTE && s.sh_size > 0);
+    if !has_note_section {
+        return Ok(props);
+    }
+
+    let shstrtab = shstrndx
+        .and_then(|idx| sections.get(idx))
+        .filter(|shdr| shdr.sh_type == SHT_STRTAB)
+        .and_then(|shdr| read_section(source, shdr, ".shstrtab").ok());
+
+    for shdr in sections {
+        if shdr.sh_type != SHT_NOTE || shdr.sh_size == 0 {
+            continue;
+        }
+        let is_gnu_property_name = shstrtab
+            .as_deref()
+            .and_then(|tab| read_cstr(tab, u64::from(shdr.sh_name), ".shstrtab").ok())
+            .map(|name| name == ".note.gnu.property")
+            .unwrap_or(false);
+        let bytes = read_section(source, shdr, "SHT_NOTE")?;
+        let note_align = if is_gnu_property_name {
+            if shdr.sh_addralign == 4 {
+                4
+            } else {
+                8
+            }
+        } else if shdr.sh_addralign == 8 {
+            8
+        } else {
+            4
+        };
+        parse_gnu_property_notes(&bytes, note_align, endian, &mut props, is_gnu_property_name)?;
+    }
+    Ok(props)
+}
+
+fn parse_gnu_property_notes(
+    bytes: &[u8],
+    note_align: usize,
+    endian: Endianness,
+    props: &mut GnuProperties,
+    strict: bool,
+) -> Result<()> {
+    let mut off = 0usize;
+    while off < bytes.len() {
+        if bytes.len() - off < 12 {
+            if strict {
+                return Err(BincompatError::CorruptSection(
+                    "truncated ELF64 note header in PT_GNU_PROPERTY".to_string(),
+                ));
+            }
+            break;
+        }
+        let n_namesz = endian.read_u32(bytes, off).unwrap() as usize;
+        let n_descsz = endian.read_u32(bytes, off + 4).unwrap() as usize;
+        let n_type = endian.read_u32(bytes, off + 8).unwrap();
+
+        let Some(name_end) = off.checked_add(12).and_then(|v| v.checked_add(n_namesz)) else {
+            if strict {
+                return Err(BincompatError::CorruptSection(
+                    "GNU note n_namesz overflow".to_string(),
+                ));
+            }
+            break;
+        };
+        let Some(desc_off) = align_up_usize(name_end, note_align) else {
+            if strict {
+                return Err(BincompatError::CorruptSection(
+                    "GNU note descriptor alignment overflow".to_string(),
+                ));
+            }
+            break;
+        };
+        let Some(desc_end) = desc_off.checked_add(n_descsz) else {
+            if strict {
+                return Err(BincompatError::CorruptSection(
+                    "GNU note n_descsz overflow".to_string(),
+                ));
+            }
+            break;
+        };
+        if name_end > bytes.len() || desc_end > bytes.len() {
+            if strict {
+                return Err(BincompatError::CorruptSection(format!(
+                    "GNU note at offset {off} exceeds section bounds ({})",
+                    bytes.len()
+                )));
+            }
+            break;
+        }
+
+        let name_raw = &bytes[off + 12..name_end];
+        let name = name_raw.strip_suffix(&[0]).unwrap_or(name_raw);
+        if name == b"GNU" && n_type == NT_GNU_PROPERTY_TYPE_0 {
+            parse_gnu_property_descriptor(&bytes[desc_off..desc_end], endian, props)?;
+        }
+
+        let Some(next_off) = align_up_usize(desc_end, note_align) else {
+            if strict {
+                return Err(BincompatError::CorruptSection(
+                    "GNU note next offset overflow".to_string(),
+                ));
+            }
+            break;
+        };
+        if next_off <= off {
+            break;
+        }
+        off = next_off;
+    }
+    Ok(())
+}
+
+fn parse_gnu_property_descriptor(
+    desc: &[u8],
+    endian: Endianness,
+    props: &mut GnuProperties,
+) -> Result<()> {
+    let mut off = 0usize;
+    while off < desc.len() {
+        if desc.len() - off < 8 {
+            return Err(BincompatError::CorruptSection(
+                "truncated GNU property item header".to_string(),
+            ));
+        }
+        let pr_type = endian.read_u32(desc, off).unwrap();
+        let pr_datasz = endian.read_u32(desc, off + 4).unwrap() as usize;
+        let data_start = off + 8;
+        let data_end = data_start.checked_add(pr_datasz).ok_or_else(|| {
+            BincompatError::CorruptSection("GNU property pr_datasz overflow".to_string())
+        })?;
+        if data_end > desc.len() {
+            return Err(BincompatError::CorruptSection(format!(
+                "GNU property item (type 0x{pr_type:x}, size {pr_datasz}) exceeds descriptor bounds ({})",
+                desc.len()
+            )));
+        }
+
+        if pr_datasz == 4 {
+            let val = endian.read_u32(desc, data_start).unwrap();
+            match pr_type {
+                GNU_PROPERTY_X86_FEATURE_1_AND => {
+                    if (val & GNU_PROPERTY_X86_FEATURE_1_IBT) != 0 {
+                        props.cet_ibt = true;
+                    }
+                    if (val & GNU_PROPERTY_X86_FEATURE_1_SHSTK) != 0 {
+                        props.cet_shstk = true;
+                    }
+                }
+                GNU_PROPERTY_X86_ISA_1_NEEDED => {
+                    props.x86_isa_needed = Some(props.x86_isa_needed.unwrap_or(0) | val);
+                }
+                GNU_PROPERTY_AARCH64_FEATURE_1_AND => {
+                    if (val & GNU_PROPERTY_AARCH64_FEATURE_1_BTI) != 0 {
+                        props.aarch64_bti = true;
+                    }
+                    if (val & GNU_PROPERTY_AARCH64_FEATURE_1_PAC) != 0 {
+                        props.aarch64_pac = true;
+                    }
+                }
+                _ => {}
+            }
+        }
+
+        let item_size = align_up_usize(
+            8usize.checked_add(pr_datasz).ok_or_else(|| {
+                BincompatError::CorruptSection("GNU property item size overflow".to_string())
+            })?,
+            8,
+        )
+        .ok_or_else(|| {
+            BincompatError::CorruptSection("GNU property alignment overflow".to_string())
+        })?;
+        let next_off = off.checked_add(item_size).ok_or_else(|| {
+            BincompatError::CorruptSection("GNU property offset overflow".to_string())
+        })?;
+        if next_off > desc.len() {
+            return Err(BincompatError::CorruptSection(format!(
+                "misaligned GNU property item end {next_off} exceeds descriptor size {}",
+                desc.len()
+            )));
+        }
+        off = next_off;
+    }
     Ok(())
 }
 

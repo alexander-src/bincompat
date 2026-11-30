@@ -648,3 +648,155 @@ fn cli_target_override_to_alpine_completions_relro_and_batch_all_symbols() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cli_gnu_property_flags_config_and_diff_end_to_end() {
+    let bin = env!("CARGO_BIN_EXE_bincompat");
+    let dir = std::env::temp_dir().join(format!("bincompat_e2e_gnu_prop_{}", std::process::id()));
+    let _ = fs::remove_dir_all(&dir);
+    fs::create_dir_all(&dir).unwrap();
+
+    let build_prop_elf = |e_machine: u16, props: &[(u32, u32)]| -> Vec<u8> {
+        let mut desc = Vec::new();
+        for (pr_type, bits) in props {
+            put_u32(&mut desc, *pr_type);
+            put_u32(&mut desc, 4);
+            put_u32(&mut desc, *bits);
+            put_u32(&mut desc, 0);
+        }
+        let has_note = !desc.is_empty();
+        let phnum = if has_note { 1u16 } else { 0u16 };
+        let mut elf = vec![0u8; 64 + usize::from(phnum) * 56];
+        let mut note_off = 0u64;
+        let mut note_len = 0u64;
+        if has_note {
+            note_off = elf.len() as u64;
+            put_u32(&mut elf, 4);
+            put_u32(&mut elf, u32::try_from(desc.len()).unwrap());
+            put_u32(&mut elf, 5);
+            elf.extend_from_slice(b"GNU\0");
+            elf.extend_from_slice(&desc);
+            note_len = elf.len() as u64 - note_off;
+        }
+        let mut ehdr = Vec::with_capacity(64);
+        ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+        ehdr.extend_from_slice(&[0u8; 8]);
+        put_u16(&mut ehdr, 3);
+        put_u16(&mut ehdr, e_machine);
+        put_u32(&mut ehdr, 1);
+        put_u64(&mut ehdr, 0x1000);
+        put_u64(&mut ehdr, if has_note { 64 } else { 0 });
+        put_u64(&mut ehdr, 0);
+        put_u32(&mut ehdr, 0);
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 56);
+        put_u16(&mut ehdr, phnum);
+        put_u16(&mut ehdr, 64);
+        put_u16(&mut ehdr, 0);
+        put_u16(&mut ehdr, 0);
+        elf[0..64].copy_from_slice(&ehdr);
+        if has_note {
+            let mut ph = Vec::with_capacity(56);
+            put_u32(&mut ph, 0x6474_e553);
+            put_u32(&mut ph, 4);
+            put_u64(&mut ph, note_off);
+            put_u64(&mut ph, note_off);
+            put_u64(&mut ph, note_off);
+            put_u64(&mut ph, note_len);
+            put_u64(&mut ph, note_len);
+            put_u64(&mut ph, 8);
+            elf[64..120].copy_from_slice(&ph);
+        }
+        elf
+    };
+
+    let x86_good = dir.join("x86_cet_v2.elf");
+    let x86_bad = dir.join("x86_nocet_v3.elf");
+    let arm_good = dir.join("arm_bti_pac.elf");
+    let arm_bad = dir.join("arm_plain.elf");
+    fs::write(
+        &x86_good,
+        build_prop_elf(62, &[(0xc000_0002, 0x3), (0xc000_8002, 0x3)]),
+    )
+    .unwrap();
+    fs::write(&x86_bad, build_prop_elf(62, &[(0xc000_8002, 0x7)])).unwrap();
+    fs::write(&arm_good, build_prop_elf(183, &[(0xc000_0000, 0x3)])).unwrap();
+    fs::write(&arm_bad, build_prop_elf(183, &[])).unwrap();
+
+    // 1. CLI --require-cet + --max-x86-isa (both space-separated and = syntax)
+    let ok = Command::new(bin)
+        .args(["check", "--require-cet", "--max-x86-isa", "v2"])
+        .arg(&x86_good)
+        .output()
+        .unwrap();
+    assert_eq!(ok.status.code(), Some(0));
+
+    let fail = Command::new(bin)
+        .args([
+            "check",
+            "--require-cet",
+            "--max-x86-isa=v2",
+            "--format=sarif",
+        ])
+        .arg(&x86_bad)
+        .output()
+        .unwrap();
+    assert_eq!(fail.status.code(), Some(1));
+    let fail_sarif = String::from_utf8(fail.stdout).unwrap();
+    assert!(fail_sarif.contains("\"ruleId\": \"BC013\""));
+    assert!(fail_sarif.contains("\"ruleId\": \"BC016\""));
+
+    // 2. CLI --require-bti and --require-pac on AArch64
+    let arm_ok = Command::new(bin)
+        .args(["check", "--require-bti", "--require-pac"])
+        .arg(&arm_good)
+        .output()
+        .unwrap();
+    assert_eq!(arm_ok.status.code(), Some(0));
+
+    let arm_fail = Command::new(bin)
+        .args(["check", "--require-bti", "--require-pac", "--format=github"])
+        .arg(&arm_bad)
+        .output()
+        .unwrap();
+    assert_eq!(arm_fail.status.code(), Some(1));
+    let arm_gh = String::from_utf8(arm_fail.stdout).unwrap();
+    assert!(arm_gh.contains("title=bincompat BC014"));
+    assert!(arm_gh.contains("title=bincompat BC015"));
+
+    // 3. TOML config with CLI override (--max-x86-isa=v3 overrides config max_x86_isa = "v2")
+    let cfg_path = dir.join("policy.toml");
+    fs::write(&cfg_path, "require_cet = false\nmax_x86_isa = \"v2\"\n").unwrap();
+    let cfg_fail = Command::new(bin)
+        .args(["check", "-c", cfg_path.to_str().unwrap()])
+        .arg(&x86_bad)
+        .output()
+        .unwrap();
+    assert_eq!(cfg_fail.status.code(), Some(1));
+
+    let cfg_override_pass = Command::new(bin)
+        .args([
+            "check",
+            "-c",
+            cfg_path.to_str().unwrap(),
+            "--max-x86-isa=v3",
+        ])
+        .arg(&x86_bad)
+        .output()
+        .unwrap();
+    assert_eq!(cfg_override_pass.status.code(), Some(0));
+
+    // 4. Diff detects CET loss (BC105) + ISA bump (BC107) end-to-end
+    let diff = Command::new(bin)
+        .args(["diff", "--format=sarif"])
+        .arg(&x86_good)
+        .arg(&x86_bad)
+        .output()
+        .unwrap();
+    assert_eq!(diff.status.code(), Some(1));
+    let diff_sarif = String::from_utf8(diff.stdout).unwrap();
+    assert!(diff_sarif.contains("\"ruleId\": \"BC105\""));
+    assert!(diff_sarif.contains("\"ruleId\": \"BC107\""));
+
+    let _ = fs::remove_dir_all(&dir);
+}

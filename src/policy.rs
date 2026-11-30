@@ -25,6 +25,10 @@ pub struct Policy {
     pub min_relro: Option<RelroStatus>,
     pub require_canary: bool,
     pub require_fortify: bool,
+    pub require_cet: bool,
+    pub require_bti: bool,
+    pub require_pac: bool,
+    pub max_x86_isa: Option<u8>,
     pub require_glibc_abi: bool,
     pub target_libc: Option<TargetLibc>,
 }
@@ -42,6 +46,10 @@ impl Policy {
             && self.min_relro.is_none()
             && !self.require_canary
             && !self.require_fortify
+            && !self.require_cet
+            && !self.require_bti
+            && !self.require_pac
+            && self.max_x86_isa.is_none()
             && !self.require_glibc_abi
             && self.target_libc.is_none()
     }
@@ -113,6 +121,19 @@ impl Policy {
             "full" => Ok(RelroStatus::Full),
             _ => Err(BincompatError::InvalidArgument(format!(
                 "expected 'partial' or 'full' for --require-relro, got '{spec}'"
+            ))),
+        }
+    }
+
+    /// Parses an x86-64 microarchitecture level (`v1`, `v2`, `v3`, or `v4`) for `--max-x86-isa`.
+    pub fn parse_x86_isa_level(spec: &str) -> Result<u8> {
+        match spec.trim().to_ascii_lowercase().as_str() {
+            "v1" | "x86-64-v1" => Ok(1),
+            "v2" | "x86-64-v2" => Ok(2),
+            "v3" | "x86-64-v3" => Ok(3),
+            "v4" | "x86-64-v4" => Ok(4),
+            _ => Err(BincompatError::InvalidArgument(format!(
+                "expected 'v1', 'v2', 'v3', or 'v4' for --max-x86-isa, got '{spec}'"
             ))),
         }
     }
@@ -284,6 +305,28 @@ impl Policy {
             violations.push(Violation::ForbiddenTextrel);
         }
 
+        if self.require_cet && analysis.machine == "x86-64" && !analysis.gnu_properties.has_cet() {
+            violations.push(Violation::MissingCet);
+        }
+
+        if self.require_bti && analysis.machine == "aarch64" && !analysis.gnu_properties.aarch64_bti
+        {
+            violations.push(Violation::MissingBti);
+        }
+
+        if self.require_pac && analysis.machine == "aarch64" && !analysis.gnu_properties.aarch64_pac
+        {
+            violations.push(Violation::MissingPac);
+        }
+
+        if let Some(max) = self.max_x86_isa {
+            if let Some(found) = analysis.gnu_properties.x86_isa_level() {
+                if found > max {
+                    violations.push(Violation::X86IsaNoteExceeded { found, max });
+                }
+            }
+        }
+
         PolicyEvaluation {
             passed: violations.is_empty(),
             violations,
@@ -356,6 +399,13 @@ pub enum Violation {
     },
     MissingFortify,
     ForbiddenTextrel,
+    MissingCet,
+    MissingBti,
+    MissingPac,
+    X86IsaNoteExceeded {
+        found: u8,
+        max: u8,
+    },
 }
 
 #[derive(Debug, Clone, PartialEq, Eq)]
@@ -391,6 +441,17 @@ mod tests {
         );
         assert!(Policy::parse_relro_level("none").is_err());
         assert!(Policy::parse_relro_level("strict").is_err());
+    }
+
+    #[test]
+    fn parses_x86_isa_levels() {
+        assert_eq!(Policy::parse_x86_isa_level("v1").unwrap(), 1);
+        assert_eq!(Policy::parse_x86_isa_level("V2").unwrap(), 2);
+        assert_eq!(Policy::parse_x86_isa_level("x86-64-v3").unwrap(), 3);
+        assert_eq!(Policy::parse_x86_isa_level("X86-64-V4").unwrap(), 4);
+        assert!(Policy::parse_x86_isa_level("v0").is_err());
+        assert!(Policy::parse_x86_isa_level("v5").is_err());
+        assert!(Policy::parse_x86_isa_level("avx2").is_err());
     }
 
     #[test]

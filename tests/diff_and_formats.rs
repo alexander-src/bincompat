@@ -2,8 +2,9 @@ use std::fs;
 use std::process::Command;
 
 use bincompat::{
-    analyze_bytes, diff_analyses, evaluate_distro_matrix, render_check, render_check_with_options,
-    render_diff, render_scan, DiffRegression, OutputFormat, Policy, Version, Violation,
+    analyze_bytes, diff_analyses, evaluate_distro_matrix, parse_policy_config, render_batch_scan,
+    render_check, render_check_with_options, render_diff, render_scan, BatchScanEntry,
+    DiffRegression, OutputFormat, Policy, Version, Violation,
 };
 
 struct StrTab {
@@ -3598,4 +3599,317 @@ fn alpine_musl_target_and_expanded_distro_targets_output() {
     assert_eq!(al2_fail.status.code(), Some(1));
 
     let _ = fs::remove_dir_all(&dir);
+}
+
+fn build_gnu_prop_elf(
+    e_machine: u16,
+    x86_feature_bits: Option<u32>,
+    x86_isa_bits: Option<u32>,
+    aarch64_feature_bits: Option<u32>,
+) -> Vec<u8> {
+    let mut desc = Vec::new();
+    if let Some(bits) = x86_feature_bits {
+        put_u32(&mut desc, 0xc000_0002);
+        put_u32(&mut desc, 4);
+        put_u32(&mut desc, bits);
+        put_u32(&mut desc, 0);
+    }
+    if let Some(bits) = x86_isa_bits {
+        put_u32(&mut desc, 0xc000_8002);
+        put_u32(&mut desc, 4);
+        put_u32(&mut desc, bits);
+        put_u32(&mut desc, 0);
+    }
+    if let Some(bits) = aarch64_feature_bits {
+        put_u32(&mut desc, 0xc000_0000);
+        put_u32(&mut desc, 4);
+        put_u32(&mut desc, bits);
+        put_u32(&mut desc, 0);
+    }
+
+    let has_note = !desc.is_empty();
+    let phnum = if has_note { 1u16 } else { 0u16 };
+    let mut elf = vec![0u8; 64 + usize::from(phnum) * 56];
+
+    let mut note_off = 0u64;
+    let mut note_len = 0u64;
+    if has_note {
+        note_off = elf.len() as u64;
+        put_u32(&mut elf, 4);
+        put_u32(&mut elf, u32::try_from(desc.len()).unwrap());
+        put_u32(&mut elf, 5); // NT_GNU_PROPERTY_TYPE_0
+        elf.extend_from_slice(b"GNU\0");
+        elf.extend_from_slice(&desc);
+        note_len = elf.len() as u64 - note_off;
+    }
+
+    let mut ehdr = Vec::with_capacity(64);
+    ehdr.extend_from_slice(&[0x7f, b'E', b'L', b'F', 2, 1, 1, 0]);
+    ehdr.extend_from_slice(&[0u8; 8]);
+    put_u16(&mut ehdr, 3); // ET_DYN
+    put_u16(&mut ehdr, e_machine);
+    put_u32(&mut ehdr, 1);
+    put_u64(&mut ehdr, 0x1000);
+    put_u64(&mut ehdr, if has_note { 64 } else { 0 });
+    put_u64(&mut ehdr, 0);
+    put_u32(&mut ehdr, 0);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 56);
+    put_u16(&mut ehdr, phnum);
+    put_u16(&mut ehdr, 64);
+    put_u16(&mut ehdr, 0);
+    put_u16(&mut ehdr, 0);
+    elf[0..64].copy_from_slice(&ehdr);
+
+    if has_note {
+        let mut ph = Vec::with_capacity(56);
+        put_u32(&mut ph, 0x6474_e553); // PT_GNU_PROPERTY
+        put_u32(&mut ph, 4);
+        put_u64(&mut ph, note_off);
+        put_u64(&mut ph, note_off);
+        put_u64(&mut ph, note_off);
+        put_u64(&mut ph, note_len);
+        put_u64(&mut ph, note_len);
+        put_u64(&mut ph, 8);
+        elf[64..120].copy_from_slice(&ph);
+    }
+
+    elf
+}
+
+#[test]
+fn gnu_properties_policy_config_diff_and_all_five_formats() {
+    let x86_cet_v2 = analyze_bytes(&build_gnu_prop_elf(62, Some(0x3), Some(0x3), None)).unwrap();
+    let x86_ibt_only_v4 =
+        analyze_bytes(&build_gnu_prop_elf(62, Some(0x1), Some(0xf), None)).unwrap();
+    let x86_none = analyze_bytes(&build_gnu_prop_elf(62, None, None, None)).unwrap();
+    let x86_v1 = analyze_bytes(&build_gnu_prop_elf(62, None, Some(0x1), None)).unwrap();
+    let x86_v3 = analyze_bytes(&build_gnu_prop_elf(62, None, Some(0x7), None)).unwrap();
+    let arm_bti_pac = analyze_bytes(&build_gnu_prop_elf(183, None, None, Some(0x3))).unwrap();
+    let arm_none = analyze_bytes(&build_gnu_prop_elf(183, None, None, None)).unwrap();
+
+    // 1. Policy evaluation: require_cet (x86-64 only), require_bti/pac (aarch64 only), max_x86_isa
+    let cfg = parse_policy_config(
+        "require_cet = true\nrequire_bti = true\nrequire_pac = true\nmax_x86_isa = \"v2\"\n",
+    )
+    .unwrap();
+    let mut policy = Policy::default();
+    cfg.apply_to_policy(&mut policy, true).unwrap();
+    assert!(!policy.is_empty());
+
+    // x86-64 with IBT+SHSTK and v2 passes (BTI/PAC ignored on x86-64)
+    assert!(policy.evaluate(&x86_cet_v2).passed);
+    // AArch64 with BTI+PAC passes (CET ignored on aarch64)
+    assert!(policy.evaluate(&arm_bti_pac).passed);
+
+    // x86-64 with IBT-only + v4 fails with MissingCet (BC013) and X86IsaNoteExceeded (BC016)
+    let x86_fail = policy.evaluate(&x86_ibt_only_v4);
+    assert!(!x86_fail.passed);
+    assert_eq!(
+        x86_fail.violations,
+        vec![
+            Violation::MissingCet,
+            Violation::X86IsaNoteExceeded { found: 4, max: 2 },
+        ]
+    );
+
+    // AArch64 without BTI/PAC fails with MissingBti (BC014) and MissingPac (BC015)
+    let arm_fail = policy.evaluate(&arm_none);
+    assert!(!arm_fail.passed);
+    assert_eq!(
+        arm_fail.violations,
+        vec![Violation::MissingBti, Violation::MissingPac]
+    );
+
+    // 2. Scan reports across all 5 formats (single and batch)
+    let scan_txt = render_scan(OutputFormat::Text, "x86_cet.elf", &x86_cet_v2);
+    assert!(scan_txt.contains("gnu-property  : CET=IBT+SHSTK, x86-64-v2"));
+    let scan_md = render_scan(OutputFormat::Markdown, "x86_cet.elf", &x86_cet_v2);
+    assert!(scan_md.contains("| GNU Property | `CET=IBT+SHSTK, x86-64-v2` |"));
+    let scan_json = render_scan(OutputFormat::Json, "x86_cet.elf", &x86_cet_v2);
+    assert_valid_json(&scan_json);
+    assert!(scan_json.contains("\"gnu_properties\": {\"cet_ibt\": true, \"cet_shstk\": true, \"aarch64_bti\": false, \"aarch64_pac\": false, \"x86_isa_needed\": 3, \"x86_isa_level\": 2}"));
+    let scan_sarif = render_scan(OutputFormat::Sarif, "x86_cet.elf", &x86_cet_v2);
+    assert_valid_json(&scan_sarif);
+    assert!(scan_sarif.contains("\"gnu_properties\": {\"cet_ibt\": true, \"cet_shstk\": true, \"aarch64_bti\": false, \"aarch64_pac\": false, \"x86_isa_needed\": 3, \"x86_isa_level\": 2}"));
+    let scan_gh = render_scan(OutputFormat::Github, "x86_cet.elf", &x86_cet_v2);
+    assert!(scan_gh.contains("gnu-property=CET=IBT+SHSTK, x86-64-v2"));
+
+    let batch_entries = vec![
+        BatchScanEntry {
+            path: "x86_cet.elf".to_string(),
+            analysis: x86_cet_v2.clone(),
+        },
+        BatchScanEntry {
+            path: "arm_bti_pac.elf".to_string(),
+            analysis: arm_bti_pac.clone(),
+        },
+    ];
+    let batch_txt = render_batch_scan(OutputFormat::Text, &batch_entries, 0);
+    assert!(batch_txt.contains("CET=IBT+SHSTK, x86-64-v2"));
+    assert!(batch_txt.contains("BTI=yes, PAC=yes"));
+    let batch_md = render_batch_scan(OutputFormat::Markdown, &batch_entries, 0);
+    assert!(batch_md.contains("CET=IBT+SHSTK, x86-64-v2"));
+    assert!(batch_md.contains("BTI=yes, PAC=yes"));
+    let batch_json = render_batch_scan(OutputFormat::Json, &batch_entries, 0);
+    assert_valid_json(&batch_json);
+    assert!(batch_json.contains("\"aarch64_bti\": true, \"aarch64_pac\": true"));
+    let batch_sarif = render_batch_scan(OutputFormat::Sarif, &batch_entries, 0);
+    assert_valid_json(&batch_sarif);
+    assert!(batch_sarif.contains("\"aarch64_bti\": true, \"aarch64_pac\": true"));
+    let batch_gh = render_batch_scan(OutputFormat::Github, &batch_entries, 0);
+    assert!(batch_gh.contains("gnu-property=BTI=yes, PAC=yes"));
+
+    // 3. Check reports for BC013..BC016 across all 5 formats
+    for (label, analysis, eval, expected_rules, expected_kinds) in [
+        (
+            "x86_bad.elf",
+            &x86_ibt_only_v4,
+            &x86_fail,
+            &[("BC013", 12usize), ("BC016", 15usize)][..],
+            &["missing_cet", "x86_isa_note_exceeded"][..],
+        ),
+        (
+            "arm_bad.elf",
+            &arm_none,
+            &arm_fail,
+            &[("BC014", 13usize), ("BC015", 14usize)][..],
+            &["missing_bti", "missing_pac"][..],
+        ),
+    ] {
+        let txt = render_check(OutputFormat::Text, label, analysis, &policy, eval);
+        assert!(txt.contains("Policy Status: FAIL"));
+        assert!(txt.contains("require-cet"));
+        assert!(txt.contains("max-x86-isa=v2"));
+
+        let md = render_check(OutputFormat::Markdown, label, analysis, &policy, eval);
+        let json = render_check(OutputFormat::Json, label, analysis, &policy, eval);
+        let sarif = render_check(OutputFormat::Sarif, label, analysis, &policy, eval);
+        let gh = render_check(OutputFormat::Github, label, analysis, &policy, eval);
+        assert_valid_json(&json);
+        assert_valid_json(&sarif);
+
+        for (rule_id, rule_idx) in expected_rules {
+            assert!(md.contains(&format!("`{rule_id}`")));
+            assert!(json.contains(&format!("\"rule_id\": \"{rule_id}\"")));
+            assert!(sarif.contains(&format!(
+                "\"ruleId\": \"{rule_id}\", \"ruleIndex\": {rule_idx}"
+            )));
+            assert!(gh.contains(&format!("title=bincompat {rule_id}")));
+        }
+        for kind in expected_kinds {
+            assert!(json.contains(&format!("\"kind\": \"{kind}\"")));
+        }
+    }
+
+    // 4. Diff regressions (BC105 CET/BTI/PAC + BC107 ISA bump) & improvements across all 5 formats
+    let reg_x86 = diff_analyses(&x86_cet_v2, &x86_ibt_only_v4);
+    assert!(!reg_x86.passed);
+    assert_eq!(
+        reg_x86.regressions,
+        vec![
+            DiffRegression::HardeningRegressed {
+                control: "cet-shstk".to_string(),
+                baseline: "present".to_string(),
+                candidate: "absent".to_string(),
+            },
+            DiffRegression::X86IsaNoteBumped {
+                before: Some(2),
+                after: 4,
+            },
+        ]
+    );
+
+    let imp_x86 = diff_analyses(&x86_ibt_only_v4, &x86_cet_v2);
+    assert!(imp_x86.passed);
+    assert_eq!(
+        imp_x86.improvements.hardening_improved,
+        vec![(
+            "cet-shstk".to_string(),
+            "absent".to_string(),
+            "present".to_string(),
+        )]
+    );
+    assert_eq!(
+        imp_x86.improvements.lowered_x86_isa_note,
+        Some((4, Some(2)))
+    );
+
+    // None -> v1 baseline is neutral; None -> v3 is BC107; v3 -> None is improvement
+    assert!(diff_analyses(&x86_none, &x86_v1).passed);
+    let none_to_v3 = diff_analyses(&x86_none, &x86_v3);
+    assert!(!none_to_v3.passed);
+    assert_eq!(
+        none_to_v3.regressions,
+        vec![DiffRegression::X86IsaNoteBumped {
+            before: None,
+            after: 3,
+        }]
+    );
+    let v3_to_none = diff_analyses(&x86_v3, &x86_none);
+    assert!(v3_to_none.passed);
+    assert_eq!(
+        v3_to_none.improvements.lowered_x86_isa_note,
+        Some((3, None))
+    );
+
+    // ARM64 BTI & PAC diff regressions and improvements
+    let reg_arm = diff_analyses(&arm_bti_pac, &arm_none);
+    assert!(!reg_arm.passed);
+    assert_eq!(
+        reg_arm.regressions,
+        vec![
+            DiffRegression::HardeningRegressed {
+                control: "aarch64-bti".to_string(),
+                baseline: "present".to_string(),
+                candidate: "absent".to_string(),
+            },
+            DiffRegression::HardeningRegressed {
+                control: "aarch64-pac".to_string(),
+                baseline: "present".to_string(),
+                candidate: "absent".to_string(),
+            },
+        ]
+    );
+    let imp_arm = diff_analyses(&arm_none, &arm_bti_pac);
+    assert!(imp_arm.passed);
+    assert_eq!(imp_arm.improvements.hardening_improved.len(), 2);
+
+    // Render diff regressions & improvements across all 5 formats
+    let diff_txt = render_diff(OutputFormat::Text, "base.elf", "cand.elf", &reg_x86);
+    assert!(diff_txt.contains("cet-shstk regressed (present -> absent)"));
+    assert!(diff_txt
+        .contains("[ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level increased (x86-64-v2 -> x86-64-v4)"));
+
+    let diff_md = render_diff(OutputFormat::Markdown, "base.elf", "cand.elf", &reg_x86);
+    assert!(diff_md.contains("`BC105`"));
+    assert!(diff_md.contains("`BC107`"));
+
+    let diff_json = render_diff(OutputFormat::Json, "base.elf", "cand.elf", &reg_x86);
+    assert_valid_json(&diff_json);
+    assert!(diff_json.contains("\"rule_id\": \"BC105\""));
+    assert!(diff_json.contains("\"rule_id\": \"BC107\""));
+    assert!(diff_json.contains("\"kind\": \"x86_isa_note_bumped\", \"before\": 2, \"after\": 4"));
+    assert!(diff_json.contains("\"lowered_x86_isa_note\": null"));
+
+    let diff_sarif = render_diff(OutputFormat::Sarif, "base.elf", "cand.elf", &reg_x86);
+    assert_valid_json(&diff_sarif);
+    assert!(diff_sarif.contains("\"id\": \"BC107\""));
+    assert!(diff_sarif.contains("\"ruleId\": \"BC105\", \"ruleIndex\": 4"));
+    assert!(diff_sarif.contains("\"ruleId\": \"BC107\", \"ruleIndex\": 6"));
+
+    let diff_gh = render_diff(OutputFormat::Github, "base.elf", "cand.elf", &reg_x86);
+    assert!(diff_gh.contains("title=bincompat BC105"));
+    assert!(diff_gh.contains("title=bincompat BC107"));
+
+    // Improvements rendering (Text, Markdown, JSON)
+    let imp_txt = render_diff(OutputFormat::Text, "cand.elf", "base.elf", &imp_x86);
+    assert!(imp_txt
+        .contains("[ISA] GNU_PROPERTY_X86_ISA_1_NEEDED level lowered (x86-64-v4 -> x86-64-v2)"));
+    let imp_md = render_diff(OutputFormat::Markdown, "cand.elf", "base.elf", &imp_x86);
+    assert!(imp_md
+        .contains("Lowered `GNU_PROPERTY_X86_ISA_1_NEEDED` level: `x86-64-v4` -> `x86-64-v2`"));
+    let imp_json = render_diff(OutputFormat::Json, "cand.elf", "base.elf", &imp_x86);
+    assert_valid_json(&imp_json);
+    assert!(imp_json.contains("\"lowered_x86_isa_note\": {\"baseline\": 4, \"candidate\": 2}"));
 }
