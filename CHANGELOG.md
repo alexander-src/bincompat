@@ -2,6 +2,19 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.6.0] - 2026-11-30
+
+### Exported Shared-Library ABI Auditing (`DT_VERDEF` and `bincompat exports`)
+- Added a zero-dependency, safe-Rust (`#![forbid(unsafe_code)]`) `.gnu.version_d` (`SHT_GNU_VERDEF` / `DT_VERDEF`) and exported dynamic symbol parser (`src/elf.rs`, `BincompatError::CorruptVerdef`) supporting both sectioned binaries and section-header-stripped `PT_DYNAMIC` (`DT_VERDEF`/`DT_VERDEFNUM`) libraries, with bounds checks, visited-offset cycle detection, and duplicate `vd_ndx` rejection (#24).
+- Extracts defined `STB_GLOBAL`, `STB_WEAK`, and `STB_GNU_UNIQUE` symbols (`STV_DEFAULT` and `STV_PROTECTED`), pairs them with `SHT_GNU_VERSYM` to distinguish default `@@VER` exports from hidden compatibility `@VER` symbols and unversioned `VER_NDX_GLOBAL` exports, and skips `STV_HIDDEN`, `STV_INTERNAL`, `VER_NDX_LOCAL`, and synthetic `SHN_ABS` version markers; verified 100% 1-to-1 parity against GNU `nm -D --defined-only` and `readelf --version-info` on system `libz.so.1`, `libm.so.6`, `libc.so.6`, and `libstdc++.so.6` (#24).
+- Added `bincompat exports <PATH...>` (`src/exports.rs`, `src/html.rs`) to inspect SONAMEs, `DT_VERDEF` parent inheritance chains, and exported symbols across single libraries and recursive directories (`-r`/`--recursive`, `--exclude`), with `--filter <GLOB>`, `--format text|json|html`, `--theme auto|dark|light`, and `-o`/`--out` (#24).
+- Extended `bincompat diff` (`src/diff.rs`, `src/report.rs`, `src/snapshot.rs`) to detect exported DSO ABI breaks automatically when both sides are shared libraries (or via `--check-exports`, skippable with `--ignore-exports`) and across saved `scan`/`exports` JSON snapshots, emitting `BC201` (removed exported symbol), `BC202` (removed or changed `DT_VERDEF` node or parent chain), and `BC203` (incompatible type, visibility, or `@@VER -> @VER` demotion) across all 6 formats while registering all 26 rules in `bincompat explain` and adding 1,600+ deterministic `DT_VERDEF` fuzz stress cases in `tests/fuzz_corpus.rs` (#24).
+
+### Transitive Policy Gating (`check --tree`), PowerShell Completions, and GitHub Action
+- Added transitive dependency-tree policy gating via `bincompat check --tree` (`src/tree.rs`, `src/report.rs`, `src/html.rs`, `src/main.rs`) with `-L` / `--search-path <DIR>` (also accepted on `tree`), `--sysroot <DIR>`, `--use-env`, `--no-default-paths`, `--max-depth <N>`, and `--fail-on-missing`, resolving and deduplicating every unique transitive `DT_NEEDED` shared library with cycle safety and full symbol attribution across all 6 output formats (`text`, `json`, `markdown`, `sarif`, `github`, `html`) (#25).
+- Added native PowerShell completions (`bincompat completions powershell`, aliases `pwsh`, `ps`, `ps1`) using `Register-ArgumentCompleter` covering all subcommands, dynamic distro targets, all 26 rule IDs, inline `--flag=value` values, and all flags, and updated `bash`, `zsh`, `fish`, and `bincompat man` (#25).
+- Added a security-hardened composite GitHub Action (`action.yml`) with zero `${{ ... }}` interpolation inside any `run:` block (all inputs passed solely via `env:`), downloading and SHA-256-verifying release archives against `SHA256SUMS.txt` on Linux, macOS, and Windows, running `check`/`scan`/`diff`/`tree`/`exports`, and exporting `exit-code`, `status`, `sarif-file`, `html-file`, `json-file`, and `binary-path`, verified by static and live end-to-end tests in `tests/check_tree_and_action.rs` (#25).
+
 ## [0.5.0] - 2026-11-30
 
 ### Performance and Memory Optimization

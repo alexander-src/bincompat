@@ -12,7 +12,7 @@ A binary built on a newer Linux distro can fail to start on older LTS servers be
 
 ## Usage
 
-Build from source (`cargo build --release`, ~5s offline, ~600 KB stripped) or download a prebuilt archive (with `bincompat.1` manpage) from [Releases](https://github.com/alexander-src/bincompat/releases):
+Build from source (`cargo build --release`, offline, ~1.7 MB stripped) or download a prebuilt archive (with `bincompat.1` manpage) from [Releases](https://github.com/alexander-src/bincompat/releases):
 
 ```bash
 # Inspect DT_NEEDED, RPATH/RUNPATH, hardening flags, GNU properties, symbol versions, and distro compatibility
@@ -64,7 +64,7 @@ bincompat tree ./rootfs/usr/bin/app --sysroot=./rootfs --format=html -o deps.htm
 bincompat exports ./build/libfoo.so.1 --filter='foo_*' --format=html --theme=dark -o exports.html
 bincompat diff ./releases/v1/libfoo.so.1 ./build/libfoo.so.1
 
-# Explain any rule code (BC001..BC016, BC101..BC107, BC201..BC203) with compiler/linker fix flags
+# Explain any of the 26 rule codes (BC001..BC016, BC101..BC107, BC201..BC203) with compiler/linker fix flags
 bincompat explain BC002
 bincompat explain --list
 
@@ -89,7 +89,7 @@ bincompat man -o /usr/local/share/man/man1/bincompat.1
 Use the root composite `action.yml` to download a SHA-256-verified release binary, run `check`, `scan`, `diff`, `tree`, or `exports`, emit workflow annotations, and write optional SARIF, HTML, or JSON reports:
 
 ```yaml
-- uses: alexander-src/bincompat@v0.5.0
+- uses: alexander-src/bincompat@v0.6.0
   with:
     command: check
     paths: ./dist/app
