@@ -2,6 +2,7 @@ use std::fmt::Write;
 
 use crate::distro::supported_target_ids;
 use crate::error::{BincompatError, Result};
+use crate::explain::all_rule_ids;
 
 /// Shell targeted by `bincompat completions <shell>`.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -32,9 +33,10 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "scan check diff targets completions man help";
-const FORMAT_VALUES: &str = "text json markdown sarif github";
-const TARGETS_FORMAT_VALUES: &str = "text json markdown github";
+const SUBCOMMANDS: &str = "scan check diff explain targets completions man help";
+const FORMAT_VALUES: &str = "text json markdown sarif github html";
+const TARGETS_FORMAT_VALUES: &str = "text json markdown github html";
+const EXPLAIN_FORMAT_VALUES: &str = "text json";
 const RELRO_VALUES: &str = "partial full";
 const X86_ISA_VALUES: &str = "v1 v2 v3 v4";
 const SHELL_VALUES: &str = "bash zsh fish";
@@ -51,6 +53,7 @@ const CHECK_FLAGS: &str = "\
 const DIFF_FLAGS: &str = "\
 -r --recursive --exclude --ignore-needed --ignore-rpath --ignore-interp --ignore-hardening \
 --format -o --out -q --quiet -h --help";
+const EXPLAIN_FLAGS: &str = "--list --format -o --out -h --help";
 const TARGETS_FLAGS: &str = "--format -o --out -h --help";
 const COMPLETIONS_FLAGS: &str = "-o --out -h --help";
 const MAN_FLAGS: &str = "-o --out -h --help";
@@ -58,14 +61,15 @@ const MAN_FLAGS: &str = "-o --out -h --help";
 /// Generates a shell completion script for `bincompat`.
 pub fn render_completions(shell: Shell) -> String {
     let target_ids = supported_target_ids().join(" ");
+    let rule_ids = all_rule_ids().join(" ");
     match shell {
-        Shell::Bash => render_bash(&target_ids),
-        Shell::Zsh => render_zsh(&target_ids),
-        Shell::Fish => render_fish(&target_ids),
+        Shell::Bash => render_bash(&target_ids, &rule_ids),
+        Shell::Zsh => render_zsh(&target_ids, &rule_ids),
+        Shell::Fish => render_fish(&target_ids, &rule_ids),
     }
 }
 
-fn render_bash(target_ids: &str) -> String {
+fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# bash completion for bincompat");
     let _ = writeln!(out, "_bincompat() {{");
@@ -92,6 +96,14 @@ fn render_bash(target_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                COMPREPLY=( $(compgen -W \"{TARGETS_FORMAT_VALUES}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(
+        out,
+        "            elif [[ \"$subcmd\" == \"explain\" ]]; then"
+    );
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{EXPLAIN_FORMAT_VALUES}\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            else");
     let _ = writeln!(
@@ -168,6 +180,19 @@ fn render_bash(target_ids: &str) -> String {
     );
     let _ = writeln!(out, "            fi");
     let _ = writeln!(out, "            ;;");
+    let _ = writeln!(out, "        explain)");
+    let _ = writeln!(out, "            if [[ \"$cur\" == -* ]]; then");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{EXPLAIN_FLAGS}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            else");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{rule_ids}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            fi");
+    let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "        targets)");
     let _ = writeln!(
         out,
@@ -196,7 +221,7 @@ fn render_bash(target_ids: &str) -> String {
     let _ = writeln!(out, "        help)");
     let _ = writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"scan check diff targets completions man\" -- \"$cur\") )"
+        "            COMPREPLY=( $(compgen -W \"scan check diff explain targets completions man\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "    esac");
@@ -205,7 +230,7 @@ fn render_bash(target_ids: &str) -> String {
     out
 }
 
-fn render_zsh(target_ids: &str) -> String {
+fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#compdef bincompat");
     let _ = writeln!(out);
@@ -222,7 +247,11 @@ fn render_zsh(target_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "        'diff:Compare baseline and candidate ELF64 binaries for regressions'"
+        "        'diff:Compare baseline and candidate ELF64 binaries, directories, or JSON snapshots'"
+    );
+    let _ = writeln!(
+        out,
+        "        'explain:Explain a policy check or diff rule ID (BC001..BC016, BC101..BC107)'"
     );
     let _ = writeln!(
         out,
@@ -455,6 +484,26 @@ fn render_zsh(target_ids: &str) -> String {
     let _ = writeln!(out, "                        '1:baseline:_files' \\");
     let _ = writeln!(out, "                        '2:candidate:_files'");
     let _ = writeln!(out, "                    ;;");
+    let _ = writeln!(out, "                explain)");
+    let _ = writeln!(out, "                    _arguments \\");
+    let _ = writeln!(
+        out,
+        "                        '--list[List all 23 check and diff rules]' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--format=[Output format]:format:({EXPLAIN_FORMAT_VALUES})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-o --out)'{{-o,--out}}'[Write output to FILE]:file:_files' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-h --help)'{{-h,--help}}'[Show help]' \\"
+    );
+    let _ = writeln!(out, "                        '1:rule:({rule_ids})'");
+    let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "                targets)");
     let _ = writeln!(out, "                    _arguments \\");
     let _ = writeln!(
@@ -496,7 +545,7 @@ fn render_zsh(target_ids: &str) -> String {
     let _ = writeln!(out, "                help)");
     let _ = writeln!(
         out,
-        "                    _arguments '1:subcommand:(scan check diff targets completions man)'"
+        "                    _arguments '1:subcommand:(scan check diff explain targets completions man)'"
     );
     let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "            esac");
@@ -508,7 +557,7 @@ fn render_zsh(target_ids: &str) -> String {
     out
 }
 
-fn render_fish(target_ids: &str) -> String {
+fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# fish completion for bincompat");
     let _ = writeln!(
@@ -529,7 +578,11 @@ fn render_fish(target_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_use_subcommand' -a diff -d 'Compare baseline and candidate binaries'"
+        "complete -c bincompat -n '__fish_use_subcommand' -a diff -d 'Compare binaries, directories, or JSON snapshots'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_use_subcommand' -a explain -d 'Explain a rule ID (BC001..BC016, BC101..BC107)'"
     );
     let _ = writeln!(
         out,
@@ -747,6 +800,30 @@ fn render_fish(target_ids: &str) -> String {
     let _ = writeln!(out);
 
     // targets
+    // explain
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from explain' -l list -d 'List all check and diff rules'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from explain' -l format -r -a '{EXPLAIN_FORMAT_VALUES}' -d 'Output format'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from explain' -s o -l out -r -F -d 'Write output to FILE'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from explain' -s h -l help -d 'Show help'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from explain' -f -a '{rule_ids}' -d 'Rule ID'"
+    );
+    let _ = writeln!(out);
+
+    // targets
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_seen_subcommand_from targets' -l format -r -a '{TARGETS_FORMAT_VALUES}' -d 'Output format'"
@@ -784,7 +861,7 @@ fn render_fish(target_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check diff targets completions man' -d 'Subcommand'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check diff explain targets completions man' -d 'Subcommand'"
     );
     out
 }
@@ -811,6 +888,7 @@ mod tests {
             "scan",
             "check",
             "diff",
+            "explain",
             "targets",
             "completions",
             "man",
@@ -872,10 +950,16 @@ mod tests {
                     "{shell:?} completion missing flag {needle}"
                 );
             }
-            for fmt in ["text", "json", "markdown", "sarif", "github"] {
+            for fmt in ["text", "json", "markdown", "sarif", "github", "html"] {
                 assert!(
                     script.contains(fmt),
                     "{shell:?} completion missing format value {fmt}"
+                );
+            }
+            for rule_id in ["BC001", "BC016", "BC101", "BC107"] {
+                assert!(
+                    script.contains(rule_id),
+                    "{shell:?} completion missing rule ID {rule_id}"
                 );
             }
             for relro in ["partial", "full"] {

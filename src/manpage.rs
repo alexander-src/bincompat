@@ -41,6 +41,12 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B bincompat");
     let _ = writeln!(
         out,
+        ".B explain\n\\fIRULE_ID\\fR | \\fB\\-\\-list\\fR [\\fB\\-\\-format\\fR \\fItext|json\\fR] [\\fB\\-o\\fR \\fIFILE\\fR]"
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
         ".B targets\n[\\fB\\-\\-format\\fR \\fIFMT\\fR] [\\fB\\-o\\fR \\fIFILE\\fR]"
     );
     let _ = writeln!(out, ".br");
@@ -118,7 +124,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\"");
     let _ = writeln!(
         out,
-        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (or \\fBmd\\fR), \\fBsarif\\fR, or \\fBgithub\\fR."
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (or \\fBmd\\fR), \\fBsarif\\fR, \\fBgithub\\fR, or \\fBhtml\\fR (self-contained dark/light zero-JS HTML report)."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-o \", \" \\-\\-out \" \" \\fIFILE\\fR");
@@ -296,10 +302,12 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".SS diff");
     let _ = writeln!(
         out,
-        "Compare baseline and candidate ELF64 binaries or directory trees for regressions \
-        and improvements. When both paths are directories, ELF64 files are paired by normalized \
-        relative path; exit 1 is returned if any matched binary has regressions, while added \
-        and removed binaries are listed as inventory changes."
+        "Compare baseline and candidate ELF64 binaries, directory trees, or saved \
+        \\fBbincompat scan \\-\\-format json\\fR snapshots for regressions and improvements. \
+        Either side may be a live ELF64 binary, directory, or JSON snapshot (single-binary or \
+        batch). When both sides are directories or batch snapshots, ELF64 files are paired by \
+        normalized relative path; exit 1 is returned if any matched binary has regressions, while \
+        added and removed binaries are listed as inventory changes."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-r \", \" \\-\\-recursive");
@@ -341,11 +349,19 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
     let _ = writeln!(out, "Select output format and optional output file.");
 
+    let _ = writeln!(out, ".SS explain");
+    let _ = writeln!(
+        out,
+        "Print the ELF surface, portability/security impact, and gcc/clang/rustc/ld remediation \
+        flags for any check or diff rule ID (\\fBBC001\\fR..=\\fBBC016\\fR, \\fBBC101\\fR..=\\fBBC107\\fR, \
+        case-insensitive), or pass \\fB\\-\\-list\\fR to show all 23 rules in \\fBtext\\fR or \\fBjson\\fR format."
+    );
+
     let _ = writeln!(out, ".SS targets");
     let _ = writeln!(
         out,
         "List built-in Linux distribution compatibility baselines in \\fBtext\\fR, \\fBjson\\fR, \
-        \\fBmarkdown\\fR, or \\fBgithub\\fR format."
+        \\fBmarkdown\\fR, \\fBgithub\\fR, or \\fBhtml\\fR format."
     );
 
     let _ = writeln!(out, ".SS completions");
@@ -502,6 +518,12 @@ pub fn render_manpage() -> String {
     );
     let _ = writeln!(
         out,
+        "bincompat diff baseline.json ./build/app \\-\\-format=html \\-o diff-report.html"
+    );
+    let _ = writeln!(out, "bincompat explain BC002");
+    let _ = writeln!(out, "bincompat explain \\-\\-list \\-\\-format=json");
+    let _ = writeln!(
+        out,
         "bincompat man \\-o /usr/local/share/man/man1/bincompat.1"
     );
     let _ = writeln!(out, ".EE");
@@ -554,7 +576,15 @@ mod tests {
             assert!(first.contains(section), "manpage missing {section}");
         }
 
-        for sub in ["scan", "check", "diff", "targets", "completions", "man"] {
+        for sub in [
+            "scan",
+            "check",
+            "diff",
+            "explain",
+            "targets",
+            "completions",
+            "man",
+        ] {
             assert!(
                 first.contains(&format!(".SS {sub}")),
                 "manpage missing subcommand section .SS {sub}"

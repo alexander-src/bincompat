@@ -7,8 +7,11 @@ use crate::elf::{
     analyze_file, try_analyze_elf64_file, AnalyzeOptions, AttributedSymbol, BinaryAnalysis,
 };
 use crate::error::{BincompatError, Result};
+use crate::snapshot::SnapshotEntry;
 use crate::version::{Version, VersionTag};
-use crate::walk::{collect_candidate_files, is_elf64_file, CandidatePath, DiscoverOptions};
+use crate::walk::{
+    collect_candidate_files, glob_matches, is_elf64_file, CandidatePath, DiscoverOptions,
+};
 
 const DIFF_PARALLEL_THRESHOLD: usize = 16;
 
@@ -696,6 +699,427 @@ pub fn diff_directories(
         baseline_excluded: base_excluded,
         candidate_excluded: cand_excluded,
     })
+}
+
+/// Diffs a saved batch JSON snapshot (as baseline) against a live candidate directory.
+#[allow(clippy::too_many_arguments)]
+pub fn diff_snapshot_and_directory(
+    baseline_label: &str,
+    baseline_entries: &[SnapshotEntry],
+    baseline_skipped: usize,
+    baseline_excluded: usize,
+    candidate_dir: &Path,
+    discover_options: DiscoverOptions,
+    diff_options: DiffOptions,
+) -> Result<BatchDiffReport> {
+    let cand_candidates =
+        collect_candidate_files(&[candidate_dir.to_path_buf()], &discover_options)?;
+    let cand_excluded = cand_candidates.excluded;
+    let cand_map = index_candidates_by_relative_path(candidate_dir, cand_candidates.files);
+    let cand_keys: BTreeSet<String> = cand_map.keys().cloned().collect();
+
+    let (base_map, extra_base_excluded) = index_snapshot_entries(
+        baseline_entries,
+        Some(&cand_keys),
+        &discover_options.excludes,
+    );
+    let total_base_excluded = baseline_excluded + extra_base_excluded;
+
+    let mut all_rel: BTreeSet<&str> = BTreeSet::new();
+    all_rel.extend(base_map.keys().map(String::as_str));
+    all_rel.extend(cand_map.keys().map(String::as_str));
+
+    let mut entries = Vec::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut cand_skipped = 0usize;
+
+    for rel in all_rel {
+        match (base_map.get(rel), cand_map.get(rel)) {
+            (Some(base_entry), Some(cand_path)) => {
+                let no_syms = AnalyzeOptions {
+                    include_attributed_symbols: false,
+                };
+                match try_analyze_elf64_file(cand_path, no_syms)? {
+                    Some(mut cand_analysis) => {
+                        if candidate_needs_symbol_attribution(&base_entry.analysis, &cand_analysis)
+                        {
+                            cand_analysis = analyze_file(cand_path)?;
+                        }
+                        let diff = diff_analyses_with_options(
+                            &base_entry.analysis,
+                            &cand_analysis,
+                            diff_options,
+                        );
+                        entries.push(BatchDiffEntry {
+                            relative_path: rel.to_string(),
+                            baseline_path: base_entry.path.clone(),
+                            candidate_path: cand_path.display().to_string(),
+                            diff,
+                        });
+                    }
+                    None => {
+                        cand_skipped += 1;
+                        removed.push(rel.to_string());
+                    }
+                }
+            }
+            (Some(_), None) => removed.push(rel.to_string()),
+            (None, Some(cand_path)) => {
+                if is_elf64_file(cand_path)? {
+                    added.push(rel.to_string());
+                } else {
+                    cand_skipped += 1;
+                }
+            }
+            (None, None) => {}
+        }
+    }
+
+    if entries.is_empty() && added.is_empty() && removed.is_empty() {
+        return Err(BincompatError::InvalidArgument(format!(
+            "no ELF64 binaries found in '{baseline_label}' or '{}'",
+            candidate_dir.display()
+        )));
+    }
+
+    let passed = entries.iter().all(|e| e.diff.passed);
+    Ok(BatchDiffReport {
+        baseline_root: baseline_label.to_string(),
+        candidate_root: candidate_dir.display().to_string(),
+        passed,
+        entries,
+        added,
+        removed,
+        baseline_skipped_non_elf: baseline_skipped,
+        candidate_skipped_non_elf: cand_skipped,
+        baseline_excluded: total_base_excluded,
+        candidate_excluded: cand_excluded,
+    })
+}
+
+/// Diffs a live baseline directory against a saved batch JSON snapshot (as candidate).
+#[allow(clippy::too_many_arguments)]
+pub fn diff_directory_and_snapshot(
+    baseline_dir: &Path,
+    candidate_label: &str,
+    candidate_entries: &[SnapshotEntry],
+    candidate_skipped: usize,
+    candidate_excluded: usize,
+    discover_options: DiscoverOptions,
+    diff_options: DiffOptions,
+) -> Result<BatchDiffReport> {
+    let base_candidates =
+        collect_candidate_files(&[baseline_dir.to_path_buf()], &discover_options)?;
+    let base_excluded = base_candidates.excluded;
+    let base_map = index_candidates_by_relative_path(baseline_dir, base_candidates.files);
+    let base_keys: BTreeSet<String> = base_map.keys().cloned().collect();
+
+    let (cand_map, extra_cand_excluded) = index_snapshot_entries(
+        candidate_entries,
+        Some(&base_keys),
+        &discover_options.excludes,
+    );
+    let total_cand_excluded = candidate_excluded + extra_cand_excluded;
+
+    let mut all_rel: BTreeSet<&str> = BTreeSet::new();
+    all_rel.extend(base_map.keys().map(String::as_str));
+    all_rel.extend(cand_map.keys().map(String::as_str));
+
+    let mut entries = Vec::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+    let mut base_skipped = 0usize;
+
+    for rel in all_rel {
+        match (base_map.get(rel), cand_map.get(rel)) {
+            (Some(base_path), Some(cand_entry)) => {
+                let no_syms = AnalyzeOptions {
+                    include_attributed_symbols: false,
+                };
+                match try_analyze_elf64_file(base_path, no_syms)? {
+                    Some(base_analysis) => {
+                        let diff = diff_analyses_with_options(
+                            &base_analysis,
+                            &cand_entry.analysis,
+                            diff_options,
+                        );
+                        entries.push(BatchDiffEntry {
+                            relative_path: rel.to_string(),
+                            baseline_path: base_path.display().to_string(),
+                            candidate_path: cand_entry.path.clone(),
+                            diff,
+                        });
+                    }
+                    None => {
+                        base_skipped += 1;
+                        added.push(rel.to_string());
+                    }
+                }
+            }
+            (Some(base_path), None) => {
+                if is_elf64_file(base_path)? {
+                    removed.push(rel.to_string());
+                } else {
+                    base_skipped += 1;
+                }
+            }
+            (None, Some(_)) => added.push(rel.to_string()),
+            (None, None) => {}
+        }
+    }
+
+    if entries.is_empty() && added.is_empty() && removed.is_empty() {
+        return Err(BincompatError::InvalidArgument(format!(
+            "no ELF64 binaries found in '{}' or '{candidate_label}'",
+            baseline_dir.display()
+        )));
+    }
+
+    let passed = entries.iter().all(|e| e.diff.passed);
+    Ok(BatchDiffReport {
+        baseline_root: baseline_dir.display().to_string(),
+        candidate_root: candidate_label.to_string(),
+        passed,
+        entries,
+        added,
+        removed,
+        baseline_skipped_non_elf: base_skipped,
+        candidate_skipped_non_elf: candidate_skipped,
+        baseline_excluded: base_excluded,
+        candidate_excluded: total_cand_excluded,
+    })
+}
+
+/// Diffs two saved batch JSON snapshots against each other.
+#[allow(clippy::too_many_arguments)]
+pub fn diff_snapshots(
+    baseline_label: &str,
+    baseline_entries: &[SnapshotEntry],
+    baseline_skipped: usize,
+    baseline_excluded: usize,
+    candidate_label: &str,
+    candidate_entries: &[SnapshotEntry],
+    candidate_skipped: usize,
+    candidate_excluded: usize,
+    excludes: &[String],
+    diff_options: DiffOptions,
+) -> Result<BatchDiffReport> {
+    let ((base_map, extra_base_excl), (cand_map, extra_cand_excl)) =
+        index_snapshot_pair(baseline_entries, candidate_entries, excludes);
+
+    let mut all_rel: BTreeSet<&str> = BTreeSet::new();
+    all_rel.extend(base_map.keys().map(String::as_str));
+    all_rel.extend(cand_map.keys().map(String::as_str));
+
+    let mut entries = Vec::new();
+    let mut added = Vec::new();
+    let mut removed = Vec::new();
+
+    for rel in all_rel {
+        match (base_map.get(rel), cand_map.get(rel)) {
+            (Some(base_entry), Some(cand_entry)) => {
+                let diff = diff_analyses_with_options(
+                    &base_entry.analysis,
+                    &cand_entry.analysis,
+                    diff_options,
+                );
+                entries.push(BatchDiffEntry {
+                    relative_path: rel.to_string(),
+                    baseline_path: base_entry.path.clone(),
+                    candidate_path: cand_entry.path.clone(),
+                    diff,
+                });
+            }
+            (Some(_), None) => removed.push(rel.to_string()),
+            (None, Some(_)) => added.push(rel.to_string()),
+            (None, None) => {}
+        }
+    }
+
+    if entries.is_empty() && added.is_empty() && removed.is_empty() {
+        return Err(BincompatError::InvalidArgument(format!(
+            "no ELF64 binaries found in '{baseline_label}' or '{candidate_label}'"
+        )));
+    }
+
+    let passed = entries.iter().all(|e| e.diff.passed);
+    Ok(BatchDiffReport {
+        baseline_root: baseline_label.to_string(),
+        candidate_root: candidate_label.to_string(),
+        passed,
+        entries,
+        added,
+        removed,
+        baseline_skipped_non_elf: baseline_skipped,
+        candidate_skipped_non_elf: candidate_skipped,
+        baseline_excluded: baseline_excluded + extra_base_excl,
+        candidate_excluded: candidate_excluded + extra_cand_excl,
+    })
+}
+
+fn normalize_snapshot_path_parts(raw: &str) -> (Vec<String>, String) {
+    let norm = raw.replace('\\', "/");
+    let mut trimmed = norm.as_str();
+    while let Some(rest) = trimmed.strip_prefix("./") {
+        trimmed = rest;
+    }
+    let parts: Vec<String> = trimmed
+        .split('/')
+        .filter(|s| !s.is_empty() && *s != ".")
+        .map(str::to_string)
+        .collect();
+    if let Some((last, dirs)) = parts.split_last() {
+        (dirs.to_vec(), last.clone())
+    } else {
+        (Vec::new(), raw.to_string())
+    }
+}
+
+struct SplitSnapshotEntry<'a> {
+    dirs: Vec<String>,
+    file: String,
+    entry: &'a SnapshotEntry,
+}
+
+type IndexedSnapshots<'a> = (BTreeMap<String, &'a SnapshotEntry>, usize);
+
+fn split_snapshot_entries<'a>(
+    entries: &'a [SnapshotEntry],
+) -> (Vec<SplitSnapshotEntry<'a>>, usize) {
+    if entries.is_empty() {
+        return (Vec::new(), 0);
+    }
+    let split: Vec<SplitSnapshotEntry<'a>> = entries
+        .iter()
+        .map(|entry| {
+            let (dirs, file) = normalize_snapshot_path_parts(&entry.path);
+            SplitSnapshotEntry { dirs, file, entry }
+        })
+        .collect();
+
+    let mut common_len = split[0].dirs.len();
+    for item in split.iter().skip(1) {
+        let mut matched = 0usize;
+        while matched < common_len
+            && matched < item.dirs.len()
+            && split[0].dirs[matched] == item.dirs[matched]
+        {
+            matched += 1;
+        }
+        common_len = matched;
+    }
+    (split, common_len)
+}
+
+fn build_snapshot_key(dirs: &[String], file: &str, strip_len: usize) -> String {
+    let rem = &dirs[strip_len.min(dirs.len())..];
+    if rem.is_empty() {
+        file.to_string()
+    } else {
+        let mut out = rem.join("/");
+        out.push('/');
+        out.push_str(file);
+        out
+    }
+}
+
+fn materialize_snapshot_map<'a>(
+    split: Vec<SplitSnapshotEntry<'a>>,
+    strip_len: usize,
+    excludes: &[String],
+) -> IndexedSnapshots<'a> {
+    let mut map = BTreeMap::new();
+    let mut excluded_count = 0usize;
+    for item in split {
+        let key = build_snapshot_key(&item.dirs, &item.file, strip_len);
+        if excludes.iter().any(|pat| glob_matches(pat, &key)) {
+            excluded_count += 1;
+            continue;
+        }
+        map.insert(key, item.entry);
+    }
+    (map, excluded_count)
+}
+
+fn index_snapshot_entries<'a>(
+    entries: &'a [SnapshotEntry],
+    reference_keys: Option<&BTreeSet<String>>,
+    excludes: &[String],
+) -> IndexedSnapshots<'a> {
+    if entries.is_empty() {
+        return (BTreeMap::new(), 0);
+    }
+    let (split, common_len) = split_snapshot_entries(entries);
+    let chosen_strip = if let Some(ref_keys) = reference_keys {
+        let mut best_strip = common_len;
+        let mut best_overlap = 0usize;
+        for strip_len in (0..=common_len).rev() {
+            let overlap = split
+                .iter()
+                .filter(|item| {
+                    ref_keys.contains(&build_snapshot_key(&item.dirs, &item.file, strip_len))
+                })
+                .count();
+            if overlap > best_overlap {
+                best_overlap = overlap;
+                best_strip = strip_len;
+            }
+        }
+        best_strip
+    } else {
+        common_len
+    };
+    materialize_snapshot_map(split, chosen_strip, excludes)
+}
+
+fn index_snapshot_pair<'a>(
+    baseline_entries: &'a [SnapshotEntry],
+    candidate_entries: &'a [SnapshotEntry],
+    excludes: &[String],
+) -> (IndexedSnapshots<'a>, IndexedSnapshots<'a>) {
+    if baseline_entries.is_empty() || candidate_entries.is_empty() {
+        return (
+            index_snapshot_entries(baseline_entries, None, excludes),
+            index_snapshot_entries(candidate_entries, None, excludes),
+        );
+    }
+    let (base_split, base_common) = split_snapshot_entries(baseline_entries);
+    let (cand_split, cand_common) = split_snapshot_entries(candidate_entries);
+
+    let mut best_b = base_common;
+    let mut best_c = cand_common;
+    let mut best_overlap = 0usize;
+    let mut best_strip_sum = 0usize;
+
+    for b_strip in (0..=base_common).rev() {
+        let base_keys: BTreeSet<String> = base_split
+            .iter()
+            .map(|item| build_snapshot_key(&item.dirs, &item.file, b_strip))
+            .collect();
+        for c_strip in (0..=cand_common).rev() {
+            let overlap = cand_split
+                .iter()
+                .filter(|item| {
+                    base_keys.contains(&build_snapshot_key(&item.dirs, &item.file, c_strip))
+                })
+                .count();
+            let strip_sum = b_strip + c_strip;
+            if overlap > best_overlap
+                || (overlap == best_overlap && overlap > 0 && strip_sum > best_strip_sum)
+            {
+                best_overlap = overlap;
+                best_strip_sum = strip_sum;
+                best_b = b_strip;
+                best_c = c_strip;
+            }
+        }
+    }
+
+    (
+        materialize_snapshot_map(base_split, best_b, excludes),
+        materialize_snapshot_map(cand_split, best_c, excludes),
+    )
 }
 
 fn candidate_needs_symbol_attribution(base: &BinaryAnalysis, cand: &BinaryAnalysis) -> bool {

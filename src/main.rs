@@ -10,12 +10,14 @@ use std::thread;
 
 use bincompat::{
     analyze_file, analyze_file_with_options, collect_candidate_files, diff_analyses_with_options,
-    diff_directories, discover_targets, load_policy_config, render_batch_diff,
-    render_check_with_options, render_completions, render_diff, render_manpage,
-    render_scan_with_options, render_targets, try_analyze_elf64_file,
-    write_batch_check_with_report_options, write_batch_scan_with_report_options, AnalyzeOptions,
-    BatchCheckEntry, BatchReportOptions, BatchScanEntry, BincompatError, CandidatePath,
-    DiffOptions, DiscoverOptions, OutputFormat, Policy, RelroStatus, Result, Shell, Version,
+    diff_directories, diff_directory_and_snapshot, diff_snapshot_and_directory, diff_snapshots,
+    discover_targets, is_json_snapshot_file, load_policy_config, load_scan_snapshot, lookup_rule,
+    render_batch_diff, render_check_with_options, render_completions, render_diff,
+    render_explain_list, render_explain_rule, render_manpage, render_scan_with_options,
+    render_targets, try_analyze_elf64_file, write_batch_check_with_report_options,
+    write_batch_scan_with_report_options, AnalyzeOptions, BatchCheckEntry, BatchReportOptions,
+    BatchScanEntry, BinaryAnalysis, BincompatError, CandidatePath, DiffOptions, DiscoverOptions,
+    OutputFormat, Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry, Version,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -30,13 +32,14 @@ USAGE:
   bincompat scan <path>... [options] [-- <path>...]
   bincompat check <path>... [options] [-- <path>...]
   bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
-  bincompat targets [--format text|json|markdown|github] [--out <FILE>]
+  bincompat explain <RULE_ID|--list> [--format text|json] [--out <FILE>]
+  bincompat targets [--format text|json|markdown|github|html] [--out <FILE>]
   bincompat completions <bash|zsh|fish> [--out <FILE>]
   bincompat man [--out <FILE>]
   bincompat --help | --version
 
 GLOBAL OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, html
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show help (global or per-subcommand)
   --                           Treat all remaining arguments as positional paths
@@ -105,7 +108,7 @@ OPTIONS:
   -r, --recursive              Descend recursively into subdirectories (default scans top-level
                                entries in directories; never follows symlinked directories)
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html
   -o, --out <FILE>             Write report to FILE instead of stdout
   --all-symbols                Show all versioned and fortified symbols without truncation
   -h, --help                   Show this help message
@@ -152,7 +155,7 @@ OPTIONS:
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --fail-fast                  Stop batch policy check after the first failing binary
   --all-symbols                Show all versioned and fortified symbols without truncation
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when policy check passes (exit 0)
   -h, --help                   Show this help message
@@ -177,15 +180,33 @@ OPTIONS:
   --ignore-rpath               Ignore DT_RPATH and DT_RUNPATH changes (BC104)
   --ignore-interp              Ignore PT_INTERP dynamic linker changes (BC106)
   --ignore-hardening           Ignore hardening and GNU property ISA regressions (BC105/BC107)
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when diff finds no regressions (exit 0)
   -h, --help                   Show this help message
   --                           End of options (allows paths starting with '-')
 
 All value-taking long options accept both `--flag value` and `--flag=value`.
-When both arguments are directories, ELF64 binaries are paired by relative path; exit code 1 is
-returned if any matched binary has regressions, while added and removed binaries are listed in the report.
+Either side may be a live ELF64 binary, a directory, or a saved `bincompat scan --format json`
+snapshot file (single-binary or batch). When both sides are directories or batch snapshots,
+ELF64 binaries are paired by relative path; exit code 1 is returned if any matched binary has
+regressions, while added and removed binaries are listed in the report.
+";
+
+const EXPLAIN_USAGE: &str = "\
+bincompat explain - Explain a policy check or diff rule ID (BC001..BC016, BC101..BC107)
+
+USAGE:
+  bincompat explain <RULE_ID> [--format text|json] [--out <FILE>]
+  bincompat explain --list [--format text|json] [--out <FILE>]
+
+OPTIONS:
+  --list                       List all 23 check and diff rules with summaries
+  --format <FMT>               Output format: text (default) or json
+  -o, --out <FILE>             Write output to FILE instead of stdout
+  -h, --help                   Show this help message
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
 ";
 
 const TARGETS_USAGE: &str = "\
@@ -195,7 +216,7 @@ USAGE:
   bincompat targets [options]
 
 OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, github
+  --format <FMT>               Output format: text (default), json, markdown, github, html
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -234,6 +255,7 @@ enum HelpTopic {
     Scan,
     Check,
     Diff,
+    Explain,
     Targets,
     Completions,
     Man,
@@ -246,6 +268,7 @@ impl HelpTopic {
             Self::Scan => SCAN_USAGE,
             Self::Check => CHECK_USAGE,
             Self::Diff => DIFF_USAGE,
+            Self::Explain => EXPLAIN_USAGE,
             Self::Targets => TARGETS_USAGE,
             Self::Completions => COMPLETIONS_USAGE,
             Self::Man => MAN_USAGE,
@@ -257,6 +280,12 @@ impl HelpTopic {
 enum Command {
     Help(HelpTopic),
     Version,
+    Explain {
+        rule_id: Option<String>,
+        list: bool,
+        format: OutputFormat,
+        out: Option<PathBuf>,
+    },
     Targets {
         format: OutputFormat,
         out: Option<PathBuf>,
@@ -489,6 +518,26 @@ fn run(args: &[String]) -> Result<u8> {
             println!("bincompat {VERSION_STR}");
             Ok(0)
         }
+        Command::Explain {
+            rule_id,
+            list,
+            format,
+            out,
+        } => {
+            let rendered = if list {
+                render_explain_list(format)?
+            } else {
+                let raw_id = rule_id.as_deref().unwrap_or("");
+                let doc = lookup_rule(raw_id).ok_or_else(|| {
+                    BincompatError::InvalidArgument(format!(
+                        "unknown rule ID '{raw_id}' (expected BC001..BC016 or BC101..BC107; run `bincompat explain --list`)"
+                    ))
+                })?;
+                render_explain_rule(format, doc)?
+            };
+            emit_output(&rendered, out.as_deref())?;
+            Ok(0)
+        }
         Command::Targets { format, out } => {
             let rendered = render_targets(format);
             emit_output(&rendered, out.as_deref())?;
@@ -688,57 +737,196 @@ fn run(args: &[String]) -> Result<u8> {
             excludes,
             options,
         } => {
-            let base_meta = fs::metadata(&baseline).map_err(|source| BincompatError::Io {
-                path: baseline.clone(),
-                source,
-            })?;
-            let cand_meta = fs::metadata(&candidate).map_err(|source| BincompatError::Io {
-                path: candidate.clone(),
-                source,
-            })?;
-            let base_is_dir = base_meta.is_dir();
-            let cand_is_dir = cand_meta.is_dir();
-            if base_is_dir != cand_is_dir {
-                return Err(BincompatError::InvalidArgument(
-                    "cannot diff a directory against a single file (pass two files or two directories)"
-                        .to_string(),
-                ));
-            }
-            if base_is_dir && cand_is_dir {
-                let report = diff_directories(
-                    &baseline,
-                    &candidate,
-                    DiscoverOptions {
-                        recursive,
-                        excludes,
-                    },
-                    options,
-                )?;
-                if !(quiet && report.passed && out.is_none()) {
-                    let rendered = render_batch_diff(format, &report);
-                    emit_output(&rendered, out.as_deref())?;
+            let base_input = classify_diff_input(&baseline)?;
+            let cand_input = classify_diff_input(&candidate)?;
+            let discover_opts = DiscoverOptions {
+                recursive,
+                excludes: excludes.clone(),
+            };
+            match (base_input, cand_input) {
+                (DiffInput::Dir(b_dir), DiffInput::Dir(c_dir)) => {
+                    let report = diff_directories(&b_dir, &c_dir, discover_opts, options)?;
+                    if !(quiet && report.passed && out.is_none()) {
+                        let rendered = render_batch_diff(format, &report);
+                        emit_output(&rendered, out.as_deref())?;
+                    }
+                    Ok(if report.passed { 0 } else { 1 })
                 }
-                return Ok(if report.passed { 0 } else { 1 });
+                (
+                    DiffInput::BatchSnapshot {
+                        label,
+                        entries,
+                        skipped_non_elf,
+                        excluded,
+                    },
+                    DiffInput::Dir(c_dir),
+                ) => {
+                    let report = diff_snapshot_and_directory(
+                        &label,
+                        &entries,
+                        skipped_non_elf,
+                        excluded,
+                        &c_dir,
+                        discover_opts,
+                        options,
+                    )?;
+                    if !(quiet && report.passed && out.is_none()) {
+                        let rendered = render_batch_diff(format, &report);
+                        emit_output(&rendered, out.as_deref())?;
+                    }
+                    Ok(if report.passed { 0 } else { 1 })
+                }
+                (
+                    DiffInput::Dir(b_dir),
+                    DiffInput::BatchSnapshot {
+                        label,
+                        entries,
+                        skipped_non_elf,
+                        excluded,
+                    },
+                ) => {
+                    let report = diff_directory_and_snapshot(
+                        &b_dir,
+                        &label,
+                        &entries,
+                        skipped_non_elf,
+                        excluded,
+                        discover_opts,
+                        options,
+                    )?;
+                    if !(quiet && report.passed && out.is_none()) {
+                        let rendered = render_batch_diff(format, &report);
+                        emit_output(&rendered, out.as_deref())?;
+                    }
+                    Ok(if report.passed { 0 } else { 1 })
+                }
+                (
+                    DiffInput::BatchSnapshot {
+                        label: b_label,
+                        entries: b_entries,
+                        skipped_non_elf: b_skipped,
+                        excluded: b_excluded,
+                    },
+                    DiffInput::BatchSnapshot {
+                        label: c_label,
+                        entries: c_entries,
+                        skipped_non_elf: c_skipped,
+                        excluded: c_excluded,
+                    },
+                ) => {
+                    let report = diff_snapshots(
+                        &b_label,
+                        &b_entries,
+                        b_skipped,
+                        b_excluded,
+                        &c_label,
+                        &c_entries,
+                        c_skipped,
+                        c_excluded,
+                        &excludes,
+                        options,
+                    )?;
+                    if !(quiet && report.passed && out.is_none()) {
+                        let rendered = render_batch_diff(format, &report);
+                        emit_output(&rendered, out.as_deref())?;
+                    }
+                    Ok(if report.passed { 0 } else { 1 })
+                }
+                (DiffInput::Dir(_), DiffInput::SingleElf(_) | DiffInput::SingleSnapshot { .. })
+                | (DiffInput::SingleElf(_) | DiffInput::SingleSnapshot { .. }, DiffInput::Dir(_)) => {
+                    Err(BincompatError::InvalidArgument(
+                        "cannot diff a directory against a single file (pass two files/single snapshots or two directories/batch snapshots)"
+                            .to_string(),
+                    ))
+                }
+                (
+                    DiffInput::BatchSnapshot { .. },
+                    DiffInput::SingleElf(_) | DiffInput::SingleSnapshot { .. },
+                )
+                | (
+                    DiffInput::SingleElf(_) | DiffInput::SingleSnapshot { .. },
+                    DiffInput::BatchSnapshot { .. },
+                ) => Err(BincompatError::InvalidArgument(
+                    "cannot diff a batch JSON snapshot against a single binary (pass a directory or batch snapshot for both sides)"
+                        .to_string(),
+                )),
+                (base_single, cand_single) => {
+                    let (base_label, base_analysis) = match base_single {
+                        DiffInput::SingleElf(path) => {
+                            let analysis = analyze_file(&path)?;
+                            (path.display().to_string(), analysis)
+                        }
+                        DiffInput::SingleSnapshot { label, analysis } => (label, *analysis),
+                        _ => unreachable!(),
+                    };
+                    let (cand_label, cand_analysis) = match cand_single {
+                        DiffInput::SingleElf(path) => {
+                            let analysis = analyze_file(&path)?;
+                            (path.display().to_string(), analysis)
+                        }
+                        DiffInput::SingleSnapshot { label, analysis } => (label, *analysis),
+                        _ => unreachable!(),
+                    };
+                    let diff = diff_analyses_with_options(&base_analysis, &cand_analysis, options);
+                    if !(quiet && diff.passed && out.is_none()) {
+                        let rendered = render_diff(format, &base_label, &cand_label, &diff);
+                        emit_output(&rendered, out.as_deref())?;
+                    }
+                    Ok(if diff.passed { 0 } else { 1 })
+                }
             }
-
-            let base_analysis = analyze_file(&baseline)?;
-            let cand_analysis = analyze_file(&candidate)?;
-            let diff = diff_analyses_with_options(&base_analysis, &cand_analysis, options);
-            if !(quiet && diff.passed && out.is_none()) {
-                let base_label = baseline.display().to_string();
-                let cand_label = candidate.display().to_string();
-                let rendered = render_diff(format, &base_label, &cand_label, &diff);
-                emit_output(&rendered, out.as_deref())?;
-            }
-            Ok(if diff.passed { 0 } else { 1 })
         }
     }
+}
+
+enum DiffInput {
+    Dir(PathBuf),
+    SingleElf(PathBuf),
+    SingleSnapshot {
+        label: String,
+        analysis: Box<BinaryAnalysis>,
+    },
+    BatchSnapshot {
+        label: String,
+        entries: Vec<SnapshotEntry>,
+        skipped_non_elf: usize,
+        excluded: usize,
+    },
+}
+
+fn classify_diff_input(path: &Path) -> Result<DiffInput> {
+    let meta = fs::metadata(path).map_err(|source| BincompatError::Io {
+        path: path.to_path_buf(),
+        source,
+    })?;
+    if meta.is_dir() {
+        return Ok(DiffInput::Dir(path.to_path_buf()));
+    }
+    if is_json_snapshot_file(path)? {
+        let label = path.display().to_string();
+        return match load_scan_snapshot(path)? {
+            ScanSnapshot::Single { analysis, .. } => {
+                Ok(DiffInput::SingleSnapshot { label, analysis })
+            }
+            ScanSnapshot::Batch {
+                entries,
+                skipped_non_elf,
+                excluded,
+            } => Ok(DiffInput::BatchSnapshot {
+                label,
+                entries,
+                skipped_non_elf,
+                excluded,
+            }),
+        };
+    }
+    Ok(DiffInput::SingleElf(path.to_path_buf()))
 }
 
 fn parse_args(args: &[String]) -> Result<Command> {
     if args.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "missing subcommand (expected 'scan', 'check', 'diff', 'targets', 'completions', or 'man'; run --help for usage)"
+            "missing subcommand (expected 'scan', 'check', 'diff', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
                 .to_string(),
         ));
     }
@@ -747,6 +935,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "-h" | "--help" => Ok(Command::Help(HelpTopic::Global)),
         "help" => parse_help_args(&args[1..]),
         "-V" | "--version" => Ok(Command::Version),
+        "explain" => parse_explain_args(&args[1..]),
         "targets" => parse_targets_args(&args[1..]),
         "completions" => parse_completions_args(&args[1..]),
         "man" => parse_man_args(&args[1..]),
@@ -754,7 +943,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "check" => parse_check_args(&args[1..]),
         "diff" => parse_diff_args(&args[1..]),
         other => Err(BincompatError::InvalidArgument(format!(
-            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'targets', 'completions', or 'man')"
+            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'explain', 'targets', 'completions', or 'man')"
         ))),
     }
 }
@@ -767,16 +956,107 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         "scan" => HelpTopic::Scan,
         "check" => HelpTopic::Check,
         "diff" => HelpTopic::Diff,
+        "explain" => HelpTopic::Explain,
         "targets" => HelpTopic::Targets,
         "completions" => HelpTopic::Completions,
         "man" => HelpTopic::Man,
         other => {
             return Err(BincompatError::InvalidArgument(format!(
-                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'targets', 'completions', or 'man')"
+                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'explain', 'targets', 'completions', or 'man')"
             )));
         }
     };
     Ok(Command::Help(topic))
+}
+
+fn parse_explain_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Explain));
+    }
+
+    let mut rule_id: Option<String> = None;
+    let mut list = false;
+    let mut format = OutputFormat::Text;
+    let mut out: Option<PathBuf> = None;
+    let mut after_sentinel = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            if rule_id.is_some() {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unexpected extra positional argument '{arg}' for explain"
+                )));
+            }
+            rule_id = Some(arg.to_string());
+            idx += 1;
+            continue;
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Explain));
+            }
+            "--list" => {
+                reject_inline_value(flag, inline)?;
+                list = true;
+            }
+            "--format" => {
+                let raw = take_value(args, &mut idx, "--format", inline)?;
+                format = OutputFormat::parse(raw)?;
+                if !matches!(format, OutputFormat::Text | OutputFormat::Json) {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "explain does not support --format {raw} (expected text or json)"
+                    )));
+                }
+            }
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
+                out = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unknown option '{arg}'"
+                )));
+            }
+            positional => {
+                if rule_id.is_some() {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "unexpected extra positional argument '{positional}' for explain"
+                    )));
+                }
+                rule_id = Some(positional.to_string());
+            }
+        }
+        idx += 1;
+    }
+
+    if list && rule_id.is_some() {
+        return Err(BincompatError::InvalidArgument(
+            "cannot pass both --list and a RULE_ID to explain".to_string(),
+        ));
+    }
+    if !list && rule_id.is_none() {
+        return Err(BincompatError::InvalidArgument(
+            "usage: bincompat explain <RULE_ID|--list> [--format text|json] [--out <FILE>]"
+                .to_string(),
+        ));
+    }
+
+    Ok(Command::Explain {
+        rule_id,
+        list,
+        format,
+        out,
+    })
 }
 
 fn has_help_flag_before_sentinel(args: &[String]) -> bool {
@@ -869,7 +1149,7 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
                 format = OutputFormat::parse(raw)?;
                 if format == OutputFormat::Sarif {
                     return Err(BincompatError::InvalidArgument(
-                        "targets does not support --format sarif (expected text, json, markdown, or github)"
+                        "targets does not support --format sarif (expected text, json, markdown, github, or html)"
                             .to_string(),
                     ));
                 }
@@ -1075,7 +1355,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
 
     if paths.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat scan <path>... [-r|--recursive] [--exclude <GLOB>] [--format text|json|markdown|sarif|github] [--out <FILE>] [--all-symbols]"
+            "usage: bincompat scan <path>... [-r|--recursive] [--exclude <GLOB>] [--format text|json|markdown|sarif|github|html] [--out <FILE>] [--all-symbols]"
                 .to_string(),
         ));
     }
@@ -1191,7 +1471,7 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
 
     let (Some(baseline), Some(candidate)) = (baseline, candidate) else {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat diff <baseline> <candidate> [-r|--recursive] [--exclude <GLOB>] [--ignore-needed] [--ignore-rpath] [--ignore-interp] [--ignore-hardening] [--format text|json|markdown|sarif|github] [--out <FILE>] [--quiet]"
+            "usage: bincompat diff <baseline> <candidate> [-r|--recursive] [--exclude <GLOB>] [--ignore-needed] [--ignore-rpath] [--ignore-interp] [--ignore-hardening] [--format text|json|markdown|sarif|github|html] [--out <FILE>] [--quiet]"
                 .to_string(),
         ));
     };
@@ -1585,6 +1865,56 @@ mod tests {
             Command::Help(HelpTopic::Man)
         );
         assert_eq!(
+            parse_args(&strs(&["help", "explain"])).unwrap(),
+            Command::Help(HelpTopic::Explain)
+        );
+        assert_eq!(
+            parse_args(&strs(&["explain", "BC001"])).unwrap(),
+            Command::Explain {
+                rule_id: Some("BC001".to_string()),
+                list: false,
+                format: OutputFormat::Text,
+                out: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&[
+                "explain",
+                "--list",
+                "--format=json",
+                "--out=rules.json"
+            ]))
+            .unwrap(),
+            Command::Explain {
+                rule_id: None,
+                list: true,
+                format: OutputFormat::Json,
+                out: Some(PathBuf::from("rules.json")),
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["explain", "--help"])).unwrap(),
+            Command::Help(HelpTopic::Explain)
+        );
+        assert_eq!(
+            parse_args(&strs(&["targets", "--format=html"])).unwrap(),
+            Command::Targets {
+                format: OutputFormat::Html,
+                out: None,
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["scan", "--format=html", "app"])).unwrap(),
+            Command::Scan {
+                paths: vec![PathBuf::from("app")],
+                format: OutputFormat::Html,
+                out: None,
+                all_symbols: false,
+                recursive: false,
+                excludes: Vec::new(),
+            }
+        );
+        assert_eq!(
             parse_args(&strs(&["man"])).unwrap(),
             Command::Man { out: None }
         );
@@ -1876,6 +2206,13 @@ mod tests {
             &["completions", "powershell"],
             &["completions", "bash", "extra"],
             &["completions", "--unknown", "bash"],
+            &["explain"],
+            &["explain", "--list", "BC001"],
+            &["explain", "BC001", "BC002"],
+            &["explain", "--list=true"],
+            &["explain", "--format=html", "BC001"],
+            &["explain", "--out=", "--list"],
+            &["explain", "--unknown", "BC001"],
         ];
 
         for case in invalid_cases {

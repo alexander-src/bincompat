@@ -7,6 +7,10 @@ use crate::diff::{BatchDiffReport, BinaryDiff, DiffImprovements, DiffRegression}
 use crate::distro::{evaluate_distro_matrix, DistroCompatibility, DISTRO_BASELINES};
 use crate::elf::{AttributedSymbol, BinaryAnalysis, Endianness, GnuProperties, RelroStatus};
 use crate::error::{BincompatError, Result};
+use crate::html::{
+    render_batch_check_html, render_batch_diff_html, render_batch_scan_html, render_check_html,
+    render_diff_html, render_scan_html, render_targets_html,
+};
 use crate::policy::{Policy, PolicyEvaluation, Violation};
 
 const SAMPLE_SYMBOL_LIMIT: usize = 6;
@@ -23,6 +27,7 @@ pub enum OutputFormat {
     Markdown,
     Sarif,
     Github,
+    Html,
 }
 
 impl OutputFormat {
@@ -33,8 +38,9 @@ impl OutputFormat {
             "markdown" | "md" => Ok(Self::Markdown),
             "sarif" => Ok(Self::Sarif),
             "github" => Ok(Self::Github),
+            "html" => Ok(Self::Html),
             _ => Err(BincompatError::InvalidArgument(format!(
-                "unknown --format '{spec}' (expected text, json, markdown, sarif, or github)"
+                "unknown --format '{spec}' (expected text, json, markdown, sarif, github, or html)"
             ))),
         }
     }
@@ -88,6 +94,7 @@ pub fn render_scan_with_options(
         }
         OutputFormat::Sarif => render_scan_sarif(path_label, analysis),
         OutputFormat::Github => render_scan_github(path_label, analysis),
+        OutputFormat::Html => render_scan_html(path_label, analysis, symbol_limit),
     }
 }
 
@@ -128,6 +135,7 @@ pub fn render_check_with_options(
         }
         OutputFormat::Sarif => render_check_sarif_with_limit(path_label, eval, symbol_limit),
         OutputFormat::Github => render_check_github_with_limit(path_label, eval, symbol_limit),
+        OutputFormat::Html => render_check_html(path_label, analysis, policy, eval, symbol_limit),
     }
 }
 
@@ -144,10 +152,11 @@ pub fn render_diff(
         OutputFormat::Markdown => render_diff_markdown(baseline_label, candidate_label, diff),
         OutputFormat::Sarif => render_diff_sarif(baseline_label, candidate_label, diff),
         OutputFormat::Github => render_diff_github(baseline_label, candidate_label, diff),
+        OutputFormat::Html => render_diff_html(baseline_label, candidate_label, diff),
     }
 }
 
-/// Renders directory-to-directory `bincompat diff` output across all 5 formats.
+/// Renders directory-to-directory `bincompat diff` output across all formats.
 pub fn render_batch_diff(format: OutputFormat, report: &BatchDiffReport) -> String {
     match format {
         OutputFormat::Text => render_batch_diff_text(report),
@@ -155,6 +164,7 @@ pub fn render_batch_diff(format: OutputFormat, report: &BatchDiffReport) -> Stri
         OutputFormat::Markdown => render_batch_diff_markdown(report),
         OutputFormat::Sarif => render_batch_diff_sarif(report),
         OutputFormat::Github => render_batch_diff_github(report),
+        OutputFormat::Html => render_batch_diff_html(report),
     }
 }
 
@@ -211,6 +221,12 @@ pub fn render_batch_scan_with_report_options(
             render_batch_scan_sarif(entries, options.skipped_non_elf, options.excluded)
         }
         OutputFormat::Github => render_batch_scan_github(entries),
+        OutputFormat::Html => render_batch_scan_html(
+            entries,
+            options.skipped_non_elf,
+            options.excluded,
+            options.all_symbols,
+        ),
     }
 }
 
@@ -341,6 +357,13 @@ pub fn render_batch_check_with_report_options(
             options.excluded,
             symbol_limit,
         ),
+        OutputFormat::Html => render_batch_check_html(
+            entries,
+            policy,
+            options.skipped_non_elf,
+            options.excluded,
+            symbol_limit,
+        ),
     }
 }
 
@@ -455,6 +478,7 @@ pub fn render_targets(format: OutputFormat) -> String {
                 github_escape_data(&summary)
             )
         }
+        OutputFormat::Html => render_targets_html(),
     }
 }
 
@@ -949,7 +973,7 @@ fn write_diff_improvements_text(out: &mut String, indent: &str, imp: &DiffImprov
     }
 }
 
-fn diff_improvement_count(imp: &DiffImprovements) -> usize {
+pub(crate) fn diff_improvement_count(imp: &DiffImprovements) -> usize {
     imp.removed_needed.len()
         + imp.lowered_versions.len()
         + imp.removed_abi_tags.len()
@@ -3862,7 +3886,7 @@ fn push_sarif_tool(out: &mut String, indent: usize, rules: &[SarifRule]) {
     let _ = writeln!(out, "{pad}}},");
 }
 
-fn violation_summary_with_limit(
+pub(crate) fn violation_summary_with_limit(
     violation: &Violation,
     symbol_limit: usize,
 ) -> (&'static str, String) {
@@ -3968,7 +3992,7 @@ fn violation_summary_with_limit(
     }
 }
 
-fn regression_summary(reg: &DiffRegression) -> (&'static str, String) {
+pub(crate) fn regression_summary(reg: &DiffRegression) -> (&'static str, String) {
     match reg {
         DiffRegression::AddedNeeded { library } => {
             ("BC101", format!("added DT_NEEDED library: {library}"))
@@ -4032,7 +4056,7 @@ fn regression_summary(reg: &DiffRegression) -> (&'static str, String) {
     }
 }
 
-fn policy_rule_labels(policy: &Policy) -> Vec<String> {
+pub(crate) fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     let mut rules = Vec::new();
     for (family, max_ver) in &policy.max_versions {
         rules.push(format!("{family}<={max_ver}"));
@@ -4091,7 +4115,7 @@ fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     rules
 }
 
-fn gnu_properties_label(props: &GnuProperties) -> Option<String> {
+pub(crate) fn gnu_properties_label(props: &GnuProperties) -> Option<String> {
     if props.is_empty() {
         return None;
     }
@@ -4118,14 +4142,14 @@ fn gnu_properties_label(props: &GnuProperties) -> Option<String> {
     Some(parts.join(", "))
 }
 
-fn endian_label(e: Endianness) -> &'static str {
+pub(crate) fn endian_label(e: Endianness) -> &'static str {
     match e {
         Endianness::Little => "LE",
         Endianness::Big => "BE",
     }
 }
 
-fn canary_label(present: bool) -> &'static str {
+pub(crate) fn canary_label(present: bool) -> &'static str {
     if present {
         "present"
     } else {
@@ -4156,7 +4180,7 @@ fn format_symbol_entry(sym: &AttributedSymbol, tag: &str) -> String {
     }
 }
 
-fn format_symbol_preview(symbols: &[AttributedSymbol], limit: usize) -> String {
+pub(crate) fn format_symbol_preview(symbols: &[AttributedSymbol], limit: usize) -> String {
     if symbols.is_empty() {
         return "(tag-only)".to_string();
     }
@@ -4453,6 +4477,8 @@ mod tests {
         assert_eq!(OutputFormat::parse("sarif").unwrap(), OutputFormat::Sarif);
         assert_eq!(OutputFormat::parse("github").unwrap(), OutputFormat::Github);
         assert_eq!(OutputFormat::parse("GITHUB").unwrap(), OutputFormat::Github);
+        assert_eq!(OutputFormat::parse("html").unwrap(), OutputFormat::Html);
+        assert_eq!(OutputFormat::parse("HTML").unwrap(), OutputFormat::Html);
         assert!(OutputFormat::parse("yaml").is_err());
     }
 
