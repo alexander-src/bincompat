@@ -9,9 +9,9 @@ use bincompat::{
     analyze_file, diff_analyses_with_options, diff_directories, discover_targets,
     load_policy_config, render_batch_check_with_report_options, render_batch_diff,
     render_batch_scan_with_report_options, render_check_with_options, render_completions,
-    render_diff, render_scan_with_options, render_targets, BatchCheckEntry, BatchReportOptions,
-    BatchScanEntry, BincompatError, DiffOptions, DiscoverOptions, OutputFormat, Policy,
-    RelroStatus, Result, Shell, Version,
+    render_diff, render_manpage, render_scan_with_options, render_targets, BatchCheckEntry,
+    BatchReportOptions, BatchScanEntry, BincompatError, DiffOptions, DiscoverOptions, OutputFormat,
+    Policy, RelroStatus, Result, Shell, Version,
 };
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -25,6 +25,7 @@ USAGE:
   bincompat diff <baseline> <candidate> [options] [-- <baseline> <candidate>]
   bincompat targets [--format text|json|markdown|github] [--out <FILE>]
   bincompat completions <bash|zsh|fish> [--out <FILE>]
+  bincompat man [--out <FILE>]
   bincompat --help | --version
 
 GLOBAL OPTIONS:
@@ -207,6 +208,19 @@ OPTIONS:
 All value-taking long options accept both `--flag value` and `--flag=value`.
 ";
 
+const MAN_USAGE: &str = "\
+bincompat man - Generate the Unix man(1) roff manual page for bincompat
+
+USAGE:
+  bincompat man [options]
+
+OPTIONS:
+  -o, --out <FILE>             Write roff manpage to FILE instead of stdout
+  -h, --help                   Show this help message
+
+All value-taking long options accept both `--flag value` and `--flag=value`.
+";
+
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
 enum HelpTopic {
     Global,
@@ -215,6 +229,7 @@ enum HelpTopic {
     Diff,
     Targets,
     Completions,
+    Man,
 }
 
 impl HelpTopic {
@@ -226,6 +241,7 @@ impl HelpTopic {
             Self::Diff => DIFF_USAGE,
             Self::Targets => TARGETS_USAGE,
             Self::Completions => COMPLETIONS_USAGE,
+            Self::Man => MAN_USAGE,
         }
     }
 }
@@ -240,6 +256,9 @@ enum Command {
     },
     Completions {
         shell: Shell,
+        out: Option<PathBuf>,
+    },
+    Man {
         out: Option<PathBuf>,
     },
     Scan {
@@ -338,6 +357,11 @@ fn run(args: &[String]) -> Result<u8> {
         }
         Command::Completions { shell, out } => {
             let rendered = render_completions(shell);
+            emit_output(&rendered, out.as_deref())?;
+            Ok(0)
+        }
+        Command::Man { out } => {
+            let rendered = render_manpage();
             emit_output(&rendered, out.as_deref())?;
             Ok(0)
         }
@@ -529,7 +553,7 @@ fn run(args: &[String]) -> Result<u8> {
 fn parse_args(args: &[String]) -> Result<Command> {
     if args.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "missing subcommand (expected 'scan', 'check', 'diff', 'targets', or 'completions'; run --help for usage)"
+            "missing subcommand (expected 'scan', 'check', 'diff', 'targets', 'completions', or 'man'; run --help for usage)"
                 .to_string(),
         ));
     }
@@ -540,11 +564,12 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "-V" | "--version" => Ok(Command::Version),
         "targets" => parse_targets_args(&args[1..]),
         "completions" => parse_completions_args(&args[1..]),
+        "man" => parse_man_args(&args[1..]),
         "scan" => parse_scan_args(&args[1..]),
         "check" => parse_check_args(&args[1..]),
         "diff" => parse_diff_args(&args[1..]),
         other => Err(BincompatError::InvalidArgument(format!(
-            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'targets', or 'completions')"
+            "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'targets', 'completions', or 'man')"
         ))),
     }
 }
@@ -559,9 +584,10 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         "diff" => HelpTopic::Diff,
         "targets" => HelpTopic::Targets,
         "completions" => HelpTopic::Completions,
+        "man" => HelpTopic::Man,
         other => {
             return Err(BincompatError::InvalidArgument(format!(
-                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'targets', or 'completions')"
+                "unknown subcommand '{other}' (expected 'scan', 'check', 'diff', 'targets', 'completions', or 'man')"
             )));
         }
     };
@@ -745,6 +771,55 @@ fn parse_completions_args(args: &[String]) -> Result<Command> {
         )
     })?;
     Ok(Command::Completions { shell, out })
+}
+
+fn parse_man_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Man));
+    }
+
+    let mut out: Option<PathBuf> = None;
+    let mut after_sentinel = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            return Err(BincompatError::InvalidArgument(format!(
+                "unexpected positional argument '{arg}' for man"
+            )));
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Man));
+            }
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
+                out = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unknown option '{arg}'"
+                )));
+            }
+            positional => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unexpected positional argument '{positional}' for man"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Command::Man { out })
 }
 
 fn parse_scan_args(args: &[String]) -> Result<Command> {
@@ -1320,6 +1395,26 @@ mod tests {
             parse_args(&strs(&["help", "completions"])).unwrap(),
             Command::Help(HelpTopic::Completions)
         );
+        assert_eq!(
+            parse_args(&strs(&["help", "man"])).unwrap(),
+            Command::Help(HelpTopic::Man)
+        );
+        assert_eq!(
+            parse_args(&strs(&["man"])).unwrap(),
+            Command::Man { out: None }
+        );
+        assert_eq!(
+            parse_args(&strs(&["man", "--out=bincompat.1"])).unwrap(),
+            Command::Man {
+                out: Some(PathBuf::from("bincompat.1")),
+            }
+        );
+        assert_eq!(
+            parse_args(&strs(&["man", "--help"])).unwrap(),
+            Command::Help(HelpTopic::Man)
+        );
+        assert!(parse_args(&strs(&["man", "extra"])).is_err());
+        assert!(parse_args(&strs(&["man", "--out="])).is_err());
         assert_eq!(parse_args(&strs(&["--version"])).unwrap(), Command::Version);
         assert_eq!(parse_args(&strs(&["-V"])).unwrap(), Command::Version);
         assert!(parse_args(&strs(&["help", "nonexistent"])).is_err());

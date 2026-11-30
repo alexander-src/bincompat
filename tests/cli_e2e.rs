@@ -198,6 +198,7 @@ fn cli_completions_help_and_version_end_to_end() {
         ("diff", "bincompat diff -"),
         ("targets", "bincompat targets -"),
         ("completions", "bincompat completions -"),
+        ("man", "bincompat man -"),
     ] {
         let via_help = Command::new(bin).args(["help", sub]).output().unwrap();
         assert_eq!(via_help.status.code(), Some(0));
@@ -257,6 +258,31 @@ fn cli_completions_help_and_version_end_to_end() {
         .unwrap();
     assert_eq!(bad_shell.status.code(), Some(2));
     assert!(String::from_utf8_lossy(&bad_shell.stderr).contains("unknown shell"));
+
+    // 4. bincompat man stdout, -o/--out, determinism, and rule coverage
+    let man_1 = Command::new(bin).args(["man"]).output().unwrap();
+    let man_2 = Command::new(bin).args(["man"]).output().unwrap();
+    assert_eq!(man_1.status.code(), Some(0));
+    assert_eq!(man_1.stdout, man_2.stdout);
+    let man_str = String::from_utf8(man_1.stdout.clone()).unwrap();
+    assert!(man_str.starts_with(".TH BINCOMPAT 1 "));
+    assert!(man_str.contains("BC016"));
+    assert!(man_str.contains("BC107"));
+
+    let man_file = dir.join("bincompat.1");
+    let man_to_file = Command::new(bin)
+        .args(["man", &format!("--out={}", man_file.display())])
+        .output()
+        .unwrap();
+    assert_eq!(man_to_file.status.code(), Some(0));
+    assert!(man_to_file.stdout.is_empty());
+    assert_eq!(fs::read(&man_file).unwrap(), man_1.stdout);
+
+    let man_extra = Command::new(bin)
+        .args(["man", "unexpected"])
+        .output()
+        .unwrap();
+    assert_eq!(man_extra.status.code(), Some(2));
 
     let _ = fs::remove_dir_all(&dir);
 }

@@ -49,6 +49,7 @@ jobs:
         run: |
           cargo build --release
           ./target/release/bincompat scan /usr/bin/env
+          ./target/release/bincompat man > /dev/null
 
   msrv:
     name: MSRV check (Rust 1.75)

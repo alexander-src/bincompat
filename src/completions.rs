@@ -32,7 +32,7 @@ impl Shell {
     }
 }
 
-const SUBCOMMANDS: &str = "scan check diff targets completions help";
+const SUBCOMMANDS: &str = "scan check diff targets completions man help";
 const FORMAT_VALUES: &str = "text json markdown sarif github";
 const TARGETS_FORMAT_VALUES: &str = "text json markdown github";
 const RELRO_VALUES: &str = "partial full";
@@ -53,6 +53,7 @@ const DIFF_FLAGS: &str = "\
 --format -o --out -q --quiet -h --help";
 const TARGETS_FLAGS: &str = "--format -o --out -h --help";
 const COMPLETIONS_FLAGS: &str = "-o --out -h --help";
+const MAN_FLAGS: &str = "-o --out -h --help";
 
 /// Generates a shell completion script for `bincompat`.
 pub fn render_completions(shell: Shell) -> String {
@@ -186,10 +187,16 @@ fn render_bash(target_ids: &str) -> String {
     );
     let _ = writeln!(out, "            fi");
     let _ = writeln!(out, "            ;;");
+    let _ = writeln!(out, "        man)");
+    let _ = writeln!(
+        out,
+        "            COMPREPLY=( $(compgen -W \"{MAN_FLAGS}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "        help)");
     let _ = writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"scan check diff targets completions\" -- \"$cur\") )"
+        "            COMPREPLY=( $(compgen -W \"scan check diff targets completions man\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "    esac");
@@ -225,6 +232,7 @@ fn render_zsh(target_ids: &str) -> String {
         out,
         "        'completions:Generate shell completion scripts'"
     );
+    let _ = writeln!(out, "        'man:Generate Unix man(1) roff manual page'");
     let _ = writeln!(out, "        'help:Show help for a subcommand'");
     let _ = writeln!(out, "    )");
     let _ = writeln!(out);
@@ -474,10 +482,21 @@ fn render_zsh(target_ids: &str) -> String {
     );
     let _ = writeln!(out, "                        '1:shell:({SHELL_VALUES})'");
     let _ = writeln!(out, "                    ;;");
+    let _ = writeln!(out, "                man)");
+    let _ = writeln!(out, "                    _arguments \\");
+    let _ = writeln!(
+        out,
+        "                        '(-o --out)'{{-o,--out}}'[Write roff manpage to FILE]:file:_files' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-h --help)'{{-h,--help}}'[Show help]'"
+    );
+    let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "                help)");
     let _ = writeln!(
         out,
-        "                    _arguments '1:subcommand:(scan check diff targets completions)'"
+        "                    _arguments '1:subcommand:(scan check diff targets completions man)'"
     );
     let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "            esac");
@@ -519,6 +538,10 @@ fn render_fish(target_ids: &str) -> String {
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_use_subcommand' -a completions -d 'Generate shell completions'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_use_subcommand' -a man -d 'Generate Unix man(1) manual page'"
     );
     let _ = writeln!(
         out,
@@ -753,7 +776,15 @@ fn render_fish(target_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check diff targets completions' -d 'Subcommand'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from man' -s o -l out -r -F -d 'Write roff manpage to FILE'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from man' -s h -l help -d 'Show help'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check diff targets completions man' -d 'Subcommand'"
     );
     out
 }
@@ -776,7 +807,15 @@ mod tests {
     #[test]
     fn all_shells_include_all_subcommands_flags_formats_relro_and_dynamic_targets() {
         let targets = supported_target_ids();
-        let required_subcommands = ["scan", "check", "diff", "targets", "completions", "help"];
+        let required_subcommands = [
+            "scan",
+            "check",
+            "diff",
+            "targets",
+            "completions",
+            "man",
+            "help",
+        ];
         let required_flags = [
             "target",
             "config",

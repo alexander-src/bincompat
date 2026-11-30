@@ -1,0 +1,632 @@
+use std::fmt::Write;
+
+use crate::distro::DISTRO_BASELINES;
+
+const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
+const RELEASE_DATE: &str = "2026-11-30";
+
+/// Renders a complete Unix `man(1)` roff manual page for `bincompat`.
+pub fn render_manpage() -> String {
+    let mut out = String::with_capacity(12 * 1024);
+
+    let _ = writeln!(
+        out,
+        ".TH BINCOMPAT 1 \"{RELEASE_DATE}\" \"bincompat {VERSION_STR}\" \"User Commands\""
+    );
+    let _ = writeln!(out, ".SH NAME");
+    let _ = writeln!(
+        out,
+        "bincompat \\- zero-dependency ELF64 Linux binary portability and hardening CI gate"
+    );
+
+    let _ = writeln!(out, ".SH SYNOPSIS");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
+        ".B scan\n[\\fIOPTIONS\\fR] [\\fB\\-\\-\\fR] \\fIPATH\\fR..."
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
+        ".B check\n[\\fIOPTIONS\\fR] [\\fB\\-\\-\\fR] \\fIPATH\\fR..."
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
+        ".B diff\n[\\fIOPTIONS\\fR] [\\fB\\-\\-\\fR] \\fIBASELINE\\fR \\fICANDIDATE\\fR"
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
+        ".B targets\n[\\fB\\-\\-format\\fR \\fIFMT\\fR] [\\fB\\-o\\fR \\fIFILE\\fR]"
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
+        ".B completions\n\\fIbash|zsh|fish\\fR [\\fB\\-o\\fR \\fIFILE\\fR]"
+    );
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(out, ".B man\n[\\fB\\-o\\fR \\fIFILE\\fR]");
+    let _ = writeln!(out, ".br");
+    let _ = writeln!(out, ".B bincompat");
+    let _ = writeln!(
+        out,
+        "\\fB\\-h\\fR | \\fB\\-\\-help\\fR | \\fB\\-V\\fR | \\fB\\-\\-version\\fR"
+    );
+
+    let _ = writeln!(out, ".SH DESCRIPTION");
+    let _ = writeln!(
+        out,
+        ".B bincompat\n\
+        is a static ELF64 analyzer built in zero-dependency safe Rust (#![forbid(unsafe_code)]). \
+        It inspects dynamic linker paths (PT_INTERP), shared library dependencies (DT_NEEDED), \
+        runtime search paths (DT_RPATH and DT_RUNPATH), GNU symbol version requirements \
+        (SHT_GNU_VERNEED and SHT_GNU_VERSYM, masking the 0x8000 hidden bit), non-numeric linker \
+        ABI tags (such as GLIBC_ABI_DT_RELR and DT_RELR), binary hardening posture \
+        (PIE, RELRO, NX stack, stack canaries, _FORTIFY_SOURCE, DT_TEXTREL/DF_TEXTREL), and \
+        PT_GNU_PROPERTY/.note.gnu.property hardware security and microarchitecture metadata \
+        (Intel CET IBT/SHSTK, ARM64 BTI/PAC, and x86\\-64 ISA levels v1 through v4)."
+    );
+    let _ = writeln!(out, ".PP");
+    let _ = writeln!(
+        out,
+        "Section-header-stripped ELF64 binaries (e_shoff == 0) are parsed automatically via \
+        PT_DYNAMIC and PT_LOAD address translation using SYSV DT_HASH or GNU DT_GNU_HASH symbol \
+        counts. File analysis uses bounded seek/read streaming I/O rather than loading full \
+        executable code segments into memory."
+    );
+    let _ = writeln!(out, ".PP");
+    let _ = writeln!(
+        out,
+        "All value-taking long options accept both \\fB\\-\\-flag value\\fR and \
+        \\fB\\-\\-flag=value\\fR syntax. Use \\fB\\-\\-\\fR to end option parsing before paths \
+        starting with '\\-'."
+    );
+
+    let _ = writeln!(out, ".SH SUBCOMMANDS");
+
+    let _ = writeln!(out, ".SS scan");
+    let _ = writeln!(
+        out,
+        "Inspect one or more ELF64 binaries or directories and report metadata, symbol version \
+        requirements, hardening flags, GNU properties, and Linux distribution compatibility."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-r \", \" \\-\\-recursive");
+    let _ = writeln!(
+        out,
+        "Descend recursively into subdirectories (never follows symlinked directories)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-exclude \" GLOB\"");
+    let _ = writeln!(
+        out,
+        "Exclude files or directories matching \\fIGLOB\\fR (*, ?, **) during directory scans (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-all\\-symbols");
+    let _ = writeln!(
+        out,
+        "List all versioned and fortified symbols without sample truncation."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-format \" FMT\"");
+    let _ = writeln!(
+        out,
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (or \\fBmd\\fR), \\fBsarif\\fR, or \\fBgithub\\fR."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-o \", \" \\-\\-out \" \" \\fIFILE\\fR");
+    let _ = writeln!(
+        out,
+        "Write the rendered report to \\fIFILE\\fR instead of stdout."
+    );
+
+    let _ = writeln!(out, ".SS check");
+    let _ = writeln!(
+        out,
+        "Evaluate one or more ELF64 binaries or directories against portability and hardening \
+        policy constraints. Exits 0 on pass and 1 on policy violations."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-c \", \" \\-\\-config \" \" \\fIFILE\\fR");
+    let _ = writeln!(
+        out,
+        "Load policy rules from a TOML config file. Precedence: config target, config overrides, CLI \\-\\-target, CLI explicit overrides."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-target \" DISTRO\"");
+    let _ = writeln!(
+        out,
+        "Apply a built-in Linux distribution baseline (see TARGET PRESETS)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-max\\-glibc \" VER\"");
+    let _ = writeln!(
+        out,
+        "Fail if any imported symbol requires GLIBC newer than \\fIVER\\fR."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-max\\-glibcxx \" VER\"");
+    let _ = writeln!(
+        out,
+        "Fail if any imported symbol requires GLIBCXX newer than \\fIVER\\fR."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-max\\-cxxabi \" VER\"");
+    let _ = writeln!(
+        out,
+        "Fail if any imported symbol requires CXXABI newer than \\fIVER\\fR."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-max\\-version \" PREFIX=VER\"");
+    let _ = writeln!(
+        out,
+        "Fail if version family \\fIPREFIX\\fR exceeds \\fIVER\\fR (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-forbid\\-abi\\-tag \" TAG\"");
+    let _ = writeln!(
+        out,
+        "Fail if non-numeric ABI tag \\fITAG\\fR (for example GLIBC_ABI_DT_RELR or DT_RELR) is present (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-forbid\\-needed \" SONAME\"");
+    let _ = writeln!(
+        out,
+        "Fail if any DT_NEEDED entry matches exact \\fISONAME\\fR or unversioned .so prefix (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-allow\\-needed \" SONAME\"");
+    let _ = writeln!(
+        out,
+        "Fail if any DT_NEEDED entry is outside the configured allowlist (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-allow\\-symbol \" SPEC\"");
+    let _ = writeln!(
+        out,
+        "Suppress matching symbol(s) from version ceiling checks using \\fISYM\\fR or \\fISYM@TAG\\fR with * and ? globs (repeatable). Never suppresses zero-symbol ABI tags."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-ignore\\-weak\\-symbols");
+    let _ = writeln!(
+        out,
+        "Suppress weak undefined symbols (STB_WEAK) from version ceiling violations."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-forbid\\-rpath");
+    let _ = writeln!(out, "Fail if DT_RPATH or DT_RUNPATH is present.");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-forbid\\-textrel");
+    let _ = writeln!(
+        out,
+        "Fail if DT_TEXTREL or DF_TEXTREL text relocations are present."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-require\\-pie");
+    let _ = writeln!(
+        out,
+        "Fail if the binary is not position-independent (PIE or DSO)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-require\\-relro \" partial|full\"");
+    let _ = writeln!(
+        out,
+        "Fail if RELRO protection is below the requested level."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-require\\-nx");
+    let _ = writeln!(out, "Fail if PT_GNU_STACK is missing or executable.");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-require\\-canary");
+    let _ = writeln!(out, "Fail if no stack canary symbol reference is found.");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-require\\-fortify");
+    let _ = writeln!(
+        out,
+        "Fail if a dynamic glibc binary imports no _FORTIFY_SOURCE __*_chk symbols."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-require\\-cet");
+    let _ = writeln!(
+        out,
+        "Fail if an x86\\-64 binary lacks Intel CET IBT and SHSTK GNU properties."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-require\\-bti");
+    let _ = writeln!(
+        out,
+        "Fail if an AArch64 binary lacks the ARM64 BTI GNU property."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-require\\-pac");
+    let _ = writeln!(
+        out,
+        "Fail if an AArch64 binary lacks the ARM64 PAC GNU property."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-max\\-x86\\-isa \" v1|v2|v3|v4\"");
+    let _ = writeln!(
+        out,
+        "Fail if GNU_PROPERTY_X86_ISA_1_NEEDED exceeds the given x86\\-64 microarchitecture level."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-require\\-hardening");
+    let _ = writeln!(
+        out,
+        "Enable PIE, full RELRO, NX stack, and stack canary checks."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-r \", \" \\-\\-recursive");
+    let _ = writeln!(
+        out,
+        "Descend recursively into subdirectories (never follows symlinks)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-exclude \" GLOB\"");
+    let _ = writeln!(
+        out,
+        "Exclude matching files or directories during directory checks (repeatable; merges with config exclude)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-fail\\-fast");
+    let _ = writeln!(out, "Stop a batch check after the first failing binary.");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-all\\-symbols");
+    let _ = writeln!(
+        out,
+        "List all offending and fortified symbols without truncation."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-q \", \" \\-\\-quiet");
+    let _ = writeln!(
+        out,
+        "Suppress stdout report when the policy check passes (exit 0)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
+    let _ = writeln!(out, "Select output format and optional output file.");
+
+    let _ = writeln!(out, ".SS diff");
+    let _ = writeln!(
+        out,
+        "Compare baseline and candidate ELF64 binaries or directory trees for regressions \
+        and improvements. When both paths are directories, ELF64 files are paired by normalized \
+        relative path; exit 1 is returned if any matched binary has regressions, while added \
+        and removed binaries are listed as inventory changes."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-r \", \" \\-\\-recursive");
+    let _ = writeln!(
+        out,
+        "Descend recursively into subdirectories when diffing two directories."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-exclude \" GLOB\"");
+    let _ = writeln!(
+        out,
+        "Exclude files or directories matching \\fIGLOB\\fR during directory diffs (repeatable)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-ignore\\-needed");
+    let _ = writeln!(
+        out,
+        "Ignore DT_NEEDED library additions and removals (BC101)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-ignore\\-rpath");
+    let _ = writeln!(out, "Ignore DT_RPATH and DT_RUNPATH changes (BC104).");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-ignore\\-interp");
+    let _ = writeln!(out, "Ignore PT_INTERP dynamic linker path changes (BC106).");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-ignore\\-hardening");
+    let _ = writeln!(
+        out,
+        "Ignore hardening (BC105) and GNU_PROPERTY_X86_ISA_1_NEEDED (BC107) changes."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BR \\-q \", \" \\-\\-quiet");
+    let _ = writeln!(
+        out,
+        "Suppress stdout report when diff finds zero regressions (exit 0)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
+    let _ = writeln!(out, "Select output format and optional output file.");
+
+    let _ = writeln!(out, ".SS targets");
+    let _ = writeln!(
+        out,
+        "List built-in Linux distribution compatibility baselines in \\fBtext\\fR, \\fBjson\\fR, \
+        \\fBmarkdown\\fR, or \\fBgithub\\fR format."
+    );
+
+    let _ = writeln!(out, ".SS completions");
+    let _ = writeln!(
+        out,
+        "Generate a shell completion script for \\fBbash\\fR, \\fBzsh\\fR, or \\fBfish\\fR."
+    );
+
+    let _ = writeln!(out, ".SS man");
+    let _ = writeln!(
+        out,
+        "Write this Unix \\fBman\\fR(1) roff manual page to stdout or \\fB\\-o\\fR/\\fB\\-\\-out\\fR \\fIFILE\\fR."
+    );
+
+    let _ = writeln!(out, ".SH TARGET PRESETS");
+    let _ = writeln!(
+        out,
+        "Built-in \\fB\\-\\-target\\fR glibc distribution presets:"
+    );
+    for d in DISTRO_BASELINES {
+        let relr = if d.supports_dt_relr { "yes" } else { "no" };
+        let _ = writeln!(out, ".TP");
+        let _ = writeln!(out, ".B {}", roff_escape(d.id));
+        let _ = writeln!(
+            out,
+            "{} (GLIBC {}, GLIBCXX {}, DT_RELR: {}).",
+            roff_escape(d.display_name),
+            roff_escape(d.glibc),
+            roff_escape(d.glibcxx),
+            relr
+        );
+    }
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B alpine");
+    let _ = writeln!(
+        out,
+        "Alpine / musl target (aliases: \\fBmusl\\fR, \\fBalpine\\-linux\\fR). Allows static and pure musl binaries while rejecting dynamic glibc dependencies."
+    );
+
+    let _ = writeln!(out, ".SH CONFIGURATION FILE");
+    let _ = writeln!(
+        out,
+        "Pass \\fB\\-c\\fR/\\fB\\-\\-config\\fR \\fIbincompat.toml\\fR to \\fBcheck\\fR to load \
+        policy rules from a TOML file. Supported root keys:"
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(
+        out,
+        ".BR target \", \" max_glibc \", \" max_glibcxx \", \" max_cxxabi \", \" max_x86_isa"
+    );
+    let _ = writeln!(out, "String baseline target and version/ISA ceilings.");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(
+        out,
+        ".BR forbid_abi_tags \", \" forbid_needed \", \" allow_needed \", \" allow_symbols \", \" exclude"
+    );
+    let _ = writeln!(
+        out,
+        "String arrays for ABI tags, SONAME rules, symbol suppressions, and walk exclude globs."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(
+        out,
+        ".BR forbid_rpath \", \" forbid_textrel \", \" require_pie \", \" require_nx \", \" require_canary \", \" require_fortify \", \" require_cet \", \" require_bti \", \" require_pac \", \" require_hardening \", \" ignore_weak_symbols"
+    );
+    let _ = writeln!(out, "Boolean flags (\\fBtrue\\fR or \\fBfalse\\fR).");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B require_relro");
+    let _ = writeln!(
+        out,
+        "String value: \\fB\"none\"\\fR, \\fB\"partial\"\\fR, or \\fB\"full\"\\fR."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B [max_versions]");
+    let _ = writeln!(
+        out,
+        "Table mapping arbitrary version families (such as \\fBGCC\\fR or \\fBCXXABI\\fR) to dotted version strings."
+    );
+
+    let _ = writeln!(out, ".SH SARIF RULE CODES");
+    let _ = writeln!(out, ".SS Policy Check Rules (BC001\\-BC016)");
+    for (id, name, desc) in [
+        ("BC001", "SymbolVersionExceeded", "Imported versioned symbol exceeds configured version ceiling."),
+        ("BC002", "ForbiddenAbiTag", "Binary requires a forbidden non-numeric ABI tag (such as GLIBC_ABI_DT_RELR or DT_RELR)."),
+        ("BC003", "ForbiddenRpath", "Binary contains a forbidden DT_RPATH or DT_RUNPATH entry."),
+        ("BC004", "MissingPie", "Binary is not compiled as a position-independent executable or DSO."),
+        ("BC005", "InsufficientRelro", "Binary does not meet the required RELRO level."),
+        ("BC006", "MissingNx", "Binary lacks a non-executable PT_GNU_STACK segment."),
+        ("BC007", "MissingStackCanary", "Binary has no stack canary symbol reference."),
+        ("BC008", "IncompatibleLibc", "Dynamic C library (glibc vs musl) does not match the target distribution."),
+        ("BC009", "ForbiddenNeededLibrary", "Binary declares a forbidden DT_NEEDED shared library dependency."),
+        ("BC010", "DisallowedNeededLibrary", "Binary declares a DT_NEEDED dependency outside the allowlist."),
+        ("BC011", "MissingFortify", "Dynamic glibc binary imports no _FORTIFY_SOURCE __*_chk symbols."),
+        ("BC012", "ForbiddenTextrel", "Binary contains text relocations (DT_TEXTREL or DF_TEXTREL)."),
+        ("BC013", "MissingCet", "x86-64 binary lacks Intel CET IBT and SHSTK GNU property flags."),
+        ("BC014", "MissingBti", "AArch64 binary lacks the ARM64 BTI GNU property flag."),
+        ("BC015", "MissingPac", "AArch64 binary lacks the ARM64 PAC GNU property flag."),
+        ("BC016", "X86IsaNoteExceeded", "GNU_PROPERTY_X86_ISA_1_NEEDED exceeds the configured x86-64 ISA ceiling."),
+    ] {
+        let _ = writeln!(out, ".TP");
+        let _ = writeln!(out, ".B {id} ({name})");
+        let _ = writeln!(out, "{}", roff_escape(desc));
+    }
+
+    let _ = writeln!(out, ".SS Diff Regression Rules (BC101\\-BC107)");
+    for (id, name, desc) in [
+        ("BC101", "AddedNeededLibrary", "Candidate binary introduced a new DT_NEEDED shared library dependency."),
+        ("BC102", "SymbolVersionBumped", "Candidate binary raised a required symbol version floor."),
+        ("BC103", "AddedAbiTag", "Candidate binary introduced a new non-numeric ABI tag or DT_RELR."),
+        ("BC104", "AddedRpath", "Candidate binary introduced a DT_RPATH or DT_RUNPATH entry."),
+        ("BC105", "HardeningRegressed", "Candidate binary weakened a binary hardening control (PIE, RELRO, NX, stack canary, fortify, textrel, CET, BTI, or PAC)."),
+        ("BC106", "InterpreterChanged", "Candidate binary changed its PT_INTERP dynamic linker path."),
+        ("BC107", "X86IsaNoteBumped", "Candidate binary raised its required GNU_PROPERTY_X86_ISA_1_NEEDED microarchitecture level."),
+    ] {
+        let _ = writeln!(out, ".TP");
+        let _ = writeln!(out, ".B {id} ({name})");
+        let _ = writeln!(out, "{}", roff_escape(desc));
+    }
+
+    let _ = writeln!(out, ".SH EXIT STATUS");
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B 0");
+    let _ = writeln!(
+        out,
+        "Scan, targets, completions, or manpage succeeded; policy check passed; or diff found zero regressions."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B 1");
+    let _ = writeln!(
+        out,
+        "Policy check reported one or more violations, or diff detected one or more regressions."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B 2");
+    let _ = writeln!(
+        out,
+        "Usage error, invalid config file, I/O error, no ELF64 binaries found, or corrupt/unsupported ELF file."
+    );
+
+    let _ = writeln!(out, ".SH EXAMPLES");
+    let _ = writeln!(out, ".EX");
+    let _ = writeln!(out, "bincompat scan /usr/bin/env");
+    let _ = writeln!(
+        out,
+        "bincompat check \\-r ./dist \\-\\-config=bincompat.toml \\-\\-exclude='*.debug'"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat check ./app \\-\\-target=rhel\\-8 \\-\\-require\\-hardening \\-\\-require\\-cet \\-\\-max\\-x86\\-isa=v2"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat diff \\-r ./releases/v1 ./releases/v2 \\-\\-ignore\\-rpath \\-\\-format=sarif \\-o diff.sarif"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat man \\-o /usr/local/share/man/man1/bincompat.1"
+    );
+    let _ = writeln!(out, ".EE");
+
+    let _ = writeln!(out, ".SH SEE ALSO");
+    let _ = writeln!(out, ".BR readelf (1),");
+    let _ = writeln!(out, ".BR ldd (1),");
+    let _ = writeln!(out, ".BR ld.so (8)");
+
+    out
+}
+
+fn roff_escape(input: &str) -> String {
+    let mut out = String::with_capacity(input.len());
+    for ch in input.chars() {
+        match ch {
+            '\\' => out.push_str("\\e"),
+            '-' => out.push_str("\\-"),
+            c => out.push(c),
+        }
+    }
+    out
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn renders_complete_deterministic_manpage_with_all_commands_rules_and_targets() {
+        let first = render_manpage();
+        let second = render_manpage();
+        assert_eq!(first, second);
+
+        assert!(first.starts_with(".TH BINCOMPAT 1 "));
+        assert!(first.contains(VERSION_STR));
+
+        for section in [
+            ".SH NAME",
+            ".SH SYNOPSIS",
+            ".SH DESCRIPTION",
+            ".SH SUBCOMMANDS",
+            ".SH TARGET PRESETS",
+            ".SH CONFIGURATION FILE",
+            ".SH SARIF RULE CODES",
+            ".SH EXIT STATUS",
+            ".SH EXAMPLES",
+            ".SH SEE ALSO",
+        ] {
+            assert!(first.contains(section), "manpage missing {section}");
+        }
+
+        for sub in ["scan", "check", "diff", "targets", "completions", "man"] {
+            assert!(
+                first.contains(&format!(".SS {sub}")),
+                "manpage missing subcommand section .SS {sub}"
+            );
+        }
+
+        for code in [
+            "BC001", "BC002", "BC003", "BC004", "BC005", "BC006", "BC007", "BC008", "BC009",
+            "BC010", "BC011", "BC012", "BC013", "BC014", "BC015", "BC016", "BC101", "BC102",
+            "BC103", "BC104", "BC105", "BC106", "BC107",
+        ] {
+            assert!(first.contains(code), "manpage missing rule code {code}");
+        }
+
+        for key in [
+            "target",
+            "max_glibc",
+            "max_glibcxx",
+            "max_cxxabi",
+            "max_x86_isa",
+            "forbid_abi_tags",
+            "forbid_needed",
+            "allow_needed",
+            "allow_symbols",
+            "ignore_weak_symbols",
+            "exclude",
+            "require_cet",
+            "require_bti",
+            "require_pac",
+            "require_relro",
+            "[max_versions]",
+        ] {
+            assert!(first.contains(key), "manpage missing config key {key}");
+        }
+
+        for d in DISTRO_BASELINES {
+            assert!(
+                first.contains(&roff_escape(d.id)),
+                "manpage missing distro target {}",
+                d.id
+            );
+        }
+    }
+
+    #[cfg(unix)]
+    #[test]
+    fn manpage_renders_cleanly_with_groff_when_available() {
+        use std::io::Write as _;
+        use std::process::{Command, Stdio};
+
+        let Ok(mut child) = Command::new("groff")
+            .args(["-Tutf8", "-man", "-ww"])
+            .stdin(Stdio::piped())
+            .stdout(Stdio::piped())
+            .stderr(Stdio::piped())
+            .spawn()
+        else {
+            return;
+        };
+        let page = render_manpage();
+        child
+            .stdin
+            .as_mut()
+            .unwrap()
+            .write_all(page.as_bytes())
+            .unwrap();
+        let output = child.wait_with_output().unwrap();
+        assert!(output.status.success(), "groff failed");
+        let stderr = String::from_utf8_lossy(&output.stderr);
+        assert!(
+            stderr.trim().is_empty(),
+            "groff emitted warnings:\n{stderr}"
+        );
+    }
+}

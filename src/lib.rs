@@ -6,6 +6,7 @@ pub mod diff;
 pub mod distro;
 pub mod elf;
 pub mod error;
+pub mod manpage;
 pub mod policy;
 pub mod report;
 pub mod version;
@@ -26,6 +27,7 @@ pub use elf::{
     GnuProperties, HardeningReport, NxStatus, PieStatus, RelroStatus, VersionRequirement,
 };
 pub use error::{BincompatError, Result};
+pub use manpage::render_manpage;
 pub use policy::{Policy, PolicyEvaluation, Violation};
 pub use report::{
     render_batch_check, render_batch_check_with_options, render_batch_check_with_report_options,
