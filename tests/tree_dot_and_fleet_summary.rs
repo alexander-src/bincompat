@@ -1094,3 +1094,145 @@ fn scan_and_check_summary_cli_single_recursive_tree_and_all_four_formats() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn cyclonedx_sbom_scan_batch_tree_and_cli_gates() {
+    let dir = make_temp_dir("cyclonedx-sbom");
+    let lib_dir = dir.join("lib");
+    fs::create_dir_all(&lib_dir).unwrap();
+
+    let libfoo = lib_dir.join("libfoo.so.1");
+    fs::write(
+        &libfoo,
+        build_elf(
+            Some("libfoo.so.1"),
+            &["libmissing.so.9"],
+            None,
+            None,
+            &[("libc.so.6", "GLIBC_2.28", "memcpy")],
+            true,
+            false,
+        ),
+    )
+    .unwrap();
+
+    let app = dir.join("app");
+    fs::write(
+        &app,
+        build_elf(
+            None,
+            &["libfoo.so.1", "libc.so.6"],
+            None,
+            Some("$ORIGIN/lib"),
+            &[("libc.so.6", "GLIBC_2.31", "clock_gettime")],
+            true,
+            false,
+        ),
+    )
+    .unwrap();
+
+    // 1. Single-file scan --format=cyclonedx emits valid deterministic CycloneDX 1.5 JSON with SHA-256 hash
+    let scan1 = Command::new(BINCOMPAT)
+        .args(["scan", "--format=cyclonedx", app.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        scan1.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&scan1.stderr)
+    );
+    let sbom1 = String::from_utf8(scan1.stdout).unwrap();
+    validate_strict_json(&sbom1).expect("single scan CycloneDX must be strict JSON");
+    assert!(sbom1.contains("\"bomFormat\": \"CycloneDX\""));
+    assert!(sbom1.contains("\"specVersion\": \"1.5\""));
+    assert!(sbom1.contains("\"alg\": \"SHA-256\""));
+    assert!(sbom1.contains("\"name\": \"bincompat:max_version:GLIBC\", \"value\": \"2.31\""));
+    assert!(sbom1.contains("\"dt-needed:libfoo.so.1\""));
+    assert!(sbom1.contains("\"dt-needed:libc.so.6\""));
+
+    let scan2 = Command::new(BINCOMPAT)
+        .args(["scan", "--format=cdx", app.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(scan2.status.code(), Some(0));
+    assert_eq!(
+        sbom1,
+        String::from_utf8(scan2.stdout).unwrap(),
+        "--format=cdx alias must produce byte-identical output"
+    );
+
+    // 2. Recursive batch scan -r --format=sbom links scanned app -> scanned libfoo.so.1 directly
+    let batch = Command::new(BINCOMPAT)
+        .args(["scan", "-r", "--format=sbom", dir.to_str().unwrap()])
+        .output()
+        .unwrap();
+    assert_eq!(
+        batch.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&batch.stderr)
+    );
+    let batch_sbom = String::from_utf8(batch.stdout).unwrap();
+    validate_strict_json(&batch_sbom).expect("batch scan CycloneDX must be strict JSON");
+    let libfoo_ref = format!("elf:{}", libfoo.display().to_string().replace('\\', "\\\\"));
+    assert!(batch_sbom.contains(&libfoo_ref));
+    assert!(
+        !batch_sbom.contains("\"bom-ref\": \"dt-needed:libfoo.so.1\""),
+        "scanned libfoo.so.1 should resolve to its scanned ELF component instead of a placeholder"
+    );
+    assert!(batch_sbom.contains("\"bom-ref\": \"dt-needed:libc.so.6\""));
+
+    // 3. Tree --format=cyclonedx emits resolved transitive closure + missing dependency node
+    let tree_out = Command::new(BINCOMPAT)
+        .args([
+            "tree",
+            "--no-default-paths",
+            "--format=cyclonedx",
+            app.to_str().unwrap(),
+        ])
+        .output()
+        .unwrap();
+    assert_eq!(
+        tree_out.status.code(),
+        Some(0),
+        "stderr={}",
+        String::from_utf8_lossy(&tree_out.stderr)
+    );
+    let tree_sbom = String::from_utf8(tree_out.stdout).unwrap();
+    validate_strict_json(&tree_sbom).expect("tree CycloneDX must be strict JSON");
+    assert!(
+        tree_sbom.contains("\"name\": \"bincompat:resolution_status\", \"value\": \"resolved\"")
+    );
+    assert!(tree_sbom.contains("\"name\": \"bincompat:resolution_source\", \"value\": \"runpath\""));
+    assert!(tree_sbom.contains("\"bom-ref\": \"missing:libmissing.so.9\""));
+    assert!(tree_sbom.contains("\"name\": \"bincompat:resolution_status\", \"value\": \"missing\""));
+
+    // 4. Unsupported commands reject --format=cyclonedx cleanly with exit code 2
+    for args in [
+        vec![
+            "check",
+            "--target=rhel-8",
+            "--format=cyclonedx",
+            app.to_str().unwrap(),
+        ],
+        vec![
+            "diff",
+            "--format=cyclonedx",
+            app.to_str().unwrap(),
+            app.to_str().unwrap(),
+        ],
+        vec![
+            "scan",
+            "--summary",
+            "--format=cyclonedx",
+            app.to_str().unwrap(),
+        ],
+        vec!["targets", "--format=cyclonedx"],
+    ] {
+        let res = Command::new(BINCOMPAT).args(&args).output().unwrap();
+        assert_eq!(res.status.code(), Some(2), "expected exit 2 for {args:?}");
+    }
+
+    let _ = fs::remove_dir_all(&dir);
+}

@@ -39,11 +39,12 @@ impl Shell {
 const SUBCOMMANDS: &str =
     "scan check matrix diff exports tree init explain targets completions man help";
 const FORMAT_VALUES: &str = "text json markdown sarif github html junit csv";
+const SCAN_FORMAT_VALUES: &str = "text json markdown sarif github html junit csv cyclonedx";
 const DIFF_FORMAT_VALUES: &str = "text json markdown sarif github html junit csv";
 const MATRIX_FORMAT_VALUES: &str = "text json markdown html csv";
 const EXPORTS_FORMAT_VALUES: &str = "text json html csv markdown";
 const THEME_VALUES: &str = "auto dark light";
-const TREE_FORMAT_VALUES: &str = "text json markdown html dot";
+const TREE_FORMAT_VALUES: &str = "text json markdown html dot cyclonedx";
 const TARGETS_FORMAT_VALUES: &str = "text json markdown github html csv";
 const EXPLAIN_FORMAT_VALUES: &str = "text json markdown csv";
 const RELRO_VALUES: &str = "partial full";
@@ -155,6 +156,11 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                COMPREPLY=( $(compgen -W \"{DIFF_FORMAT_VALUES}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            elif [[ \"$subcmd\" == \"scan\" ]]; then");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{SCAN_FORMAT_VALUES}\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            else");
     let _ = writeln!(
@@ -425,7 +431,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "                        '--format=[Output format]:format:({FORMAT_VALUES})' \\"
+        "                        '--format=[Output format]:format:({SCAN_FORMAT_VALUES})' \\"
     );
     let _ = writeln!(
         out,
@@ -1035,7 +1041,7 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from scan' -l format -r -a '{FORMAT_VALUES}' -d 'Output format'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from scan' -l format -r -a '{SCAN_FORMAT_VALUES}' -d 'Output format'"
     );
     let _ = writeln!(
         out,
@@ -1572,6 +1578,7 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let ps_help_topics =
         ps_quote_words("scan check matrix diff exports tree init explain targets completions man");
     let ps_formats = ps_quote_words(FORMAT_VALUES);
+    let ps_scan_formats = ps_quote_words(SCAN_FORMAT_VALUES);
     let ps_diff_formats = ps_quote_words(DIFF_FORMAT_VALUES);
     let ps_matrix_formats = ps_quote_words(MATRIX_FORMAT_VALUES);
     let ps_exports_formats = ps_quote_words(EXPORTS_FORMAT_VALUES);
@@ -1692,6 +1699,10 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                'diff' {{ & $emit @({ps_diff_formats}); return }}"
+    );
+    let _ = writeln!(
+        out,
+        "                'scan' {{ & $emit @({ps_scan_formats}); return }}"
     );
     let _ = writeln!(
         out,
@@ -1898,7 +1909,16 @@ mod tests {
                 );
             }
             for fmt in [
-                "text", "json", "markdown", "sarif", "github", "html", "junit", "csv", "dot",
+                "text",
+                "json",
+                "markdown",
+                "sarif",
+                "github",
+                "html",
+                "junit",
+                "csv",
+                "dot",
+                "cyclonedx",
             ] {
                 assert!(
                     script.contains(fmt),

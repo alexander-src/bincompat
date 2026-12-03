@@ -1718,7 +1718,7 @@ fn resolve_dependency_tree_inner(
     })
 }
 
-/// Renders a resolved ELF64 dependency tree in `text`, `json`, `markdown`, `html`, or Graphviz `dot` format.
+/// Renders a resolved ELF64 dependency tree in `text`, `json`, `markdown`, `html`, Graphviz `dot`, or CycloneDX 1.5 `cyclonedx` format.
 pub fn render_tree(format: OutputFormat, tree: &DependencyTree) -> Result<String> {
     match format {
         OutputFormat::Text => Ok(render_tree_text(tree)),
@@ -1726,20 +1726,21 @@ pub fn render_tree(format: OutputFormat, tree: &DependencyTree) -> Result<String
         OutputFormat::Markdown => Ok(render_tree_markdown(tree)),
         OutputFormat::Html => Ok(render_tree_html(tree)),
         OutputFormat::Dot => Ok(render_tree_dot(tree)),
+        OutputFormat::CycloneDx => Ok(crate::sbom::render_tree_cyclonedx(tree)),
         OutputFormat::Sarif => Err(BincompatError::InvalidArgument(
-            "tree does not support --format sarif (expected text, json, markdown, html, or dot)"
+            "tree does not support --format sarif (expected text, json, markdown, html, dot, or cyclonedx)"
                 .to_string(),
         )),
         OutputFormat::Github => Err(BincompatError::InvalidArgument(
-            "tree does not support --format github (expected text, json, markdown, html, or dot)"
+            "tree does not support --format github (expected text, json, markdown, html, dot, or cyclonedx)"
                 .to_string(),
         )),
         OutputFormat::Junit => Err(BincompatError::InvalidArgument(
-            "tree does not support --format junit (expected text, json, markdown, html, or dot)"
+            "tree does not support --format junit (expected text, json, markdown, html, dot, or cyclonedx)"
                 .to_string(),
         )),
         OutputFormat::Csv => Err(BincompatError::InvalidArgument(
-            "tree does not support --format csv (expected text, json, markdown, html, or dot)"
+            "tree does not support --format csv (expected text, json, markdown, html, dot, or cyclonedx)"
                 .to_string(),
         )),
     }

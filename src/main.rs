@@ -52,7 +52,7 @@ USAGE:
   bincompat --help | --version
 
 GLOBAL OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv, dot (tree)
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv, dot (tree), cyclonedx (scan/tree)
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show help (global or per-subcommand)
   --                           Treat all remaining arguments as positional paths
@@ -149,7 +149,7 @@ OPTIONS:
   -r, --recursive              Descend recursively into subdirectories (default scans top-level
                                entries in directories; never follows symlinked directories)
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
-  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv
+  --format <FMT>               Output format: text (default), json, markdown, sarif, github, html, junit, csv, cyclonedx
   -o, --out <FILE>             Write report to FILE instead of stdout
   --all-symbols                Show all versioned and fortified symbols without truncation
   --summary                    Aggregate fleet-wide arch/kind/GLIBC/GLIBCXX histograms (text, json, markdown, csv)
@@ -282,7 +282,7 @@ OPTIONS:
   --no-default-paths           Skip standard system library search directories
   --max-depth <N>              Maximum recursion depth for transitive dependencies (default: 32)
   --fail-on-missing            Exit with status 1 if any DT_NEEDED dependency is unresolved
-  --format <FMT>               Output format: text (default), json, markdown, html, dot
+  --format <FMT>               Output format: text (default), json, markdown, html, dot, cyclonedx
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when no dependencies are missing
   -h, --help                   Show this help message
@@ -1923,9 +1923,10 @@ fn parse_tree_args(args: &[String]) -> Result<Command> {
                         | OutputFormat::Markdown
                         | OutputFormat::Html
                         | OutputFormat::Dot
+                        | OutputFormat::CycloneDx
                 ) {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "tree does not support --format {raw} (expected text, json, markdown, html, or dot)"
+                        "tree does not support --format {raw} (expected text, json, markdown, html, dot, or cyclonedx)"
                     )));
                 }
             }
@@ -2157,7 +2158,10 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
                 format = OutputFormat::parse(raw)?;
                 if matches!(
                     format,
-                    OutputFormat::Sarif | OutputFormat::Junit | OutputFormat::Dot
+                    OutputFormat::Sarif
+                        | OutputFormat::Junit
+                        | OutputFormat::Dot
+                        | OutputFormat::CycloneDx
                 ) {
                     return Err(BincompatError::InvalidArgument(format!(
                         "targets does not support --format {raw} (expected text, json, markdown, github, html, or csv)"
@@ -2383,13 +2387,13 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
     } else if matches!(format, OutputFormat::Dot) {
         let label = raw_format.as_deref().unwrap_or(format.as_str());
         return Err(BincompatError::InvalidArgument(format!(
-            "scan does not support --format {label} (expected text, json, markdown, sarif, github, html, junit, or csv)"
+            "scan does not support --format {label} (expected text, json, markdown, sarif, github, html, junit, csv, or cyclonedx)"
         )));
     }
 
     if paths.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat scan <path>... [-r|--recursive] [--exclude <GLOB>] [--summary] [--format text|json|markdown|sarif|github|html|junit|csv] [--out <FILE>] [--all-symbols]"
+            "usage: bincompat scan <path>... [-r|--recursive] [--exclude <GLOB>] [--summary] [--format text|json|markdown|sarif|github|html|junit|csv|cyclonedx] [--out <FILE>] [--all-symbols]"
                 .to_string(),
         ));
     }
@@ -2450,7 +2454,7 @@ fn parse_diff_args(args: &[String]) -> Result<Command> {
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
                 format = OutputFormat::parse(raw)?;
-                if matches!(format, OutputFormat::Dot) {
+                if matches!(format, OutputFormat::Dot | OutputFormat::CycloneDx) {
                     return Err(BincompatError::InvalidArgument(format!(
                         "diff does not support --format {raw} (expected text, json, markdown, sarif, github, html, junit, or csv)"
                     )));
@@ -2935,7 +2939,7 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 "check --summary does not support --format {label} (expected text, json, markdown, or csv)"
             )));
         }
-    } else if matches!(format, OutputFormat::Dot) {
+    } else if matches!(format, OutputFormat::Dot | OutputFormat::CycloneDx) {
         let label = raw_format.as_deref().unwrap_or(format.as_str());
         return Err(BincompatError::InvalidArgument(format!(
             "check does not support --format {label} (expected text, json, markdown, sarif, github, html, junit, or csv)"
