@@ -13,6 +13,7 @@ pub mod manpage;
 pub mod matrix;
 pub mod policy;
 pub mod report;
+pub mod sbom;
 pub mod snapshot;
 pub mod tree;
 pub mod version;
@@ -68,6 +69,7 @@ pub use report::{
     BatchReportOptions, BatchScanEntry, FleetSummary, FleetSummaryMode, OutputFormat,
     SummaryCountBucket,
 };
+pub use sbom::{render_batch_scan_cyclonedx, render_scan_cyclonedx, render_tree_cyclonedx};
 pub use snapshot::{
     is_json_snapshot_file, load_scan_snapshot, load_scan_snapshot_with_kind, parse_scan_snapshot,
     parse_scan_snapshot_with_kind, ScanSnapshot, SnapshotEntry, SnapshotKind,

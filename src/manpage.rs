@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crate::distro::DISTRO_BASELINES;
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
-const RELEASE_DATE: &str = "2026-11-30";
+const RELEASE_DATE: &str = "2026-12-03";
 
 /// Renders a complete Unix `man(1)` roff manual page for `bincompat`.
 pub fn render_manpage() -> String {
@@ -154,7 +154,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\"");
     let _ = writeln!(
         out,
-        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (or \\fBmd\\fR), \\fBsarif\\fR, \\fBgithub\\fR, \\fBhtml\\fR (self-contained dark/light zero-JS HTML report), \\fBjunit\\fR (JUnit XML 1.0 test report), or \\fBcsv\\fR (strict RFC 4180 table)."
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (or \\fBmd\\fR), \\fBsarif\\fR, \\fBgithub\\fR, \\fBhtml\\fR (self-contained dark/light zero-JS HTML report), \\fBjunit\\fR (JUnit XML 1.0 test report), \\fBcsv\\fR (strict RFC 4180 table), or \\fBcyclonedx\\fR (CycloneDX 1.5 JSON SBOM with SHA-256 hashes, hardening metadata, and DT_NEEDED dependency graph)."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-o \", \" \\-\\-out \" \" \\fIFILE\\fR");
@@ -633,7 +633,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
     let _ = writeln!(
         out,
-        "Select output format (\\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, \\fBhtml\\fR, or Graphviz \\fBdot\\fR) and optional output file."
+        "Select output format (\\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, \\fBhtml\\fR, Graphviz \\fBdot\\fR, or CycloneDX 1.5 \\fBcyclonedx\\fR) and optional output file."
     );
 
     let _ = writeln!(out, ".SS init");
@@ -861,6 +861,10 @@ pub fn render_manpage() -> String {
     let _ = writeln!(
         out,
         "bincompat tree ./build/app \\-\\-format=dot \\-o deps.dot"
+    );
+    let _ = writeln!(
+        out,
+        "bincompat tree ./build/app \\-L ./dist/lib \\-\\-format=cyclonedx \\-o sbom.cdx.json"
     );
     let _ = writeln!(
         out,
