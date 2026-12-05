@@ -84,7 +84,7 @@ inputs:
     required: false
     default: ''
   version:
-    description: 'Release tag to download (for example v0.10.0 or latest)'
+    description: 'Release tag to download (for example v0.11.0 or latest)'
     required: false
     default: 'latest'
   repository:

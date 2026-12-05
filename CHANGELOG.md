@@ -2,6 +2,12 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.11.0] - 2026-12-05
+
+### CycloneDX 1.5 JSON SBOM export for `scan` and `tree`
+- Added CycloneDX 1.5 JSON SBOM output (`--format cyclonedx`, aliases `cdx` and `sbom`) for the `bincompat scan` and `bincompat tree` commands, including SHA-256 component hashes, ELF ABI and hardening properties, and `DT_NEEDED` dependency lists, along with updated help texts, completions, man pages, and integration tests (#38).
+- Switched macOS CI and release builds to `macos-15-intel` runners (#38).
+
 ## [0.10.0] - 2026-11-30
 
 ### RFC 4180 CSV Export for `diff` and Machine-Readable `explain` and `targets` Catalogs
