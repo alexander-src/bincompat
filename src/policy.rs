@@ -11,7 +11,9 @@ use crate::elf::{
     VersionDefinition,
 };
 use crate::error::{BincompatError, Result};
-use crate::snapshot::{load_scan_snapshot, ScanSnapshot};
+use crate::snapshot::{
+    load_scan_snapshot, load_scan_snapshot_with_kind, ScanSnapshot, SnapshotKind,
+};
 use crate::version::{Version, VersionTag};
 
 /// One shared-library ABI baseline record loaded from a saved `bincompat exports`
@@ -138,6 +140,130 @@ impl ExportsBaseline {
     }
 }
 
+/// One full binary snapshot entry loaded for `bincompat check --baseline`.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckBaselineEntry {
+    pub path: String,
+    pub analysis: BinaryAnalysis,
+}
+
+/// Violation-suppression baseline used by `bincompat check --baseline` so CI can
+/// ratchet legacy compatibility and hardening debt while failing on any new violation.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct CheckBaseline {
+    pub source: String,
+    pub is_batch: bool,
+    pub entries: Vec<CheckBaselineEntry>,
+}
+
+impl CheckBaseline {
+    /// Loads and validates a full `bincompat scan --format json` or `bincompat check --format json`
+    /// baseline file from disk.
+    pub fn load(path: &Path) -> Result<Self> {
+        let (snapshot, kind) = load_scan_snapshot_with_kind(path).map_err(|err| match err {
+            BincompatError::InvalidArgument(msg) => BincompatError::InvalidArgument(format!(
+                "invalid check baseline '{}': {msg}",
+                path.display()
+            )),
+            other => other,
+        })?;
+        if kind == SnapshotKind::ExportsOnly {
+            return Err(BincompatError::InvalidArgument(format!(
+                "check baseline '{}' is an exports-only snapshot; pass a `bincompat scan --format json` or `bincompat check --format json` report (or use `--exports-baseline` for DSO export checks)",
+                path.display()
+            )));
+        }
+        Self::from_snapshot(path.display().to_string(), snapshot)
+    }
+
+    /// Builds a `CheckBaseline` from an already-parsed full `ScanSnapshot`.
+    pub fn from_snapshot(source: impl Into<String>, snapshot: ScanSnapshot) -> Result<Self> {
+        let source = source.into();
+        match snapshot {
+            ScanSnapshot::Single { path, analysis } => Ok(Self {
+                source,
+                is_batch: false,
+                entries: vec![CheckBaselineEntry {
+                    path,
+                    analysis: *analysis,
+                }],
+            }),
+            ScanSnapshot::Batch { entries, .. } => {
+                if entries.is_empty() {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "check baseline '{source}' contains no binary entries"
+                    )));
+                }
+                let mapped = entries
+                    .into_iter()
+                    .map(|entry| CheckBaselineEntry {
+                        path: entry.path,
+                        analysis: entry.analysis,
+                    })
+                    .collect();
+                Ok(Self {
+                    source,
+                    is_batch: true,
+                    entries: mapped,
+                })
+            }
+        }
+    }
+
+    /// Matches a candidate binary against this baseline using normalized path first,
+    /// then SONAME, then filename basename, and finally single-entry fallback when
+    /// checking a single explicit binary against a single-entry baseline snapshot.
+    pub fn match_binary(
+        &self,
+        candidate_path: Option<&str>,
+        analysis: &BinaryAnalysis,
+        allow_single_fallback: bool,
+    ) -> Option<&CheckBaselineEntry> {
+        if let Some(cand_path) = candidate_path.map(normalize_match_path) {
+            if let Some(hit) = self
+                .entries
+                .iter()
+                .find(|entry| normalize_match_path(&entry.path) == cand_path)
+            {
+                return Some(hit);
+            }
+        }
+        if let Some(soname) = analysis.soname.as_deref() {
+            if let Some(hit) = self
+                .entries
+                .iter()
+                .find(|entry| entry.analysis.soname.as_deref() == Some(soname))
+            {
+                return Some(hit);
+            }
+        }
+        if let Some(cand_base) = candidate_path.and_then(normalized_basename) {
+            let mut hits = self
+                .entries
+                .iter()
+                .filter(|entry| normalized_basename(&entry.path) == Some(cand_base));
+            if let Some(first) = hits.next() {
+                if hits.next().is_none() {
+                    return Some(first);
+                }
+            }
+        }
+        if allow_single_fallback && !self.is_batch && self.entries.len() == 1 {
+            return self.entries.first();
+        }
+        None
+    }
+}
+
+fn normalize_match_path(raw: &str) -> String {
+    let normalized = raw.replace('\\', "/");
+    normalized
+        .strip_prefix("./")
+        .unwrap_or(&normalized)
+        .trim_end_matches('/')
+        .to_string()
+}
+
 fn normalized_basename(raw: &str) -> Option<&str> {
     let trimmed = raw.trim_end_matches(['/', '\\']);
     let base = trimmed.rsplit(['/', '\\']).next()?;
@@ -178,6 +304,8 @@ pub struct Policy {
     pub target_libc: Option<TargetLibc>,
     /// Optional exported shared-library ABI baseline (`--exports-baseline`) enforcing `BC201`..`BC203`.
     pub exports_baseline: Option<ExportsBaseline>,
+    /// Optional violation-suppression baseline (`--baseline`) ratcheting pre-existing `BC001`..`BC016` findings.
+    pub check_baseline: Option<CheckBaseline>,
 }
 
 impl Policy {
@@ -572,15 +700,294 @@ impl Policy {
             }
         }
 
+        let mut suppressed_baseline_violations = 0usize;
+        if let Some(baseline) = &self.check_baseline {
+            if let Some(base_entry) =
+                baseline.match_binary(candidate_path, analysis, allow_single_fallback)
+            {
+                let mut base_policy = self.clone();
+                base_policy.check_baseline = None;
+                base_policy.exports_baseline = None;
+                let (base_eval, _) = base_policy.evaluate_with_path(
+                    Some(&base_entry.path),
+                    &base_entry.analysis,
+                    false,
+                );
+                suppressed_baseline_violations =
+                    apply_check_baseline_suppression(&mut violations, &base_eval.violations);
+            }
+        }
+
         (
             PolicyEvaluation {
                 passed: violations.is_empty(),
                 violations,
                 suppressed_symbols: suppressed_set.into_iter().collect(),
+                suppressed_baseline_violations,
             },
             matched_exports_baseline,
         )
     }
+}
+
+/// Suppresses pre-existing `BC001`..`BC016` violations already present on the matched
+/// baseline binary, while preserving any new rule violation, higher version floor,
+/// newly introduced offending symbol, weaker hardening level, or `BC201`..`BC203`
+/// exported ABI break.
+fn apply_check_baseline_suppression(
+    candidate: &mut Vec<Violation>,
+    baseline: &[Violation],
+) -> usize {
+    if candidate.is_empty() || baseline.is_empty() {
+        return 0;
+    }
+    let mut suppressed = 0usize;
+    let mut remaining = Vec::with_capacity(candidate.len());
+
+    for violation in std::mem::take(candidate) {
+        match violation {
+            Violation::VersionExceeded {
+                library,
+                family,
+                raw_tag,
+                required,
+                max_allowed,
+                symbols,
+            } => {
+                let matched_base = baseline.iter().find_map(|b| match b {
+                    Violation::VersionExceeded {
+                        library: b_lib,
+                        family: b_fam,
+                        raw_tag: b_tag,
+                        symbols: b_syms,
+                        ..
+                    } if b_lib == &library && b_fam == &family && b_tag == &raw_tag => Some(b_syms),
+                    _ => None,
+                });
+                match matched_base {
+                    Some(b_syms) if symbols.is_empty() => {
+                        let _ = b_syms;
+                        suppressed += 1;
+                    }
+                    Some(b_syms) => {
+                        let base_names: BTreeSet<&str> =
+                            b_syms.iter().map(|s| s.name.as_str()).collect();
+                        let new_syms: Vec<AttributedSymbol> = symbols
+                            .into_iter()
+                            .filter(|s| !base_names.contains(s.name.as_str()))
+                            .collect();
+                        if new_syms.is_empty() {
+                            suppressed += 1;
+                        } else {
+                            remaining.push(Violation::VersionExceeded {
+                                library,
+                                family,
+                                raw_tag,
+                                required,
+                                max_allowed,
+                                symbols: new_syms,
+                            });
+                        }
+                    }
+                    None => {
+                        remaining.push(Violation::VersionExceeded {
+                            library,
+                            family,
+                            raw_tag,
+                            required,
+                            max_allowed,
+                            symbols,
+                        });
+                    }
+                }
+            }
+            Violation::ForbiddenAbiTag {
+                library,
+                tag,
+                symbols,
+            } => {
+                let matched = baseline.iter().any(|b| {
+                    matches!(
+                        b,
+                        Violation::ForbiddenAbiTag { library: b_lib, tag: b_tag, .. }
+                            if b_lib == &library && b_tag == &tag
+                    )
+                });
+                if matched {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::ForbiddenAbiTag {
+                        library,
+                        tag,
+                        symbols,
+                    });
+                }
+            }
+            Violation::ForbiddenRpath { kind, value } => {
+                let matched = baseline.iter().any(|b| {
+                    matches!(
+                        b,
+                        Violation::ForbiddenRpath { kind: b_kind, value: b_val }
+                            if b_kind == &kind && b_val == &value
+                    )
+                });
+                if matched {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::ForbiddenRpath { kind, value });
+                }
+            }
+            Violation::MissingPie { actual } => {
+                let matched = baseline.iter().any(|b| {
+                    matches!(b, Violation::MissingPie { actual: b_actual } if *b_actual == actual)
+                });
+                if matched {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::MissingPie { actual });
+                }
+            }
+            Violation::InsufficientRelro { actual, required } => {
+                // Only suppress if candidate RELRO is at least as strong as baseline
+                // (so regressing from Partial -> None still fails CI).
+                let matched = baseline.iter().any(|b| {
+                    matches!(
+                        b,
+                        Violation::InsufficientRelro { actual: b_actual, .. } if actual >= *b_actual
+                    )
+                });
+                if matched {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::InsufficientRelro { actual, required });
+                }
+            }
+            Violation::MissingNx { actual } => {
+                let matched = baseline.iter().any(|b| {
+                    matches!(b, Violation::MissingNx { actual: b_actual } if *b_actual == actual)
+                });
+                if matched {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::MissingNx { actual });
+                }
+            }
+            Violation::MissingStackCanary => {
+                if baseline
+                    .iter()
+                    .any(|b| matches!(b, Violation::MissingStackCanary))
+                {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::MissingStackCanary);
+                }
+            }
+            Violation::IncompatibleLibc {
+                detected,
+                expected,
+                detail,
+            } => {
+                let matched = baseline.iter().any(|b| {
+                    matches!(
+                        b,
+                        Violation::IncompatibleLibc { detected: b_det, expected: b_exp, .. }
+                            if b_det == &detected && b_exp == &expected
+                    )
+                });
+                if matched {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::IncompatibleLibc {
+                        detected,
+                        expected,
+                        detail,
+                    });
+                }
+            }
+            Violation::ForbiddenNeeded { library } => {
+                if baseline.iter().any(
+                    |b| matches!(b, Violation::ForbiddenNeeded { library: b_lib } if b_lib == &library),
+                ) {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::ForbiddenNeeded { library });
+                }
+            }
+            Violation::DisallowedNeeded { library } => {
+                if baseline.iter().any(|b| {
+                    matches!(b, Violation::DisallowedNeeded { library: b_lib } if b_lib == &library)
+                }) {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::DisallowedNeeded { library });
+                }
+            }
+            Violation::MissingFortify => {
+                if baseline
+                    .iter()
+                    .any(|b| matches!(b, Violation::MissingFortify))
+                {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::MissingFortify);
+                }
+            }
+            Violation::ForbiddenTextrel => {
+                if baseline
+                    .iter()
+                    .any(|b| matches!(b, Violation::ForbiddenTextrel))
+                {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::ForbiddenTextrel);
+                }
+            }
+            Violation::MissingCet => {
+                if baseline.iter().any(|b| matches!(b, Violation::MissingCet)) {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::MissingCet);
+                }
+            }
+            Violation::MissingBti => {
+                if baseline.iter().any(|b| matches!(b, Violation::MissingBti)) {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::MissingBti);
+                }
+            }
+            Violation::MissingPac => {
+                if baseline.iter().any(|b| matches!(b, Violation::MissingPac)) {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::MissingPac);
+                }
+            }
+            Violation::X86IsaNoteExceeded { found, max } => {
+                // Only suppress if candidate ISA note did not climb higher than baseline.
+                let matched = baseline.iter().any(|b| {
+                    matches!(
+                        b,
+                        Violation::X86IsaNoteExceeded { found: b_found, .. } if found <= *b_found
+                    )
+                });
+                if matched {
+                    suppressed += 1;
+                } else {
+                    remaining.push(Violation::X86IsaNoteExceeded { found, max });
+                }
+            }
+            // BC201..BC203 export ABI breaks are already deltas against --exports-baseline.
+            other @ (Violation::RemovedExportedSymbol { .. }
+            | Violation::ExportedVersionDefChanged { .. }
+            | Violation::IncompatibleExportChange { .. }) => {
+                remaining.push(other);
+            }
+        }
+    }
+
+    *candidate = remaining;
+    suppressed
 }
 
 /// Matches a symbol suppression rule (`SYM` or `SYM@TAG`, supporting `*` and `?`
@@ -714,6 +1121,8 @@ pub struct PolicyEvaluation {
     /// Deterministic sorted list of suppressed `symbol@TAG` entries waived by
     /// `ignore_weak_symbols` or `allow_symbols`.
     pub suppressed_symbols: Vec<String>,
+    /// Number of pre-existing `BC001`..`BC016` violations suppressed by `--baseline`.
+    pub suppressed_baseline_violations: usize,
 }
 
 #[cfg(test)]

@@ -23,10 +23,11 @@ use bincompat::{
     try_analyze_elf64_file_for_exports, write_batch_check_with_report_options,
     write_batch_scan_with_report_options, write_formatted_export_chunks,
     write_tree_check_with_report_options, AnalyzeOptions, BatchCheckEntry, BatchExportEntry,
-    BatchReportOptions, BatchScanEntry, BinaryAnalysis, BincompatError, CandidatePath, DiffOptions,
-    DiscoverOptions, ExportReportOptions, ExportsBaseline, ExportsSummaryAccumulator, HtmlTheme,
-    MatrixMetadata, MatrixRenderOptions, MatrixTarget, OutputFormat, Policy, RelroStatus, Result,
-    ScanSnapshot, Shell, SnapshotEntry, SnapshotKind, TreeOptions, Version, DEFAULT_INIT_TARGET,
+    BatchReportOptions, BatchScanEntry, BinaryAnalysis, BincompatError, CandidatePath,
+    CheckBaseline, DiffOptions, DiscoverOptions, ExportReportOptions, ExportsBaseline,
+    ExportsSummaryAccumulator, HtmlTheme, MatrixMetadata, MatrixRenderOptions, MatrixTarget,
+    OutputFormat, Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry, SnapshotKind,
+    TreeOptions, Version, DEFAULT_INIT_TARGET,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -91,6 +92,7 @@ CHECK OPTIONS:
   --require-pac                Fail if an AArch64 binary lacks ARM64 PAC
   --max-x86-isa <LEVEL>        Fail if x86-64 ISA note exceeds LEVEL (v1, v2, v3, or v4)
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  --baseline <FILE>            Suppress pre-existing violations from a saved scan/check JSON report
   --exports-baseline <FILE>    Compare DSO exports/DT_VERDEF against JSON baseline (BC201..BC203)
   --tree                       Also check all resolved transitive DT_NEEDED shared libraries
   -L, --search-path <DIR>      Extra library search directory for --tree (repeatable)
@@ -192,6 +194,7 @@ OPTIONS:
   --require-pac                Fail if an AArch64 binary lacks ARM64 PAC
   --max-x86-isa <LEVEL>        Fail if x86-64 ISA note exceeds LEVEL (v1, v2, v3, or v4)
   --require-hardening          Enable PIE, full RELRO, NX stack, and stack canary
+  --baseline <FILE>            Suppress pre-existing violations from a saved scan/check JSON report
   --exports-baseline <FILE>    Compare DSO exports/DT_VERDEF against JSON baseline (BC201..BC203)
   --tree                       Resolve and evaluate all transitive DT_NEEDED shared libraries
   -L, --search-path <DIR>      Extra library search directory for --tree (repeatable)
@@ -927,7 +930,12 @@ fn run(args: &[String]) -> Result<u8> {
                     .exports_baseline
                     .as_ref()
                     .map(|b| !b.is_batch)
-                    .unwrap_or(true);
+                    .unwrap_or(true)
+                    && policy
+                        .check_baseline
+                        .as_ref()
+                        .map(|b| !b.is_batch)
+                        .unwrap_or(true);
                 let (eval, matched_baseline) =
                     policy.evaluate_with_path(Some(&label), &analysis, allow_single);
                 if let Some(baseline) = &policy.exports_baseline {
@@ -2561,6 +2569,7 @@ struct CliPolicyOverrides {
     require_pac: bool,
     max_x86_isa: Option<u8>,
     require_hardening: bool,
+    baseline: Option<PathBuf>,
     exports_baseline: Option<PathBuf>,
 }
 
@@ -2749,6 +2758,10 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 reject_inline_value(flag, inline)?;
                 cli.require_hardening = true;
             }
+            "--baseline" => {
+                let raw = take_non_empty_value(args, &mut idx, "--baseline", inline, "path")?;
+                cli.baseline = Some(PathBuf::from(raw));
+            }
             "--exports-baseline" => {
                 let raw =
                     take_non_empty_value(args, &mut idx, "--exports-baseline", inline, "path")?;
@@ -2832,15 +2845,20 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
     let mut policy = Policy::default();
     let mut excludes: Vec<String> = Vec::new();
     let mut cfg_exports_baseline: Option<PathBuf> = None;
+    let mut cfg_baseline: Option<PathBuf> = None;
     if let Some(cfg_path) = config_path {
         let cfg = load_policy_config(&cfg_path)?;
         excludes.extend(cfg.exclude.iter().cloned());
         cfg_exports_baseline = cfg.resolve_exports_baseline_path(&cfg_path);
+        cfg_baseline = cfg.resolve_baseline_path(&cfg_path);
         cfg.apply_to_policy(&mut policy, cli.targets.is_empty())?;
     }
     excludes.extend(cli.excludes);
     if let Some(baseline_path) = cli.exports_baseline.or(cfg_exports_baseline) {
         policy.exports_baseline = Some(ExportsBaseline::load(&baseline_path)?);
+    }
+    if let Some(baseline_path) = cli.baseline.or(cfg_baseline) {
+        policy.check_baseline = Some(CheckBaseline::load(&baseline_path)?);
     }
 
     if !cli.targets.is_empty() {

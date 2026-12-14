@@ -837,10 +837,20 @@ fn render_check_text_with_limit(
         rules.join(", ")
     };
 
-    let suppressed_suffix = if eval.suppressed_symbols.is_empty() {
+    let mut suppressed_parts = Vec::new();
+    if !eval.suppressed_symbols.is_empty() {
+        suppressed_parts.push(format!("suppressed: {}", eval.suppressed_symbols.len()));
+    }
+    if eval.suppressed_baseline_violations > 0 {
+        suppressed_parts.push(format!(
+            "baseline-suppressed: {}",
+            eval.suppressed_baseline_violations
+        ));
+    }
+    let suppressed_suffix = if suppressed_parts.is_empty() {
         String::new()
     } else {
-        format!(", suppressed: {}", eval.suppressed_symbols.len())
+        format!(", {}", suppressed_parts.join(", "))
     };
 
     if eval.passed {
@@ -1539,6 +1549,13 @@ fn render_check_json_with_limit(
         &eval.suppressed_symbols,
         true,
     );
+    if policy.check_baseline.is_some() || eval.suppressed_baseline_violations > 0 {
+        let _ = writeln!(
+            out,
+            "  \"suppressed_baseline_violations\": {},",
+            eval.suppressed_baseline_violations
+        );
+    }
 
     push_json_analysis_fields(&mut out, 2, analysis, &matrix, false);
     out.push_str("}\n");
@@ -3234,6 +3251,13 @@ fn push_batch_check_json_entry(
         &entry.evaluation.suppressed_symbols,
         true,
     );
+    if entry.evaluation.suppressed_baseline_violations > 0 {
+        let _ = writeln!(
+            out,
+            "      \"suppressed_baseline_violations\": {},",
+            entry.evaluation.suppressed_baseline_violations
+        );
+    }
     push_json_analysis_fields(out, 6, &entry.analysis, &matrix, false);
     if has_next {
         out.push_str("    },\n");
@@ -3259,6 +3283,16 @@ fn write_batch_check_json<W: IoWrite + ?Sized>(
         .iter()
         .map(|e| e.evaluation.suppressed_symbols.len())
         .sum();
+    let total_baseline_suppressed: usize = entries
+        .iter()
+        .map(|e| e.evaluation.suppressed_baseline_violations)
+        .sum();
+    let include_baseline_summary = policy.check_baseline.is_some() || total_baseline_suppressed > 0;
+    let baseline_summary_suffix = if include_baseline_summary {
+        format!(", \"suppressed_baseline_violations\": {total_baseline_suppressed}")
+    } else {
+        String::new()
+    };
     let rules = policy_rule_labels(policy);
 
     let mut buf = String::with_capacity(16 * 1024);
@@ -3277,13 +3311,13 @@ fn write_batch_check_json<W: IoWrite + ?Sized>(
         push_json_str_array_field(&mut buf, 2, "missing_dependencies", tree_ctx.missing, true);
         let _ = writeln!(
             buf,
-            "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"missing_dependencies\": {}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}}},",
+            "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"missing_dependencies\": {}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}{baseline_summary_suffix}}},",
             tree_ctx.missing.len()
         );
     } else {
         let _ = writeln!(
             buf,
-            "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}}},"
+            "  \"summary\": {{\"scanned\": {scanned}, \"passed\": {passed}, \"failed\": {failed}, \"skipped_non_elf\": {skipped_non_elf}, \"excluded\": {excluded}, \"suppressed_symbols\": {total_suppressed}{baseline_summary_suffix}}},"
         );
     }
     buf.push_str("  \"results\": [");
@@ -4592,6 +4626,9 @@ pub(crate) fn policy_rule_labels(policy: &Policy) -> Vec<String> {
     }
     if let Some(base) = &policy.exports_baseline {
         rules.push(format!("exports-baseline={}", base.source));
+    }
+    if let Some(base) = &policy.check_baseline {
+        rules.push(format!("baseline={}", base.source));
     }
     rules
 }

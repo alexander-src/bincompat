@@ -2,6 +2,11 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.12.0] - 2026-12-14
+
+### Baseline violation suppression on `bincompat check`
+- Added support for `--baseline <FILE>` and `baseline` in `bincompat.toml`, allowing users to baseline the set of `BC001`..`BC016` issues found by a previous `scan` or `check` JSON report and only fail CI if there are additional issues, a higher minimum symbol version, new symbols at existing version tags, reduced `RELRO` or `x86-64` ISA level, or additional binaries. Updated CLI help, shell completions, man page, GitHub Actions `baseline` input, and integration tests (`tests/check_baseline.rs`).
+
 ## [0.11.0] - 2026-12-05
 
 ### CycloneDX 1.5 JSON SBOM export for `scan` and `tree`

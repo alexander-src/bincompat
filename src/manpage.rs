@@ -299,6 +299,12 @@ pub fn render_manpage() -> String {
         "Enable PIE, full RELRO, NX stack, and stack canary checks."
     );
     let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".BI \\-\\-baseline \" FILE\"");
+    let _ = writeln!(
+        out,
+        "Suppress pre-existing BC001\\-BC016 violations already present in a saved \\fBscan\\fR or \\fBcheck\\fR JSON snapshot, failing CI only on new rule violations, higher symbol version floors, newly introduced offending symbols, weaker hardening levels, or new binaries."
+    );
+    let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BI \\-\\-exports\\-baseline \" FILE\"");
     let _ = writeln!(
         out,
@@ -722,11 +728,11 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".TP");
     let _ = writeln!(
         out,
-        ".BR target \", \" max_glibc \", \" max_glibcxx \", \" max_cxxabi \", \" max_x86_isa \", \" exports_baseline"
+        ".BR target \", \" max_glibc \", \" max_glibcxx \", \" max_cxxabi \", \" max_x86_isa \", \" baseline \", \" exports_baseline"
     );
     let _ = writeln!(
         out,
-        "String baseline target, version/ISA ceilings, and optional path to a JSON exports ABI baseline."
+        "String baseline target, version/ISA ceilings, and optional paths to a violation-suppression baseline or JSON exports ABI baseline."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(
@@ -974,6 +980,7 @@ mod tests {
             "allow_symbols",
             "ignore_weak_symbols",
             "exclude",
+            "baseline",
             "exports_baseline",
             "require_cet",
             "require_bti",

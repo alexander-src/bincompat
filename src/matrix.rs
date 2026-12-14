@@ -193,6 +193,7 @@ fn sanitize_base_policy_for_matrix(base_policy: &Policy) -> Policy {
     sanitized.target_libc = None;
     sanitized.require_glibc_abi = false;
     sanitized.exports_baseline = None;
+    sanitized.check_baseline = None;
     sanitized
 }
 

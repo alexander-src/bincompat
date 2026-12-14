@@ -16,7 +16,7 @@ inputs:
     required: false
     default: ''
   baseline:
-    description: 'Baseline ELF64 binary, directory, or JSON snapshot path for diff'
+    description: 'Baseline ELF64 binary, directory, or JSON snapshot path for diff, or saved scan/check JSON baseline for check'
     required: false
     default: ''
   candidate:
@@ -84,7 +84,7 @@ inputs:
     required: false
     default: ''
   version:
-    description: 'Release tag to download (for example v0.11.0 or latest)'
+    description: 'Release tag to download (for example v0.12.0 or latest)'
     required: false
     default: 'latest'
   repository:
@@ -320,6 +320,9 @@ runs:
           fi
           if [ -n "${INPUT_TARGET}" ]; then
             common_args+=(--target "${INPUT_TARGET}")
+          fi
+          if [ -n "${INPUT_BASELINE}" ]; then
+            common_args+=(--baseline "${INPUT_BASELINE}")
           fi
           if is_true "${INPUT_REQUIRE_HARDENING}"; then
             common_args+=(--require-hardening)

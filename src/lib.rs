@@ -57,7 +57,10 @@ pub use matrix::{
     all_matrix_targets, evaluate_matrix, parse_matrix_targets, render_matrix, MatrixBinaryEntry,
     MatrixMetadata, MatrixRenderOptions, MatrixReport, MatrixTarget, MatrixTargetResult,
 };
-pub use policy::{ExportsBaseline, ExportsBaselineEntry, Policy, PolicyEvaluation, Violation};
+pub use policy::{
+    CheckBaseline, CheckBaselineEntry, ExportsBaseline, ExportsBaselineEntry, Policy,
+    PolicyEvaluation, Violation,
+};
 pub use report::{
     render_batch_check, render_batch_check_with_options, render_batch_check_with_report_options,
     render_batch_diff, render_batch_scan, render_batch_scan_with_options,
