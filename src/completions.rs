@@ -37,7 +37,7 @@ impl Shell {
 }
 
 const SUBCOMMANDS: &str =
-    "scan check matrix diff exports tree init explain targets completions man help";
+    "scan check matrix diff exports tree init explain targets host completions man help";
 const FORMAT_VALUES: &str = "text json markdown sarif github html junit csv";
 const SCAN_FORMAT_VALUES: &str = "text json markdown sarif github html junit csv cyclonedx";
 const DIFF_FORMAT_VALUES: &str = "text json markdown sarif github html junit csv";
@@ -46,6 +46,7 @@ const EXPORTS_FORMAT_VALUES: &str = "text json html csv markdown";
 const THEME_VALUES: &str = "auto dark light";
 const TREE_FORMAT_VALUES: &str = "text json markdown html dot cyclonedx";
 const TARGETS_FORMAT_VALUES: &str = "text json markdown github html csv";
+const HOST_FORMAT_VALUES: &str = "text json markdown";
 const EXPLAIN_FORMAT_VALUES: &str = "text json markdown csv";
 const RELRO_VALUES: &str = "partial full";
 const X86_ISA_VALUES: &str = "v1 v2 v3 v4";
@@ -80,22 +81,24 @@ const TREE_FLAGS: &str = "\
 const INIT_FLAGS: &str = "--target --force --stdout -h --help";
 const EXPLAIN_FLAGS: &str = "--list --format -o --out -h --help";
 const TARGETS_FLAGS: &str = "--format -o --out -h --help";
+const HOST_FLAGS: &str = "--sysroot --format -o --out -h --help";
 const COMPLETIONS_FLAGS: &str = "-o --out -h --help";
 const MAN_FLAGS: &str = "-o --out -h --help";
 
 /// Generates a shell completion script for `bincompat`.
 pub fn render_completions(shell: Shell) -> String {
     let target_ids = supported_target_ids().join(" ");
+    let single_target_ids = format!("{target_ids} host native");
     let rule_ids = all_rule_ids().join(" ");
     match shell {
-        Shell::Bash => render_bash(&target_ids, &rule_ids),
-        Shell::Zsh => render_zsh(&target_ids, &rule_ids),
-        Shell::Fish => render_fish(&target_ids, &rule_ids),
-        Shell::PowerShell => render_powershell(&target_ids, &rule_ids),
+        Shell::Bash => render_bash(&target_ids, &single_target_ids, &rule_ids),
+        Shell::Zsh => render_zsh(&target_ids, &single_target_ids, &rule_ids),
+        Shell::Fish => render_fish(&target_ids, &single_target_ids, &rule_ids),
+        Shell::PowerShell => render_powershell(&target_ids, &single_target_ids, &rule_ids),
     }
 }
 
-fn render_bash(target_ids: &str, rule_ids: &str) -> String {
+fn render_bash(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# bash completion for bincompat");
     let _ = writeln!(out, "_bincompat() {{");
@@ -122,6 +125,11 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "                COMPREPLY=( $(compgen -W \"{TARGETS_FORMAT_VALUES}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            elif [[ \"$subcmd\" == \"host\" ]]; then");
+    let _ = writeln!(
+        out,
+        "                COMPREPLY=( $(compgen -W \"{HOST_FORMAT_VALUES}\" -- \"$cur\") )"
     );
     let _ = writeln!(
         out,
@@ -170,7 +178,14 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "            fi");
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "            ;;");
-    let _ = writeln!(out, "        --target|--targets)");
+    let _ = writeln!(out, "        --target)");
+    let _ = writeln!(
+        out,
+        "            COMPREPLY=( $(compgen -W \"{single_target_ids}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            return 0");
+    let _ = writeln!(out, "            ;;");
+    let _ = writeln!(out, "        --targets)");
     let _ = writeln!(
         out,
         "            COMPREPLY=( $(compgen -W \"{target_ids}\" -- \"$cur\") )"
@@ -322,6 +337,12 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
         "            COMPREPLY=( $(compgen -W \"{TARGETS_FLAGS}\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            ;;");
+    let _ = writeln!(out, "        host)");
+    let _ = writeln!(
+        out,
+        "            COMPREPLY=( $(compgen -W \"{HOST_FLAGS}\" -- \"$cur\") )"
+    );
+    let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "        completions)");
     let _ = writeln!(out, "            if [[ \"$cur\" == -* ]]; then");
     let _ = writeln!(
@@ -344,7 +365,7 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "        help)");
     let _ = writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"scan check matrix diff exports tree init explain targets completions man\" -- \"$cur\") )"
+        "            COMPREPLY=( $(compgen -W \"scan check matrix diff exports tree init explain targets host completions man\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            ;;");
     let _ = writeln!(out, "    esac");
@@ -353,7 +374,7 @@ fn render_bash(target_ids: &str, rule_ids: &str) -> String {
     out
 }
 
-fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
+fn render_zsh(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#compdef bincompat");
     let _ = writeln!(out);
@@ -395,6 +416,10 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "        'targets:List built-in Linux distribution compatibility baselines'"
+    );
+    let _ = writeln!(
+        out,
+        "        'host:Detect the Linux host or sysroot runtime ABI from ELF64 version tables'"
     );
     let _ = writeln!(
         out,
@@ -462,7 +487,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "                        '*--target=[Apply distro preset]:target:({target_ids})' \\"
+        "                        '*--target=[Apply distro preset]:target:({single_target_ids})' \\"
     );
     let _ = writeln!(
         out,
@@ -887,7 +912,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "                    _arguments \\");
     let _ = writeln!(
         out,
-        "                        '--target=[Target distro baseline]:target:({target_ids})' \\"
+        "                        '--target=[Target distro baseline]:target:({single_target_ids})' \\"
     );
     let _ = writeln!(
         out,
@@ -938,6 +963,25 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
         "                        '(-h --help)'{{-h,--help}}'[Show help]'"
     );
     let _ = writeln!(out, "                    ;;");
+    let _ = writeln!(out, "                host)");
+    let _ = writeln!(out, "                    _arguments \\");
+    let _ = writeln!(
+        out,
+        "                        '--sysroot=[Inspect Linux root filesystem]:dir:_files -/' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--format=[Output format]:format:({HOST_FORMAT_VALUES})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-o --out)'{{-o,--out}}'[Write report to FILE]:file:_files' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '(-h --help)'{{-h,--help}}'[Show help]'"
+    );
+    let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "                completions)");
     let _ = writeln!(out, "                    _arguments \\");
     let _ = writeln!(
@@ -964,7 +1008,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "                help)");
     let _ = writeln!(
         out,
-        "                    _arguments '1:subcommand:(scan check matrix diff exports tree init explain targets completions man)'"
+        "                    _arguments '1:subcommand:(scan check matrix diff exports tree init explain targets host completions man)'"
     );
     let _ = writeln!(out, "                    ;;");
     let _ = writeln!(out, "            esac");
@@ -976,7 +1020,7 @@ fn render_zsh(target_ids: &str, rule_ids: &str) -> String {
     out
 }
 
-fn render_fish(target_ids: &str, rule_ids: &str) -> String {
+fn render_fish(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# fish completion for bincompat");
     let _ = writeln!(
@@ -1022,6 +1066,10 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(
         out,
         "complete -c bincompat -n '__fish_use_subcommand' -a targets -d 'List built-in distro baselines'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_use_subcommand' -a host -d 'Detect Linux host or sysroot runtime ABI'"
     );
     let _ = writeln!(
         out,
@@ -1075,7 +1123,7 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l target -r -a '{target_ids}' -d 'Apply distro preset'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from check' -l target -r -a '{single_target_ids}' -d 'Apply distro preset'"
     );
     let _ = writeln!(
         out,
@@ -1494,7 +1542,7 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     // init
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from init' -l target -r -a '{target_ids}' -d 'Target distro baseline'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from init' -l target -r -a '{single_target_ids}' -d 'Target distro baseline'"
     );
     let _ = writeln!(
         out,
@@ -1548,6 +1596,25 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(out);
 
+    // host
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from host' -l sysroot -r -a '(__fish_complete_directories)' -d 'Inspect Linux root filesystem'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from host' -l format -r -a '{HOST_FORMAT_VALUES}' -d 'Output format'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from host' -s o -l out -r -F -d 'Write report to FILE'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from host' -s h -l help -d 'Show help'"
+    );
+    let _ = writeln!(out);
+
     // completions & help
     let _ = writeln!(
         out,
@@ -1571,7 +1638,7 @@ fn render_fish(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check matrix diff exports tree init explain targets completions man' -d 'Subcommand'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from help' -f -a 'scan check matrix diff exports tree init explain targets host completions man' -d 'Subcommand'"
     );
     out
 }
@@ -1584,10 +1651,11 @@ fn ps_quote_words(words: &str) -> String {
         .join(", ")
 }
 
-fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
+fn render_powershell(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> String {
     let ps_subcommands = ps_quote_words(SUBCOMMANDS);
-    let ps_help_topics =
-        ps_quote_words("scan check matrix diff exports tree init explain targets completions man");
+    let ps_help_topics = ps_quote_words(
+        "scan check matrix diff exports tree init explain targets host completions man",
+    );
     let ps_formats = ps_quote_words(FORMAT_VALUES);
     let ps_scan_formats = ps_quote_words(SCAN_FORMAT_VALUES);
     let ps_diff_formats = ps_quote_words(DIFF_FORMAT_VALUES);
@@ -1595,12 +1663,14 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let ps_exports_formats = ps_quote_words(EXPORTS_FORMAT_VALUES);
     let ps_tree_formats = ps_quote_words(TREE_FORMAT_VALUES);
     let ps_targets_formats = ps_quote_words(TARGETS_FORMAT_VALUES);
+    let ps_host_formats = ps_quote_words(HOST_FORMAT_VALUES);
     let ps_explain_formats = ps_quote_words(EXPLAIN_FORMAT_VALUES);
     let ps_themes = ps_quote_words(THEME_VALUES);
     let ps_relro = ps_quote_words(RELRO_VALUES);
     let ps_isa = ps_quote_words(X86_ISA_VALUES);
     let ps_shells = ps_quote_words(SHELL_VALUES);
     let ps_targets = ps_quote_words(target_ids);
+    let ps_single_targets = ps_quote_words(single_target_ids);
     let ps_rules = ps_quote_words(rule_ids);
     let ps_scan_flags = ps_quote_words(SCAN_FLAGS);
     let ps_check_flags = ps_quote_words(CHECK_FLAGS);
@@ -1611,6 +1681,7 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let ps_init_flags = ps_quote_words(INIT_FLAGS);
     let ps_explain_flags = ps_quote_words(EXPLAIN_FLAGS);
     let ps_targets_flags = ps_quote_words(TARGETS_FLAGS);
+    let ps_host_flags = ps_quote_words(HOST_FLAGS);
     let ps_completions_flags = ps_quote_words(COMPLETIONS_FLAGS);
     let ps_man_flags = ps_quote_words(MAN_FLAGS);
 
@@ -1693,6 +1764,10 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     );
     let _ = writeln!(
         out,
+        "                'host' {{ & $emit @({ps_host_formats}); return }}"
+    );
+    let _ = writeln!(
+        out,
         "                'explain' {{ & $emit @({ps_explain_formats}); return }}"
     );
     let _ = writeln!(
@@ -1723,7 +1798,7 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
     let _ = writeln!(out, "        }}");
     let _ = writeln!(
         out,
-        "        '--target' {{ & $emit @({ps_targets}); return }}"
+        "        '--target' {{ & $emit @({ps_single_targets}); return }}"
     );
     let _ = writeln!(
         out,
@@ -1787,6 +1862,10 @@ fn render_powershell(target_ids: &str, rule_ids: &str) -> String {
         out,
         "        'targets' {{ & $emit @({ps_targets_flags}) 'ParameterName' }}"
     );
+    let _ = writeln!(
+        out,
+        "        'host' {{ & $emit @({ps_host_flags}) 'ParameterName' }}"
+    );
     let _ = writeln!(out, "        'completions' {{");
     let _ = writeln!(
         out,
@@ -1843,6 +1922,7 @@ mod tests {
             "init",
             "explain",
             "targets",
+            "host",
             "completions",
             "man",
             "help",

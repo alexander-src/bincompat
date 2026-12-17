@@ -10,14 +10,15 @@ use std::thread;
 
 use bincompat::{
     all_matrix_targets, analyze_file, analyze_file_for_exports, analyze_file_with_options,
-    check_dependency_trees, collect_candidate_files, collect_dependency_tree_analyses,
-    diff_analyses_with_options, diff_directories, diff_directory_and_snapshot_with_mode,
-    diff_exported_abi_only, diff_snapshot_and_directory_with_mode, diff_snapshots_with_mode,
-    discover_targets, evaluate_matrix, format_export_chunk, is_json_snapshot_file,
-    load_policy_config, load_scan_snapshot_with_kind, lookup_rule, parse_matrix_targets,
-    render_batch_diff, render_batch_exports, render_check_with_options, render_completions,
-    render_diff, render_explain_list, render_explain_rule, render_exports, render_exports_summary,
-    render_fleet_summary, render_manpage, render_matrix, render_scan_with_options,
+    check_dependency_trees, collect_candidate_files, collect_dependency_tree_analyses, detect_host,
+    detect_host_from_sysroot, diff_analyses_with_options, diff_directories,
+    diff_directory_and_snapshot_with_mode, diff_exported_abi_only,
+    diff_snapshot_and_directory_with_mode, diff_snapshots_with_mode, discover_targets,
+    evaluate_matrix, format_export_chunk, is_json_snapshot_file, load_policy_config,
+    load_scan_snapshot_with_kind, lookup_rule, parse_matrix_targets, render_batch_diff,
+    render_batch_exports, render_check_with_options, render_completions, render_diff,
+    render_explain_list, render_explain_rule, render_exports, render_exports_summary,
+    render_fleet_summary, render_host, render_manpage, render_matrix, render_scan_with_options,
     render_starter_config, render_targets, render_tree, resolve_dependency_tree, summarize_check,
     summarize_scan, summarize_tree_check, try_analyze_elf64_file,
     try_analyze_elf64_file_for_exports, write_batch_check_with_report_options,
@@ -48,6 +49,7 @@ USAGE:
   bincompat init [path] [--target <DISTRO>] [--force] [--stdout]
   bincompat explain <RULE_ID|--list> [--format text|json|markdown|csv] [--out <FILE>]
   bincompat targets [--format text|json|markdown|github|html|csv] [--out <FILE>]
+  bincompat host [--sysroot <DIR>] [--format text|json|markdown] [--out <FILE>]
   bincompat completions <bash|zsh|fish|powershell> [--out <FILE>]
   bincompat man [--out <FILE>]
   bincompat --help | --version
@@ -70,7 +72,8 @@ CHECK OPTIONS:
   -c, --config <FILE>          Load policy rules from a TOML config file (CLI flags override)
   --target <DISTRO>            Apply distro preset (run `bincompat targets` for full list;
                                includes rhel-8..10, ubuntu-20.04..26.04, debian-11..13,
-                               amazon-linux-2, amazon-linux-2023, fedora-42, and alpine/musl)
+                               amazon-linux-2, amazon-linux-2023, fedora-42, alpine/musl,
+                               and host/native to detect this Linux machine's ABI)
   --max-glibc <VER>            Fail if any symbol requires GLIBC > VER (overrides --target)
   --max-glibcxx <VER>          Fail if any symbol requires GLIBCXX > VER (overrides --target)
   --max-cxxabi <VER>           Fail if any symbol requires CXXABI > VER (overrides --target)
@@ -172,7 +175,8 @@ OPTIONS:
   -c, --config <FILE>          Load policy rules from a TOML config file (CLI flags override)
   --target <DISTRO>            Apply distro preset (run `bincompat targets` for full list;
                                includes rhel-8..10, ubuntu-20.04..26.04, debian-11..13,
-                               amazon-linux-2, amazon-linux-2023, fedora-42, and alpine/musl)
+                               amazon-linux-2, amazon-linux-2023, fedora-42, alpine/musl,
+                               and host/native to detect this Linux machine's ABI)
   --max-glibc <VER>            Fail if any symbol requires GLIBC > VER (overrides --target)
   --max-glibcxx <VER>          Fail if any symbol requires GLIBCXX > VER (overrides --target)
   --max-cxxabi <VER>           Fail if any symbol requires CXXABI > VER (overrides --target)
@@ -327,6 +331,25 @@ OPTIONS:
 All value-taking long options accept both `--flag value` and `--flag=value`.
 ";
 
+const HOST_USAGE: &str = "\
+bincompat host - Detect the Linux host (or sysroot) runtime ABI from ELF64 version tables
+
+USAGE:
+  bincompat host [options]
+
+OPTIONS:
+  --sysroot <DIR>              Inspect a Linux root filesystem at DIR instead of /
+  --format <FMT>               Output format: text (default), json, markdown (md)
+  -o, --out <FILE>             Write report to FILE instead of stdout
+  -h, --help                   Show this help message
+
+Reads /etc/os-release (or /usr/lib/os-release), /proc/sys/kernel/osrelease, and ELF64
+.gnu.version_d tables in libc.so.6, libstdc++.so.6, and libgcc_s.so.1 (or ld-musl-*.so.1)
+directly without spawning external tools. Use `--target host` (alias `native`) on `check`
+or `target = \"host\"` in bincompat.toml to enforce the detected host ABI.
+All value-taking long options accept both `--flag value` and `--flag=value`.
+";
+
 const COMPLETIONS_USAGE: &str = "\
 bincompat completions - Generate shell completion scripts for bash, zsh, fish, or powershell
 
@@ -425,6 +448,7 @@ enum HelpTopic {
     Init,
     Explain,
     Targets,
+    Host,
     Completions,
     Man,
 }
@@ -442,6 +466,7 @@ impl HelpTopic {
             Self::Init => INIT_USAGE,
             Self::Explain => EXPLAIN_USAGE,
             Self::Targets => TARGETS_USAGE,
+            Self::Host => HOST_USAGE,
             Self::Completions => COMPLETIONS_USAGE,
             Self::Man => MAN_USAGE,
         }
@@ -459,6 +484,11 @@ enum Command {
         out: Option<PathBuf>,
     },
     Targets {
+        format: OutputFormat,
+        out: Option<PathBuf>,
+    },
+    Host {
+        sysroot: Option<PathBuf>,
         format: OutputFormat,
         out: Option<PathBuf>,
     },
@@ -753,6 +783,19 @@ fn run(args: &[String]) -> Result<u8> {
         }
         Command::Targets { format, out } => {
             let rendered = render_targets(format);
+            emit_output(&rendered, out.as_deref())?;
+            Ok(0)
+        }
+        Command::Host {
+            sysroot,
+            format,
+            out,
+        } => {
+            let host = match sysroot {
+                Some(ref dir) => detect_host_from_sysroot(dir, env::consts::ARCH)?,
+                None => detect_host()?,
+            };
+            let rendered = render_host(format, &host)?;
             emit_output(&rendered, out.as_deref())?;
             Ok(0)
         }
@@ -1678,7 +1721,7 @@ fn classify_diff_input(path: &Path) -> Result<DiffInput> {
 fn parse_args(args: &[String]) -> Result<Command> {
     if args.is_empty() {
         return Err(BincompatError::InvalidArgument(
-            "missing subcommand (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'init', 'explain', 'targets', 'completions', or 'man'; run --help for usage)"
+            "missing subcommand (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'init', 'explain', 'targets', 'host', 'completions', or 'man'; run --help for usage)"
                 .to_string(),
         ));
     }
@@ -1689,6 +1732,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "-V" | "--version" => Ok(Command::Version),
         "explain" => parse_explain_args(&args[1..]),
         "targets" => parse_targets_args(&args[1..]),
+        "host" => parse_host_args(&args[1..]),
         "completions" => parse_completions_args(&args[1..]),
         "man" => parse_man_args(&args[1..]),
         "scan" => parse_scan_args(&args[1..]),
@@ -1699,7 +1743,7 @@ fn parse_args(args: &[String]) -> Result<Command> {
         "tree" => parse_tree_args(&args[1..]),
         "init" => parse_init_args(&args[1..]),
         other => Err(BincompatError::InvalidArgument(format!(
-            "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'init', 'explain', 'targets', 'completions', or 'man')"
+            "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'init', 'explain', 'targets', 'host', 'completions', or 'man')"
         ))),
     }
 }
@@ -1718,11 +1762,12 @@ fn parse_help_args(args: &[String]) -> Result<Command> {
         "init" => HelpTopic::Init,
         "explain" => HelpTopic::Explain,
         "targets" => HelpTopic::Targets,
+        "host" => HelpTopic::Host,
         "completions" => HelpTopic::Completions,
         "man" => HelpTopic::Man,
         other => {
             return Err(BincompatError::InvalidArgument(format!(
-                "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'init', 'explain', 'targets', 'completions', or 'man')"
+                "unknown subcommand '{other}' (expected 'scan', 'check', 'matrix', 'diff', 'exports', 'tree', 'init', 'explain', 'targets', 'host', 'completions', or 'man')"
             )));
         }
     };
@@ -2195,6 +2240,77 @@ fn parse_targets_args(args: &[String]) -> Result<Command> {
     }
 
     Ok(Command::Targets { format, out })
+}
+
+fn parse_host_args(args: &[String]) -> Result<Command> {
+    if has_help_flag_before_sentinel(args) {
+        return Ok(Command::Help(HelpTopic::Host));
+    }
+
+    let mut sysroot: Option<PathBuf> = None;
+    let mut format = OutputFormat::Text;
+    let mut out: Option<PathBuf> = None;
+    let mut after_sentinel = false;
+    let mut idx = 0usize;
+
+    while idx < args.len() {
+        let arg = args[idx].as_str();
+        if !after_sentinel && arg == "--" {
+            after_sentinel = true;
+            idx += 1;
+            continue;
+        }
+        if after_sentinel {
+            return Err(BincompatError::InvalidArgument(format!(
+                "unexpected positional argument '{arg}' for host"
+            )));
+        }
+
+        let (flag, inline) = split_long_option(arg);
+        match flag {
+            "-h" | "--help" => {
+                reject_inline_value(flag, inline)?;
+                return Ok(Command::Help(HelpTopic::Host));
+            }
+            "--sysroot" => {
+                let raw = take_non_empty_value(args, &mut idx, "--sysroot", inline, "directory")?;
+                sysroot = Some(PathBuf::from(raw));
+            }
+            "--format" => {
+                let raw = take_value(args, &mut idx, "--format", inline)?;
+                format = OutputFormat::parse(raw)?;
+                if !matches!(
+                    format,
+                    OutputFormat::Text | OutputFormat::Json | OutputFormat::Markdown
+                ) {
+                    return Err(BincompatError::InvalidArgument(format!(
+                        "host does not support --format {raw} (expected text, json, or markdown)"
+                    )));
+                }
+            }
+            "-o" | "--out" => {
+                let raw = take_non_empty_value(args, &mut idx, flag, inline, "path")?;
+                out = Some(PathBuf::from(raw));
+            }
+            other if other.starts_with('-') => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unknown option '{arg}'"
+                )));
+            }
+            positional => {
+                return Err(BincompatError::InvalidArgument(format!(
+                    "unexpected positional argument '{positional}' for host"
+                )));
+            }
+        }
+        idx += 1;
+    }
+
+    Ok(Command::Host {
+        sysroot,
+        format,
+        out,
+    })
 }
 
 fn parse_completions_args(args: &[String]) -> Result<Command> {

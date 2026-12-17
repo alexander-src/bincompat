@@ -24,7 +24,7 @@ inputs:
     required: false
     default: ''
   target:
-    description: 'Built-in Linux distribution target preset (for example rhel-8, ubuntu-22.04, alpine)'
+    description: 'Built-in Linux distribution target preset (for example rhel-8, ubuntu-22.04, alpine, or host)'
     required: false
     default: ''
   config:
@@ -84,7 +84,7 @@ inputs:
     required: false
     default: ''
   version:
-    description: 'Release tag to download (for example v0.12.0 or latest)'
+    description: 'Release tag to download (for example v0.13.0 or latest)'
     required: false
     default: 'latest'
   repository:

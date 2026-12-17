@@ -8,6 +8,7 @@ pub mod elf;
 pub mod error;
 pub mod explain;
 pub mod exports;
+pub mod host;
 mod html;
 pub mod manpage;
 pub mod matrix;
@@ -50,6 +51,11 @@ pub use exports::{
     render_exports_summary, summarize_exports, write_batch_exports, write_formatted_export_chunks,
     BatchExportEntry, ExportReportOptions, ExportVersionSummary, ExportsSummary,
     ExportsSummaryAccumulator, FormattedExportChunk,
+};
+pub use host::{
+    apply_host_abi_to_policy, detect_host, detect_host_from_sysroot, extract_verdef_abi,
+    is_host_target_spec, parse_kernel_release, parse_os_release, render_host, HostAbi, OsRelease,
+    HOST_TARGET_ID,
 };
 pub use html::HtmlTheme;
 pub use manpage::render_manpage;

@@ -6,6 +6,7 @@ use std::path::{Path, PathBuf};
 use crate::distro::{is_musl_target_spec, lookup_distro, supported_target_ids};
 use crate::elf::RelroStatus;
 use crate::error::{BincompatError, Result};
+use crate::host::{is_host_target_spec, HOST_TARGET_ID};
 use crate::policy::Policy;
 use crate::version::Version;
 
@@ -19,7 +20,13 @@ pub const DEFAULT_INIT_TARGET: &str = "rhel-8";
 /// and rejects unknown targets with an actionable error listing all supported IDs.
 pub fn render_starter_config(target: Option<&str>) -> Result<String> {
     let raw_target = target.unwrap_or(DEFAULT_INIT_TARGET);
-    let (canonical, target_comment) = if is_musl_target_spec(raw_target) {
+    let (canonical, target_comment) = if is_host_target_spec(raw_target) {
+        (
+            HOST_TARGET_ID,
+            "Native Linux host ABI (detected at check time from system libc/libstdc++/libgcc_s)"
+                .to_string(),
+        )
+    } else if is_musl_target_spec(raw_target) {
         (
             "alpine",
             "Alpine Linux (musl: allows static or pure musl binaries; rejects dynamic glibc)"
@@ -40,7 +47,7 @@ pub fn render_starter_config(target: Option<&str>) -> Result<String> {
         )
     } else {
         return Err(BincompatError::InvalidArgument(format!(
-            "unknown --target '{raw_target}' (supported: {})",
+            "unknown --target '{raw_target}' (supported: {}, host)",
             supported_target_ids().join(", ")
         )));
     };
@@ -347,11 +354,14 @@ pub fn parse_policy_config(input: &str) -> Result<PolicyConfig> {
                 match key.as_str() {
                     "target" => {
                         let target = parse_string_value(val_trimmed, "target", line_no)?;
-                        if lookup_distro(&target).is_none() && !is_musl_target_spec(&target) {
+                        if lookup_distro(&target).is_none()
+                            && !is_musl_target_spec(&target)
+                            && !is_host_target_spec(&target)
+                        {
                             return Err(config_err(
                                 line_no,
                                 &format!(
-                                    "unknown target '{target}' (supported: {})",
+                                    "unknown target '{target}' (supported: {}, host)",
                                     supported_target_ids().join(", ")
                                 ),
                             ));

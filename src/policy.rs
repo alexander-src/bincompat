@@ -348,8 +348,13 @@ impl Policy {
     }
 
     /// Applies a built-in Linux distribution compatibility baseline (`--target`),
-    /// supporting glibc distros as well as `alpine` / `musl`.
+    /// supporting glibc distros, `alpine` / `musl`, and `host` / `native`.
     pub fn apply_distro_target(&mut self, target: &str) -> Result<&'static str> {
+        if crate::host::is_host_target_spec(target) {
+            let host = crate::host::detect_host()?;
+            crate::host::apply_host_abi_to_policy(&host, self);
+            return Ok(crate::host::HOST_TARGET_ID);
+        }
         if is_musl_target_spec(target) {
             self.target_libc = Some(TargetLibc::Musl);
             self.require_glibc_abi = false;
@@ -360,14 +365,14 @@ impl Policy {
         }
         let baseline = lookup_distro(target).ok_or_else(|| {
             BincompatError::InvalidArgument(format!(
-                "unknown --target '{target}' (supported: {})",
+                "unknown --target '{target}' (supported: {}, host)",
                 supported_target_ids().join(", ")
             ))
         })?;
         let glibc = Version::parse(baseline.glibc).expect("valid static glibc version");
         let glibcxx = Version::parse(baseline.glibcxx).expect("valid static glibcxx version");
-        self.set_min_max_version("GLIBC", glibc);
-        self.set_min_max_version("GLIBCXX", glibcxx);
+        self.tighten_max_version("GLIBC", glibc);
+        self.tighten_max_version("GLIBCXX", glibcxx);
         if !baseline.supports_dt_relr {
             self.forbid_abi_tags.insert("GLIBC_ABI_DT_RELR".to_string());
         }
@@ -376,7 +381,7 @@ impl Policy {
         Ok(baseline.id)
     }
 
-    fn set_min_max_version(&mut self, family: &str, version: Version) {
+    pub(crate) fn tighten_max_version(&mut self, family: &str, version: Version) {
         match self.max_versions.get(family) {
             Some(existing) if existing <= &version => {}
             _ => {

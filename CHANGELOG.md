@@ -2,6 +2,13 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.13.0] - 2026-12-17
+
+### Native Linux host ABI detection (`bincompat host` and `--target host`)
+- Added `bincompat host` (`src/host.rs`, `detect_host`, `detect_host_from_sysroot`, `apply_host_abi_to_policy`, `extract_verdef_abi`, `parse_os_release`, `parse_kernel_release`, `render_host`) to inspect the running Linux host or an extracted `--sysroot <DIR>` root filesystem directly from `etc/os-release`, `proc/sys/kernel/osrelease`, and ELF64 `.gnu.version_d` tables in `libc.so.6`, `libstdc++.so.6`, and `libgcc_s.so.1` (or `ld-musl-*.so.1`) without spawning external tools, with `text`, `json`, and `markdown` output (`-o`/`--out`).
+- Added `--target host` (alias `native`) across `bincompat check`, `bincompat init`, and `target = "host"` in `bincompat.toml` (`Policy::apply_distro_target` tightens every detected version family ceiling and forbids `GLIBC_ABI_DT_RELR` when the host lacks `DT_RELR`, or mirrors `alpine` on musl hosts; non-Linux hosts return an error pointing to `--sysroot`).
+- Updated CLI help, all 4 shell completion scripts (`bash`, `zsh`, `fish`, `powershell`), `bincompat man` (date `2026-12-17`), `action.yml`, Linux CI smoke check, `README.md`, and integration tests (`tests/host_detection.rs`).
+
 ## [0.12.0] - 2026-12-14
 
 ### Baseline violation suppression on `bincompat check`
