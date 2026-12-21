@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crate::distro::DISTRO_BASELINES;
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
-const RELEASE_DATE: &str = "2026-12-17";
+const RELEASE_DATE: &str = "2026-12-21";
 
 /// Renders a complete Unix `man(1)` roff manual page for `bincompat`.
 pub fn render_manpage() -> String {
@@ -695,7 +695,7 @@ pub fn render_manpage() -> String {
         \\fIDIR\\fR) runtime ABI by reading \\fI/etc/os-release\\fR, \\fI/proc/sys/kernel/osrelease\\fR, \
         and ELF64 \\fB.gnu.version_d\\fR tables in \\fIlibc.so.6\\fR, \\fIlibstdc++.so.6\\fR, and \
         \\fIlibgcc_s.so.1\\fR (or \\fIld-musl-*.so.1\\fR) without spawning external tools. Supports \
-        \\fB\\-\\-format\\fR \\fBtext\\fR, \\fBjson\\fR, or \\fBmarkdown\\fR (\\fBmd\\fR)."
+        \\fB\\-\\-format\\fR \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR (\\fBmd\\fR), or \\fBtoml\\fR (exporting a portable \\fIbincompat.toml\\fR policy pinned to the host ABI)."
     );
 
     let _ = writeln!(out, ".SS completions");
@@ -910,6 +910,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, "bincompat explain \\-\\-list \\-\\-format=csv");
     let _ = writeln!(out, "bincompat targets \\-\\-format=csv");
     let _ = writeln!(out, "bincompat host \\-\\-format=json");
+    let _ = writeln!(out, "bincompat host \\-\\-format=toml \\-o bincompat.toml");
     let _ = writeln!(out, "bincompat check ./build/app \\-\\-target=host");
     let _ = writeln!(
         out,

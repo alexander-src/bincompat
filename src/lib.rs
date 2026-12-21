@@ -54,8 +54,8 @@ pub use exports::{
 };
 pub use host::{
     apply_host_abi_to_policy, detect_host, detect_host_from_sysroot, extract_verdef_abi,
-    is_host_target_spec, parse_kernel_release, parse_os_release, render_host, HostAbi, OsRelease,
-    HOST_TARGET_ID,
+    is_host_target_spec, parse_kernel_release, parse_os_release, render_host, render_host_toml,
+    HostAbi, OsRelease, HOST_TARGET_ID,
 };
 pub use html::HtmlTheme;
 pub use manpage::render_manpage;

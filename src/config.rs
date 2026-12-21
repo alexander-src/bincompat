@@ -260,6 +260,15 @@ impl PolicyConfig {
         if let Some(v) = &self.max_cxxabi {
             policy.set_max_version("CXXABI", v.clone());
         }
+        if apply_target
+            && self.target.is_none()
+            && (self.max_glibc.is_some() || self.max_versions.contains_key("GLIBC"))
+        {
+            policy.require_glibc_abi = true;
+            if policy.target_libc.is_none() {
+                policy.target_libc = Some(crate::distro::TargetLibc::Glibc);
+            }
+        }
         Ok(())
     }
 }

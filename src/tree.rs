@@ -1743,6 +1743,10 @@ pub fn render_tree(format: OutputFormat, tree: &DependencyTree) -> Result<String
             "tree does not support --format csv (expected text, json, markdown, html, dot, or cyclonedx)"
                 .to_string(),
         )),
+        OutputFormat::Toml => Err(BincompatError::InvalidArgument(
+            "tree does not support --format toml (expected text, json, markdown, html, dot, or cyclonedx)"
+                .to_string(),
+        )),
     }
 }
 

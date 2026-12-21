@@ -49,7 +49,7 @@ USAGE:
   bincompat init [path] [--target <DISTRO>] [--force] [--stdout]
   bincompat explain <RULE_ID|--list> [--format text|json|markdown|csv] [--out <FILE>]
   bincompat targets [--format text|json|markdown|github|html|csv] [--out <FILE>]
-  bincompat host [--sysroot <DIR>] [--format text|json|markdown] [--out <FILE>]
+  bincompat host [--sysroot <DIR>] [--format text|json|markdown|toml] [--out <FILE>]
   bincompat completions <bash|zsh|fish|powershell> [--out <FILE>]
   bincompat man [--out <FILE>]
   bincompat --help | --version
@@ -310,7 +310,7 @@ USAGE:
 
 OPTIONS:
   --list                       List all 26 check, diff, and export rules with summaries
-  --format <FMT>               Output format: text (default), json, markdown (md), csv
+  --format <FMT>               Output format: text (default), json, markdown (md), toml, csv
   -o, --out <FILE>             Write output to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -324,7 +324,7 @@ USAGE:
   bincompat targets [options]
 
 OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown (md), github, html, csv
+  --format <FMT>               Output format: text (default), json, markdown (md), toml, github, html, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -339,7 +339,7 @@ USAGE:
 
 OPTIONS:
   --sysroot <DIR>              Inspect a Linux root filesystem at DIR instead of /
-  --format <FMT>               Output format: text (default), json, markdown (md)
+  --format <FMT>               Output format: text (default), json, markdown (md), toml
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -2281,10 +2281,13 @@ fn parse_host_args(args: &[String]) -> Result<Command> {
                 format = OutputFormat::parse(raw)?;
                 if !matches!(
                     format,
-                    OutputFormat::Text | OutputFormat::Json | OutputFormat::Markdown
+                    OutputFormat::Text
+                        | OutputFormat::Json
+                        | OutputFormat::Markdown
+                        | OutputFormat::Toml
                 ) {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "host does not support --format {raw} (expected text, json, or markdown)"
+                        "host does not support --format {raw} (expected text, json, markdown, or toml)"
                     )));
                 }
             }
@@ -2508,7 +2511,7 @@ fn parse_scan_args(args: &[String]) -> Result<Command> {
                 "scan --summary does not support --format {label} (expected text, json, markdown, or csv)"
             )));
         }
-    } else if matches!(format, OutputFormat::Dot) {
+    } else if matches!(format, OutputFormat::Dot | OutputFormat::Toml) {
         let label = raw_format.as_deref().unwrap_or(format.as_str());
         return Err(BincompatError::InvalidArgument(format!(
             "scan does not support --format {label} (expected text, json, markdown, sarif, github, html, junit, csv, or cyclonedx)"
@@ -3073,7 +3076,10 @@ fn parse_check_args(args: &[String]) -> Result<Command> {
                 "check --summary does not support --format {label} (expected text, json, markdown, or csv)"
             )));
         }
-    } else if matches!(format, OutputFormat::Dot | OutputFormat::CycloneDx) {
+    } else if matches!(
+        format,
+        OutputFormat::Dot | OutputFormat::CycloneDx | OutputFormat::Toml
+    ) {
         let label = raw_format.as_deref().unwrap_or(format.as_str());
         return Err(BincompatError::InvalidArgument(format!(
             "check does not support --format {label} (expected text, json, markdown, sarif, github, html, junit, or csv)"

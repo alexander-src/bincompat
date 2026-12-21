@@ -632,6 +632,14 @@ fn detects_synthetic_musl_sysroot_and_cli_renders_all_formats() {
     assert!(md_text.contains("## Detected Linux Host ABI"));
     assert!(md_text.contains("Alpine Linux v3.21"));
 
+    let toml_text = render_host(OutputFormat::Toml, &host).unwrap();
+    assert!(toml_text.contains("target = \"alpine\""));
+    let parsed_musl = parse_policy_config(&toml_text).unwrap();
+    assert_eq!(parsed_musl.target.as_deref(), Some("alpine"));
+    let mut musl_policy = Policy::default();
+    parsed_musl.apply_to_policy(&mut musl_policy, true).unwrap();
+    assert_eq!(musl_policy.effective_target_libc(), Some(TargetLibc::Musl));
+
     assert!(render_host(OutputFormat::Csv, &host).is_err());
 
     let out_file = tmp.path().join("host.json");
@@ -758,6 +766,41 @@ fn detects_live_linux_host_and_gates_check_with_host_target() {
             .output()
             .unwrap();
         assert_eq!(cfg_fail.status.code(), Some(1));
+
+        let exported_cfg = tmp.path().join("host_exported.toml");
+        let export_out = Command::new(BINCOMPAT)
+            .args(["host", "--format", "toml", "-o"])
+            .arg(&exported_cfg)
+            .output()
+            .unwrap();
+        assert!(
+            export_out.status.success(),
+            "stderr: {}",
+            String::from_utf8_lossy(&export_out.stderr)
+        );
+        let parsed = parse_policy_config(&fs::read_to_string(&exported_cfg).unwrap()).unwrap();
+        let mut exported_policy = Policy::default();
+        parsed.apply_to_policy(&mut exported_policy, true).unwrap();
+        assert_eq!(
+            exported_policy.effective_target_libc(),
+            Some(TargetLibc::Glibc)
+        );
+
+        let exp_pass = Command::new(BINCOMPAT)
+            .args(["check", "--config"])
+            .arg(&exported_cfg)
+            .arg(&old_bin)
+            .output()
+            .unwrap();
+        assert_eq!(exp_pass.status.code(), Some(0));
+
+        let exp_fail = Command::new(BINCOMPAT)
+            .args(["check", "--config"])
+            .arg(&exported_cfg)
+            .arg(&future_bin)
+            .output()
+            .unwrap();
+        assert_eq!(exp_fail.status.code(), Some(1));
     } else {
         let musl_fail = Command::new(BINCOMPAT)
             .args(["check", "--target", "host"])
@@ -766,4 +809,48 @@ fn detects_live_linux_host_and_gates_check_with_host_target() {
             .unwrap();
         assert_eq!(musl_fail.status.code(), Some(1));
     }
+}
+
+#[test]
+fn host_toml_round_trips_glibc_without_relr_and_extra_families() {
+    let tmp = TempDir::new("glibc_toml");
+    let root = tmp.path();
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("lib/x86_64-linux-gnu")).unwrap();
+    fs::write(
+        root.join("etc/os-release"),
+        "ID=debian\nVERSION_ID=\"11\"\nPRETTY_NAME=\"Debian GNU/Linux 11 (bullseye)\"\n",
+    )
+    .unwrap();
+    fs::write(
+        root.join("lib/x86_64-linux-gnu/libc.so.6"),
+        build_verdef_dso(62, "libc.so.6", &["GLIBC_2.2.5", "GLIBC_2.31"]),
+    )
+    .unwrap();
+    fs::write(
+        root.join("lib/x86_64-linux-gnu/libstdc++.so.6"),
+        build_verdef_dso(62, "libstdc++.so.6", &["GLIBCXX_3.4.28", "CXXABI_1.3.12"]),
+    )
+    .unwrap();
+    fs::write(
+        root.join("lib/x86_64-linux-gnu/libgcc_s.so.1"),
+        build_verdef_dso(62, "libgcc_s.so.1", &["GCC_3.0", "GCC_7.0.0"]),
+    )
+    .unwrap();
+
+    let host = detect_host_from_sysroot(root, "x86_64").unwrap();
+    let toml = render_host(OutputFormat::Toml, &host).unwrap();
+    assert!(toml.contains("max_glibc = \"2.31\""));
+    assert!(toml.contains("max_glibcxx = \"3.4.28\""));
+    assert!(toml.contains("max_cxxabi = \"1.3.12\""));
+    assert!(toml.contains("forbid_abi_tags = [\"GLIBC_ABI_DT_RELR\"]"));
+    assert!(toml.contains("[max_versions]\nGCC = \"7.0.0\""));
+
+    let cfg = parse_policy_config(&toml).unwrap();
+    let mut from_toml = Policy::default();
+    cfg.apply_to_policy(&mut from_toml, true).unwrap();
+
+    let mut direct = Policy::default();
+    apply_host_abi_to_policy(&host, &mut direct);
+    assert_eq!(from_toml, direct);
 }

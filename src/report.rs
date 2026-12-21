@@ -39,6 +39,7 @@ pub enum OutputFormat {
     Csv,
     Dot,
     CycloneDx,
+    Toml,
 }
 
 impl OutputFormat {
@@ -54,8 +55,9 @@ impl OutputFormat {
             "csv" => Ok(Self::Csv),
             "dot" | "graphviz" => Ok(Self::Dot),
             "cyclonedx" | "cdx" | "sbom" => Ok(Self::CycloneDx),
+            "toml" => Ok(Self::Toml),
             _ => Err(BincompatError::InvalidArgument(format!(
-                "unknown --format '{spec}' (expected text, json, markdown, sarif, github, html, junit, csv, dot, or cyclonedx)"
+                "unknown --format '{spec}' (expected text, json, markdown, sarif, github, html, junit, csv, dot, cyclonedx, or toml)"
             ))),
         }
     }
@@ -72,6 +74,7 @@ impl OutputFormat {
             Self::Csv => "csv",
             Self::Dot => "dot",
             Self::CycloneDx => "cyclonedx",
+            Self::Toml => "toml",
         }
     }
 }
@@ -128,7 +131,9 @@ pub fn render_scan_with_options(
         OutputFormat::Junit => render_scan_junit(path_label, analysis),
         OutputFormat::Csv => render_scan_csv(path_label, analysis),
         OutputFormat::CycloneDx => crate::sbom::render_scan_cyclonedx(path_label, analysis),
-        OutputFormat::Dot => render_scan_text_with_limit(path_label, analysis, symbol_limit),
+        OutputFormat::Dot | OutputFormat::Toml => {
+            render_scan_text_with_limit(path_label, analysis, symbol_limit)
+        }
     }
 }
 
@@ -172,7 +177,7 @@ pub fn render_check_with_options(
         OutputFormat::Html => render_check_html(path_label, analysis, policy, eval, symbol_limit),
         OutputFormat::Junit => render_check_junit_with_limit(path_label, eval, symbol_limit),
         OutputFormat::Csv => render_check_csv(path_label, analysis, eval, symbol_limit),
-        OutputFormat::Dot | OutputFormat::CycloneDx => {
+        OutputFormat::Dot | OutputFormat::CycloneDx | OutputFormat::Toml => {
             render_check_text_with_limit(path_label, analysis, policy, eval, symbol_limit)
         }
     }
@@ -194,7 +199,7 @@ pub fn render_diff(
         OutputFormat::Html => render_diff_html(baseline_label, candidate_label, diff),
         OutputFormat::Junit => render_diff_junit(baseline_label, candidate_label, diff),
         OutputFormat::Csv => render_diff_csv(baseline_label, candidate_label, diff),
-        OutputFormat::Dot | OutputFormat::CycloneDx => {
+        OutputFormat::Dot | OutputFormat::CycloneDx | OutputFormat::Toml => {
             render_diff_text(baseline_label, candidate_label, diff)
         }
     }
@@ -211,7 +216,9 @@ pub fn render_batch_diff(format: OutputFormat, report: &BatchDiffReport) -> Stri
         OutputFormat::Html => render_batch_diff_html(report),
         OutputFormat::Junit => render_batch_diff_junit(report),
         OutputFormat::Csv => render_batch_diff_csv(report),
-        OutputFormat::Dot | OutputFormat::CycloneDx => render_batch_diff_text(report),
+        OutputFormat::Dot | OutputFormat::CycloneDx | OutputFormat::Toml => {
+            render_batch_diff_text(report)
+        }
     }
 }
 
@@ -277,7 +284,7 @@ pub fn render_batch_scan_with_report_options(
         OutputFormat::Junit => render_batch_scan_junit(entries),
         OutputFormat::Csv => render_batch_scan_csv(entries),
         OutputFormat::CycloneDx => crate::sbom::render_batch_scan_cyclonedx(entries),
-        OutputFormat::Dot => render_batch_scan_text(
+        OutputFormat::Dot | OutputFormat::Toml => render_batch_scan_text(
             entries,
             options.skipped_non_elf,
             options.excluded,
@@ -516,14 +523,16 @@ fn render_batch_check_inner(
         ),
         OutputFormat::Junit => render_batch_check_junit(entries, symbol_limit, tree_ctx),
         OutputFormat::Csv => render_batch_check_csv(entries, symbol_limit, tree_ctx),
-        OutputFormat::Dot | OutputFormat::CycloneDx => render_batch_check_text(
-            entries,
-            policy,
-            options.skipped_non_elf,
-            options.excluded,
-            symbol_limit,
-            tree_ctx,
-        ),
+        OutputFormat::Dot | OutputFormat::CycloneDx | OutputFormat::Toml => {
+            render_batch_check_text(
+                entries,
+                policy,
+                options.skipped_non_elf,
+                options.excluded,
+                symbol_limit,
+                tree_ctx,
+            )
+        }
     }
 }
 
@@ -608,7 +617,8 @@ pub fn render_targets(format: OutputFormat) -> String {
         | OutputFormat::Sarif
         | OutputFormat::Junit
         | OutputFormat::Dot
-        | OutputFormat::CycloneDx => {
+        | OutputFormat::CycloneDx
+        | OutputFormat::Toml => {
             let mut out = String::new();
             let _ = writeln!(out, "## bincompat targets\n");
             let _ = writeln!(out, "| Target | Distro | GLIBC | GLIBCXX | DT_RELR |");
@@ -6572,6 +6582,9 @@ mod tests {
             OutputFormat::CycloneDx
         );
         assert_eq!(OutputFormat::CycloneDx.as_str(), "cyclonedx");
+        assert_eq!(OutputFormat::parse("toml").unwrap(), OutputFormat::Toml);
+        assert_eq!(OutputFormat::parse("TOML").unwrap(), OutputFormat::Toml);
+        assert_eq!(OutputFormat::Toml.as_str(), "toml");
         assert!(OutputFormat::parse("yaml").is_err());
     }
 

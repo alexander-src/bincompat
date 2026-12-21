@@ -2,6 +2,13 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.14.0] - 2026-12-21
+
+### Portable host ABI policy export (`bincompat host --format toml`)
+- Added `OutputFormat::Toml` (`render_host_toml` in `src/host.rs`) so `bincompat host --format toml` (including `--sysroot <DIR> --format toml -o bincompat.toml`) exports a ready-to-use `bincompat.toml` policy pinned to the inspected Linux host's `max_glibc`, `max_glibcxx`, `max_cxxabi`, `forbid_abi_tags` (`GLIBC_ABI_DT_RELR` when unsupported), and `[max_versions]` ceilings (or `target = "alpine"` on musl hosts).
+- Updated `PolicyConfig::apply_to_policy` (`src/config.rs`) to enforce `TargetLibc::Glibc` when `max_glibc` or `[max_versions].GLIBC` is configured without a `target` preset, ensuring `bincompat host --format toml` round-trips identically to `apply_host_abi_to_policy`.
+- Updated CLI help, shell completions (`bash`, `zsh`, `fish`, `powershell`), `bincompat man` (date `2026-12-21`), Linux CI smoke check, `README.md`, `action.yml`, and `tests/host_detection.rs`.
+
 ## [0.13.0] - 2026-12-17
 
 ### Native Linux host ABI detection (`bincompat host` and `--target host`)

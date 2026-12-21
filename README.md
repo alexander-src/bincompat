@@ -97,6 +97,7 @@ bincompat targets --format=csv
 # Detect the running Linux host (or an extracted --sysroot) ABI and gate against it
 bincompat host
 bincompat host --sysroot=./rootfs --format=json
+bincompat host --format=toml -o bincompat.toml
 bincompat check ./build/app --target=host
 
 # Generate shell completions (bash, zsh, fish, powershell) or a Unix man(1) roff page
@@ -110,7 +111,7 @@ bincompat man -o /usr/local/share/man/man1/bincompat.1
 Use the root composite `action.yml` to download a SHA-256-verified release binary, run `check`, `scan`, `diff`, `tree`, or `exports`, emit workflow annotations, and write optional SARIF, HTML, or JSON reports:
 
 ```yaml
-- uses: alexander-src/bincompat@v0.13.0
+- uses: alexander-src/bincompat@v0.14.0
   with:
     command: check
     paths: ./dist/app

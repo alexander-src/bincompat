@@ -617,17 +617,113 @@ pub fn apply_host_abi_to_policy(host: &HostAbi, policy: &mut Policy) {
     }
 }
 
-/// Renders `bincompat host` output in `text`, `json`, or `markdown` format.
+/// Renders `bincompat host` output in `text`, `json`, `markdown`, or `toml` format.
 pub fn render_host(format: OutputFormat, host: &HostAbi) -> Result<String> {
     match format {
         OutputFormat::Text => Ok(render_host_text(host)),
         OutputFormat::Json => Ok(render_host_json(host)),
         OutputFormat::Markdown => Ok(render_host_markdown(host)),
+        OutputFormat::Toml => Ok(render_host_toml(host)),
         other => Err(BincompatError::InvalidArgument(format!(
-            "host does not support --format {} (expected text, json, or markdown)",
+            "host does not support --format {} (expected text, json, markdown, or toml)",
             other.as_str()
         ))),
     }
+}
+
+fn sanitize_toml_comment(raw: &str) -> String {
+    raw.chars()
+        .map(|c| match c {
+            '\r' | '\n' => ' ',
+            c if c.is_control() => ' ',
+            c => c,
+        })
+        .collect()
+}
+
+fn push_toml_string(out: &mut String, raw: &str) {
+    out.push('"');
+    for ch in raw.chars() {
+        match ch {
+            '\\' => out.push_str("\\\\"),
+            '"' => out.push_str("\\\""),
+            '\n' => out.push_str("\\n"),
+            '\r' => out.push_str("\\r"),
+            '\t' => out.push_str("\\t"),
+            c => out.push(c),
+        }
+    }
+    out.push('"');
+}
+
+/// Renders a detected [`HostAbi`] as a portable `bincompat.toml` policy file.
+pub fn render_host_toml(host: &HostAbi) -> String {
+    let mut out = String::with_capacity(512);
+    let _ = writeln!(out, "# Captured by `bincompat host --format toml`");
+    let _ = writeln!(
+        out,
+        "# Host: {} / {} ({})",
+        sanitize_toml_comment(&host.os),
+        sanitize_toml_comment(&host.arch),
+        sanitize_toml_comment(&distro_label(&host.os_release))
+    );
+    if let Some(kernel) = &host.kernel_release {
+        let _ = writeln!(out, "# Kernel: {}", sanitize_toml_comment(kernel));
+    }
+    if let Some(sysroot) = &host.sysroot {
+        let _ = writeln!(
+            out,
+            "# Sysroot: {}",
+            sanitize_toml_comment(&sysroot.to_string_lossy())
+        );
+    }
+    if let Some(matched) = host.matched_target {
+        let _ = writeln!(out, "# Matched distro target: {matched}");
+    } else if let Some(highest) = host.highest_compatible_target {
+        let _ = writeln!(out, "# Highest compatible baseline: {highest}");
+    }
+    let _ = writeln!(out);
+
+    match host.libc {
+        TargetLibc::Musl => {
+            let _ = writeln!(out, "target = \"alpine\"");
+        }
+        TargetLibc::Glibc => {
+            if let Some(glibc) = &host.glibc {
+                let _ = writeln!(out, "max_glibc = \"{glibc}\"");
+            }
+            if let Some(glibcxx) = &host.glibcxx {
+                let _ = writeln!(out, "max_glibcxx = \"{glibcxx}\"");
+            }
+            if let Some(cxxabi) = host.max_versions.get("CXXABI") {
+                let _ = writeln!(out, "max_cxxabi = \"{cxxabi}\"");
+            }
+            if !host.supports_dt_relr {
+                let _ = writeln!(out, "forbid_abi_tags = [\"GLIBC_ABI_DT_RELR\"]");
+            }
+            let extra: Vec<(&String, &Version)> = host
+                .max_versions
+                .iter()
+                .filter(|(k, _)| !matches!(k.as_str(), "GLIBC" | "GLIBCXX" | "CXXABI"))
+                .collect();
+            if !extra.is_empty() {
+                let _ = writeln!(out);
+                let _ = writeln!(out, "[max_versions]");
+                for (family, ver) in extra {
+                    let needs_quotes = !family
+                        .chars()
+                        .all(|c| c.is_ascii_alphanumeric() || c == '_' || c == '-');
+                    if needs_quotes {
+                        push_toml_string(&mut out, family);
+                    } else {
+                        out.push_str(family);
+                    }
+                    let _ = writeln!(out, " = \"{ver}\"");
+                }
+            }
+        }
+    }
+    out
 }
 
 fn distro_label(os_release: &OsRelease) -> String {
