@@ -289,7 +289,7 @@ OPTIONS:
   --no-default-paths           Skip standard system library search directories
   --max-depth <N>              Maximum recursion depth for transitive dependencies (default: 32)
   --fail-on-missing            Exit with status 1 if any DT_NEEDED dependency is unresolved
-  --format <FMT>               Output format: text (default), json, markdown, html, dot, cyclonedx
+  --format <FMT>               Output format: text (default), json, markdown, html, dot, csv, cyclonedx
   -o, --out <FILE>             Write report to FILE instead of stdout
   -q, --quiet                  Suppress stdout report when no dependencies are missing
   -h, --help                   Show this help message
@@ -1976,10 +1976,11 @@ fn parse_tree_args(args: &[String]) -> Result<Command> {
                         | OutputFormat::Markdown
                         | OutputFormat::Html
                         | OutputFormat::Dot
+                        | OutputFormat::Csv
                         | OutputFormat::CycloneDx
                 ) {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "tree does not support --format {raw} (expected text, json, markdown, html, dot, or cyclonedx)"
+                        "tree does not support --format {raw} (expected text, json, markdown, html, dot, csv, or cyclonedx)"
                     )));
                 }
             }
@@ -2010,7 +2011,7 @@ fn parse_tree_args(args: &[String]) -> Result<Command> {
 
     let Some(path) = path else {
         return Err(BincompatError::InvalidArgument(
-            "usage: bincompat tree <binary> [--search-path <DIR>] [--sysroot <DIR>] [--use-env] [--no-default-paths] [--max-depth <N>] [--fail-on-missing] [--format text|json|markdown|html|dot] [--out <FILE>] [--quiet]"
+            "usage: bincompat tree <binary> [--search-path <DIR>] [--sysroot <DIR>] [--use-env] [--no-default-paths] [--max-depth <N>] [--fail-on-missing] [--format text|json|markdown|html|dot|csv|cyclonedx] [--out <FILE>] [--quiet]"
                 .to_string(),
         ));
     };
@@ -3810,6 +3811,17 @@ mod tests {
             }
         );
         assert_eq!(
+            parse_args(&strs(&["tree", "--format=csv", "app"])).unwrap(),
+            Command::Tree {
+                path: PathBuf::from("app"),
+                options: TreeOptions::default(),
+                fail_on_missing: false,
+                format: OutputFormat::Csv,
+                out: None,
+                quiet: false,
+            }
+        );
+        assert_eq!(
             parse_args(&strs(&["man"])).unwrap(),
             Command::Man { out: None }
         );
@@ -4182,7 +4194,6 @@ mod tests {
             &["matrix", "-L", "/opt/lib", "a.elf"],
             &["matrix", "--sysroot=/rootfs", "a.elf"],
             &["matrix", "--tree", "--max-depth=0", "a.elf"],
-            &["tree", "--format=csv", "a.elf"],
             &["exports", "--summary=true", "lib.so"],
             &["exports", "--summary", "--format=html", "lib.so"],
             &["exports", "--summary", "--format=sarif", "lib.so"],

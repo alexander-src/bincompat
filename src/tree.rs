@@ -13,7 +13,7 @@ use crate::elf::{
 use crate::error::{BincompatError, Result};
 use crate::html::render_tree_html;
 use crate::policy::Policy;
-use crate::report::{endian_label, BatchCheckEntry, OutputFormat};
+use crate::report::{endian_label, push_csv_field, BatchCheckEntry, OutputFormat};
 use crate::version::Version;
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -1718,7 +1718,7 @@ fn resolve_dependency_tree_inner(
     })
 }
 
-/// Renders a resolved ELF64 dependency tree in `text`, `json`, `markdown`, `html`, Graphviz `dot`, or CycloneDX 1.5 `cyclonedx` format.
+/// Renders a resolved ELF64 dependency tree in `text`, `json`, `markdown`, `html`, Graphviz `dot`, strict RFC 4180 `csv`, or CycloneDX 1.5 `cyclonedx` format.
 pub fn render_tree(format: OutputFormat, tree: &DependencyTree) -> Result<String> {
     match format {
         OutputFormat::Text => Ok(render_tree_text(tree)),
@@ -1726,25 +1726,22 @@ pub fn render_tree(format: OutputFormat, tree: &DependencyTree) -> Result<String
         OutputFormat::Markdown => Ok(render_tree_markdown(tree)),
         OutputFormat::Html => Ok(render_tree_html(tree)),
         OutputFormat::Dot => Ok(render_tree_dot(tree)),
+        OutputFormat::Csv => Ok(render_tree_csv(tree)),
         OutputFormat::CycloneDx => Ok(crate::sbom::render_tree_cyclonedx(tree)),
         OutputFormat::Sarif => Err(BincompatError::InvalidArgument(
-            "tree does not support --format sarif (expected text, json, markdown, html, dot, or cyclonedx)"
+            "tree does not support --format sarif (expected text, json, markdown, html, dot, csv, or cyclonedx)"
                 .to_string(),
         )),
         OutputFormat::Github => Err(BincompatError::InvalidArgument(
-            "tree does not support --format github (expected text, json, markdown, html, dot, or cyclonedx)"
+            "tree does not support --format github (expected text, json, markdown, html, dot, csv, or cyclonedx)"
                 .to_string(),
         )),
         OutputFormat::Junit => Err(BincompatError::InvalidArgument(
-            "tree does not support --format junit (expected text, json, markdown, html, dot, or cyclonedx)"
-                .to_string(),
-        )),
-        OutputFormat::Csv => Err(BincompatError::InvalidArgument(
-            "tree does not support --format csv (expected text, json, markdown, html, dot, or cyclonedx)"
+            "tree does not support --format junit (expected text, json, markdown, html, dot, csv, or cyclonedx)"
                 .to_string(),
         )),
         OutputFormat::Toml => Err(BincompatError::InvalidArgument(
-            "tree does not support --format toml (expected text, json, markdown, html, dot, or cyclonedx)"
+            "tree does not support --format toml (expected text, json, markdown, html, dot, csv, or cyclonedx)"
                 .to_string(),
         )),
     }
@@ -2583,6 +2580,138 @@ fn render_tree_dot(tree: &DependencyTree) -> String {
     out
 }
 
+fn format_versions_csv(versions: &BTreeMap<String, Version>) -> String {
+    versions
+        .iter()
+        .map(|(family, ver)| format!("{family}_{ver}"))
+        .collect::<Vec<_>>()
+        .join(";")
+}
+
+struct TreeCsvRow<'a> {
+    root: &'a str,
+    parent: &'a str,
+    depth: usize,
+    needed: &'a str,
+    status: &'a str,
+    source: &'a str,
+    resolved_path: &'a str,
+    soname: &'a str,
+    max_versions: &'a str,
+    rpath: &'a str,
+    runpath: &'a str,
+    cycle: bool,
+}
+
+fn push_tree_csv_row(out: &mut String, row: &TreeCsvRow<'_>) {
+    push_csv_field(out, row.root);
+    out.push(',');
+    push_csv_field(out, row.parent);
+    let _ = write!(out, ",{},", row.depth);
+    push_csv_field(out, row.needed);
+    out.push(',');
+    push_csv_field(out, row.status);
+    out.push(',');
+    push_csv_field(out, row.source);
+    out.push(',');
+    push_csv_field(out, row.resolved_path);
+    out.push(',');
+    push_csv_field(out, row.soname);
+    out.push(',');
+    push_csv_field(out, row.max_versions);
+    out.push(',');
+    push_csv_field(out, row.rpath);
+    out.push(',');
+    push_csv_field(out, row.runpath);
+    let _ = writeln!(out, ",{}", row.cycle);
+}
+
+fn write_tree_csv_nodes(
+    out: &mut String,
+    root_str: &str,
+    parent_label: &str,
+    depth: usize,
+    nodes: &[DependencyNode],
+) {
+    for node in nodes {
+        let src = node.source.map(ResolutionSource::as_str).unwrap_or("");
+        let resolved_str = node
+            .resolved_path
+            .as_deref()
+            .map(|p| strip_windows_verbatim_path(p).display().to_string())
+            .unwrap_or_default();
+        let soname = node.soname.as_deref().unwrap_or("");
+        let vers = format_versions_csv(&node.max_versions);
+        let rpath = node.rpath.as_deref().unwrap_or("");
+        let runpath = node.runpath.as_deref().unwrap_or("");
+        push_tree_csv_row(
+            out,
+            &TreeCsvRow {
+                root: root_str,
+                parent: parent_label,
+                depth,
+                needed: &node.needed,
+                status: node.status.as_str(),
+                source: src,
+                resolved_path: &resolved_str,
+                soname,
+                max_versions: &vers,
+                rpath,
+                runpath,
+                cycle: node.status == DependencyStatus::Cycle,
+            },
+        );
+        if !node.children.is_empty() {
+            let next_parent = node.soname.as_deref().unwrap_or(&node.needed);
+            write_tree_csv_nodes(out, root_str, next_parent, depth + 1, &node.children);
+        }
+    }
+}
+
+/// Renders a resolved ELF64 dependency tree as strict RFC 4180 CSV.
+///
+/// Header columns:
+/// `root,parent,depth,needed,status,source,resolved_path,soname,max_versions,rpath,runpath,cycle`
+pub fn render_tree_csv(tree: &DependencyTree) -> String {
+    let mut out = String::with_capacity(512 + tree.root_children.len() * 128);
+    out.push_str(
+        "root,parent,depth,needed,status,source,resolved_path,soname,max_versions,rpath,runpath,cycle\n",
+    );
+    let root_str = strip_windows_verbatim_path(&tree.root_path)
+        .display()
+        .to_string();
+    let r = &tree.root_analysis;
+    let root_label = r
+        .soname
+        .clone()
+        .or_else(|| {
+            tree.root_path
+                .file_name()
+                .map(|n| n.to_string_lossy().into_owned())
+        })
+        .unwrap_or_else(|| root_str.clone());
+    let root_vers = format_versions_csv(&r.max_versions);
+    push_tree_csv_row(
+        &mut out,
+        &TreeCsvRow {
+            root: &root_str,
+            parent: "",
+            depth: 0,
+            needed: &root_label,
+            status: "root",
+            source: "root",
+            resolved_path: &root_str,
+            soname: r.soname.as_deref().unwrap_or(""),
+            max_versions: &root_vers,
+            rpath: r.rpath.as_deref().unwrap_or(""),
+            runpath: r.runpath.as_deref().unwrap_or(""),
+            cycle: false,
+        },
+    );
+    write_tree_csv_nodes(&mut out, &root_str, &root_label, 1, &tree.root_children);
+    out
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -2666,5 +2795,112 @@ mod tests {
             dot_escape("dir\\sub \"quoted\"\nline2\r\t\x01\x1f"),
             "dir\\\\sub \\\"quoted\\\"\\nline2\\r\\t\\x01\\x1f"
         );
+    }
+
+    #[test]
+    fn renders_tree_csv_with_root_edges_and_rfc4180_escaping() {
+        use crate::elf::{GnuProperties, HardeningReport, NxStatus, PieStatus, RelroStatus};
+
+        let tree = DependencyTree {
+            root_path: PathBuf::from("/opt/app,v1/bin/app"),
+            root_analysis: BinaryAnalysis {
+                elf_type: "ET_DYN (PIE)".to_string(),
+                machine: "x86-64".to_string(),
+                endianness: Endianness::Little,
+                is_dynamic: true,
+                interpreter: None,
+                soname: None,
+                needed: vec!["liba.so".to_string(), "libmissing.so".to_string()],
+                rpath: Some("$ORIGIN/lib".to_string()),
+                runpath: None,
+                dt_flags: 0,
+                dt_flags_1: 0,
+                has_dt_relr: false,
+                has_textrel: false,
+                hardening: HardeningReport {
+                    pie: PieStatus::Pie,
+                    relro: RelroStatus::Full,
+                    nx: NxStatus::Enabled,
+                    stack_canary: true,
+                },
+                gnu_properties: GnuProperties::default(),
+                fortified_symbols: Vec::new(),
+                dynsym_count: 0,
+                requirements: Vec::new(),
+                max_versions: BTreeMap::from([(
+                    "GLIBC".to_string(),
+                    Version::parse("2.34").unwrap(),
+                )]),
+                abi_tags: Vec::new(),
+                verdefs: Vec::new(),
+                exported_symbols: Vec::new(),
+            },
+            root_children: vec![
+                DependencyNode {
+                    needed: "liba.so".to_string(),
+                    status: DependencyStatus::Resolved,
+                    resolved_path: Some(PathBuf::from("/opt/app,v1/lib/liba.so")),
+                    source: Some(ResolutionSource::Rpath),
+                    searched_paths: Vec::new(),
+                    soname: Some("liba.so.1".to_string()),
+                    max_versions: BTreeMap::from([(
+                        "GLIBC".to_string(),
+                        Version::parse("2.28").unwrap(),
+                    )]),
+                    rpath: None,
+                    runpath: None,
+                    children: vec![DependencyNode {
+                        needed: "app".to_string(),
+                        status: DependencyStatus::Cycle,
+                        resolved_path: Some(PathBuf::from("/opt/app,v1/bin/app")),
+                        source: Some(ResolutionSource::DefaultPath),
+                        searched_paths: Vec::new(),
+                        soname: None,
+                        max_versions: BTreeMap::new(),
+                        rpath: None,
+                        runpath: None,
+                        children: Vec::new(),
+                    }],
+                },
+                DependencyNode {
+                    needed: "libmissing.so".to_string(),
+                    status: DependencyStatus::Missing,
+                    resolved_path: None,
+                    source: None,
+                    searched_paths: Vec::new(),
+                    soname: None,
+                    max_versions: BTreeMap::new(),
+                    rpath: None,
+                    runpath: None,
+                    children: Vec::new(),
+                },
+            ],
+            resolved_libraries: Vec::new(),
+            summary: TreeSummary {
+                unique_resolved: 1,
+                missing_count: 1,
+                missing_libraries: vec!["libmissing.so".to_string()],
+                cycle_count: 1,
+                depth_limited_count: 0,
+                max_versions: BTreeMap::new(),
+                abi_tags: Vec::new(),
+                has_dt_relr: false,
+                distro_matrix: Vec::new(),
+            },
+        };
+
+        let csv = render_tree(OutputFormat::Csv, &tree).unwrap();
+        let lines: Vec<&str> = csv.lines().collect();
+        assert_eq!(lines.len(), 5);
+        assert_eq!(
+            lines[0],
+            "root,parent,depth,needed,status,source,resolved_path,soname,max_versions,rpath,runpath,cycle"
+        );
+        assert!(lines[1].starts_with("\"/opt/app,v1/bin/app\",,0,app,root,root,"));
+        assert!(lines[2].starts_with("\"/opt/app,v1/bin/app\",app,1,liba.so,resolved,rpath,"));
+        assert!(lines[3].contains(",liba.so.1,2,app,cycle,default,"));
+        assert!(lines[3].ends_with(",true"));
+        assert!(lines[4].starts_with("\"/opt/app,v1/bin/app\",app,1,libmissing.so,missing,,"));
+        assert!(lines[4].ends_with(",false"));
     }
 }

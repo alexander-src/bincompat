@@ -578,12 +578,15 @@ fn cli_matrix_csv_renders_all_targets_batch_rfc4180_quoting_and_rejects_csv_on_o
     assert_eq!(parsed_mem[1][5], "FAIL:BC008");
     assert_eq!(all_matrix_targets().len(), 15);
 
-    // 4. --format csv must still be rejected cleanly on tree (which uses dot/text/json/markdown/html)
+    // 4. `bincompat tree --format=csv` now emits strict RFC 4180 dependency-edge CSV cleanly
     let tree_csv = Command::new(BINCOMPAT)
         .args(["tree", "--format=csv", app_a.to_str().unwrap()])
         .output()
         .unwrap();
-    assert_eq!(tree_csv.status.code(), Some(2));
+    assert_eq!(tree_csv.status.code(), Some(0));
+    let tree_rows = parse_rfc4180_csv(&String::from_utf8(tree_csv.stdout).unwrap());
+    assert_eq!(tree_rows[0][0], "root");
+    assert_eq!(tree_rows[1][4], "root");
 
     let _ = fs::remove_dir_all(&dir);
 }

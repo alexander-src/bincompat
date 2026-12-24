@@ -2,6 +2,13 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.15.0] - 2026-12-24
+
+### Strict RFC 4180 CSV export for `bincompat tree`
+- Added `render_tree_csv` (`src/tree.rs`) supporting `bincompat tree --format csv`, completing RFC 4180 CSV parity across all 8 `bincompat` analysis subcommands (`scan`, `check`, `matrix`, `diff`, `tree`, `exports`, `explain`, `targets`).
+- Emits deterministic root and DFS dependency-edge rows (`root,parent,depth,needed,status,source,resolved_path,soname,max_versions,rpath,runpath,cycle`) preserving `--fail-on-missing`, `--quiet`, `--max-depth`, `-L`/`--search-path`, `--sysroot`, and `-o`/`--out`.
+- Updated `TREE_USAGE`, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), `bincompat(1)` man page (`2026-12-24`), `README.md`, `action.yml`, and tests (`tests/init_and_matrix_csv.rs`, `tests/tree_csv.rs`).
+
 ## [0.14.0] - 2026-12-21
 
 ### Portable host ABI policy export (`bincompat host --format toml`)

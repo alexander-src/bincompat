@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crate::distro::DISTRO_BASELINES;
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
-const RELEASE_DATE: &str = "2026-12-21";
+const RELEASE_DATE: &str = "2026-12-24";
 
 /// Renders a complete Unix `man(1)` roff manual page for `bincompat`.
 pub fn render_manpage() -> String {
@@ -645,7 +645,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\" \" , \" \\-o \" \" FILE");
     let _ = writeln!(
         out,
-        "Select output format (\\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, \\fBhtml\\fR, Graphviz \\fBdot\\fR, or CycloneDX 1.5 \\fBcyclonedx\\fR) and optional output file."
+        "Select output format (\\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, \\fBhtml\\fR, Graphviz \\fBdot\\fR, strict RFC 4180 \\fBcsv\\fR, or CycloneDX 1.5 \\fBcyclonedx\\fR) and optional output file."
     );
 
     let _ = writeln!(out, ".SS init");
