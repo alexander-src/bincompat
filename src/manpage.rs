@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crate::distro::DISTRO_BASELINES;
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
-const RELEASE_DATE: &str = "2026-12-24";
+const RELEASE_DATE: &str = "2026-12-29";
 
 /// Renders a complete Unix `man(1)` roff manual page for `bincompat`.
 pub fn render_manpage() -> String {
@@ -409,7 +409,13 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-targets \" LIST\"");
     let _ = writeln!(
         out,
-        "Comma-separated list of distribution target IDs or aliases to evaluate (repeatable; default: all 15 built-in targets)."
+        "Comma-separated list of distribution target IDs or aliases (including \\fBhost\\fR / \\fBnative\\fR) to evaluate (repeatable; default: all 15 built-in targets)."
+    );
+    let _ = writeln!(out, ".TP");
+    let _ = writeln!(out, ".B \\-\\-include\\-host");
+    let _ = writeln!(
+        out,
+        "Append the detected Linux host (or \\fB\\-\\-sysroot\\fR) ABI as a \\fBhost\\fR column alongside the selected or default distro targets."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-c \", \" \\-\\-config \" \" \\fIFILE\\fR");
@@ -439,7 +445,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".B \\-\\-tree");
     let _ = writeln!(
         out,
-        "Resolve all transitive DT_NEEDED shared libraries statically (honoring \\fB\\-L\\fR/\\fB\\-\\-search\\-path\\fR, \\fB\\-\\-sysroot\\fR, \\fB\\-\\-use\\-env\\fR, \\fB\\-\\-no\\-default\\-paths\\fR, and \\fB\\-\\-max\\-depth\\fR) and evaluate the full closure."
+        "Resolve all transitive DT_NEEDED shared libraries statically (honoring \\fB\\-L\\fR/\\fB\\-\\-search\\-path\\fR, \\fB\\-\\-sysroot\\fR, \\fB\\-\\-use\\-env\\fR, \\fB\\-\\-no\\-default\\-paths\\fR, and \\fB\\-\\-max\\-depth\\fR) and evaluate the full closure. \\fB\\-\\-sysroot\\fR may also be passed without \\fB\\-\\-tree\\fR when \\fB\\-\\-include\\-host\\fR or \\fB\\-\\-targets host\\fR is active."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BR \\-r \", \" \\-\\-recursive");

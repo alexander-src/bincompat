@@ -1600,7 +1600,7 @@ pub(crate) fn render_matrix_html(report: &MatrixReport, options: MatrixRenderOpt
         out.push_str("<th title=\"");
         push_html_escaped(&mut out, &target.baseline_label());
         out.push_str("\">");
-        push_html_escaped(&mut out, target.id);
+        push_html_escaped(&mut out, &target.id);
         out.push_str("</th>");
     }
     out.push_str("</tr></thead>\n<tbody>\n");
@@ -1661,7 +1661,7 @@ pub(crate) fn render_matrix_html(report: &MatrixReport, options: MatrixRenderOpt
                     out.push_str("<tr><td><code>");
                     push_html_escaped(&mut out, &entry.path);
                     out.push_str("</code></td><td><code>");
-                    push_html_escaped(&mut out, cell.target_id);
+                    push_html_escaped(&mut out, &cell.target_id);
                     out.push_str("</code></td><td>");
                     for (ri, rule) in cell.blocking_rules.iter().enumerate() {
                         if ri > 0 {

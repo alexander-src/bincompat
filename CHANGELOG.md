@@ -2,6 +2,13 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.16.0] - 2026-12-29
+
+### Native Linux host ABI target column in `bincompat matrix`
+- Added `MatrixTarget::from_host_abi`, `parse_matrix_targets_with_host`, and `evaluate_matrix_with_host` (`src/matrix.rs`, `src/lib.rs`), switching `MatrixTarget` and `MatrixTargetResult` labels to `Cow<'static, str>` so detected host targets require zero allocations for static distro presets.
+- Enabled `host` (alias `native`) inside `bincompat matrix --targets` and added `--include-host` (plus `--sysroot <DIR>` support without requiring `--tree`) across `text`, `json`, `markdown`, `html`, and `csv` outputs (`src/main.rs`).
+- Updated `MATRIX_USAGE`, all 4 shell completions (`bash`, `zsh`, `fish`, `powershell`), `bincompat(1)` man page (`2026-12-29`), `README.md`, and integration tests (`tests/host_detection.rs`).
+
 ## [0.15.0] - 2026-12-24
 
 ### Strict RFC 4180 CSV export for `bincompat tree`

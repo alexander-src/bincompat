@@ -1,3 +1,4 @@
+use std::borrow::Cow;
 use std::collections::{BTreeMap, BTreeSet};
 use std::fmt::Write;
 
@@ -7,6 +8,9 @@ use crate::distro::{
 };
 use crate::elf::{BinaryAnalysis, Endianness, HardeningReport};
 use crate::error::{BincompatError, Result};
+use crate::host::{
+    apply_host_abi_to_policy, detect_host, is_host_target_spec, HostAbi, HOST_TARGET_ID,
+};
 use crate::html::{render_matrix_html, HtmlTheme};
 use crate::policy::Policy;
 use crate::report::{
@@ -18,34 +22,56 @@ use crate::version::Version;
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
 const MATRIX_REASON_SYMBOL_LIMIT: usize = 4;
 
-/// A Linux distribution target column evaluated by `bincompat matrix`.
-#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+/// A Linux distribution (or detected host) target column evaluated by `bincompat matrix`.
+#[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatrixTarget {
-    pub id: &'static str,
-    pub display_name: &'static str,
+    pub id: Cow<'static, str>,
+    pub display_name: Cow<'static, str>,
     pub libc: TargetLibc,
-    pub glibc: Option<&'static str>,
-    pub glibcxx: Option<&'static str>,
+    pub glibc: Option<Cow<'static, str>>,
+    pub glibcxx: Option<Cow<'static, str>>,
     pub supports_dt_relr: bool,
 }
 
 impl MatrixTarget {
     fn from_glibc_baseline(b: DistroBaseline) -> Self {
         Self {
-            id: b.id,
-            display_name: b.display_name,
+            id: Cow::Borrowed(b.id),
+            display_name: Cow::Borrowed(b.display_name),
             libc: TargetLibc::Glibc,
-            glibc: Some(b.glibc),
-            glibcxx: Some(b.glibcxx),
+            glibc: Some(Cow::Borrowed(b.glibc)),
+            glibcxx: Some(Cow::Borrowed(b.glibcxx)),
             supports_dt_relr: b.supports_dt_relr,
+        }
+    }
+
+    /// Builds a `host` matrix column from a detected Linux [`HostAbi`].
+    pub fn from_host_abi(host: &HostAbi) -> Self {
+        let display_name = if let Some(pretty) = host.os_release.pretty_name.as_deref() {
+            format!("Host ({pretty})")
+        } else if let Some(id) = host.os_release.id.as_deref() {
+            match host.os_release.version_id.as_deref() {
+                Some(ver) => format!("Host ({id} {ver})"),
+                None => format!("Host ({id})"),
+            }
+        } else {
+            format!("Host Linux ({}, {})", host.arch, host.libc.as_str())
+        };
+        Self {
+            id: Cow::Borrowed(HOST_TARGET_ID),
+            display_name: Cow::Owned(display_name),
+            libc: host.libc,
+            glibc: host.glibc.as_ref().map(|v| Cow::Owned(v.to_string())),
+            glibcxx: host.glibcxx.as_ref().map(|v| Cow::Owned(v.to_string())),
+            supports_dt_relr: host.supports_dt_relr,
         }
     }
 
     /// Returns the built-in Alpine Linux / musl target descriptor.
     pub const fn alpine() -> Self {
         Self {
-            id: "alpine",
-            display_name: "Alpine Linux (musl)",
+            id: Cow::Borrowed("alpine"),
+            display_name: Cow::Borrowed("Alpine Linux (musl)"),
             libc: TargetLibc::Musl,
             glibc: None,
             glibcxx: None,
@@ -55,16 +81,24 @@ impl MatrixTarget {
 
     /// Returns a compact baseline summary label (for example `glibc 2.28 / libstdc++ 3.4.25`
     /// or `musl (static / ld-musl)`).
-    pub fn baseline_label(self) -> String {
-        match (self.glibc, self.glibcxx) {
-            (Some(g), Some(cxx)) => {
+    pub fn baseline_label(&self) -> String {
+        match (self.glibc.as_deref(), self.glibcxx.as_deref(), self.libc) {
+            (Some(g), Some(cxx), _) => {
                 if self.supports_dt_relr {
                     format!("glibc {g} / libstdc++ {cxx} / DT_RELR")
                 } else {
                     format!("glibc {g} / libstdc++ {cxx}")
                 }
             }
-            _ => "musl (static / ld-musl)".to_string(),
+            (Some(g), None, _) => {
+                if self.supports_dt_relr {
+                    format!("glibc {g} / DT_RELR")
+                } else {
+                    format!("glibc {g}")
+                }
+            }
+            (_, _, TargetLibc::Musl) => "musl (static / ld-musl)".to_string(),
+            _ => "glibc".to_string(),
         }
     }
 }
@@ -72,8 +106,8 @@ impl MatrixTarget {
 /// Evaluation outcome for one `(binary, target)` cell in `bincompat matrix`.
 #[derive(Debug, Clone, PartialEq, Eq)]
 pub struct MatrixTargetResult {
-    pub target_id: &'static str,
-    pub display_name: &'static str,
+    pub target_id: Cow<'static, str>,
+    pub display_name: Cow<'static, str>,
     pub libc: TargetLibc,
     pub passed: bool,
     pub blocking_rules: Vec<String>,
@@ -145,31 +179,51 @@ pub fn all_matrix_targets() -> Vec<MatrixTarget> {
 }
 
 /// Parses one or more comma-separated `--targets` values into deduplicated
-/// [`MatrixTarget`] entries, preserving first-seen order and resolving aliases.
+/// [`MatrixTarget`] entries, preserving first-seen order and resolving aliases
+/// (including `host` / `native`).
 pub fn parse_matrix_targets(specs: &[String]) -> Result<Vec<MatrixTarget>> {
+    parse_matrix_targets_with_host(specs, None)
+}
+
+/// Parses `--targets` values using an optional pre-detected [`HostAbi`] when
+/// `host` / `native` is requested.
+pub fn parse_matrix_targets_with_host(
+    specs: &[String],
+    host: Option<&HostAbi>,
+) -> Result<Vec<MatrixTarget>> {
     let mut targets = Vec::new();
-    let mut seen = BTreeSet::new();
+    let mut seen: BTreeSet<String> = BTreeSet::new();
+    let mut cached_host: Option<HostAbi> = host.cloned();
 
     for spec in specs {
         for raw_item in spec.split(',') {
             let item = raw_item.trim();
             if item.is_empty() {
                 return Err(BincompatError::InvalidArgument(format!(
-                    "empty target entry in --targets '{spec}' (supported: {})",
+                    "empty target entry in --targets '{spec}' (supported: {}, host)",
                     supported_target_ids().join(", ")
                 )));
             }
-            let target = if is_musl_target_spec(item) {
+            let target = if is_host_target_spec(item) {
+                if cached_host.is_none() {
+                    cached_host = Some(detect_host()?);
+                }
+                MatrixTarget::from_host_abi(
+                    cached_host
+                        .as_ref()
+                        .expect("host ABI must be detected for host matrix target"),
+                )
+            } else if is_musl_target_spec(item) {
                 MatrixTarget::alpine()
             } else if let Some(baseline) = lookup_distro(item) {
                 MatrixTarget::from_glibc_baseline(baseline)
             } else {
                 return Err(BincompatError::InvalidArgument(format!(
-                    "unknown target '{item}' in --targets (supported: {})",
+                    "unknown target '{item}' in --targets (supported: {}, host)",
                     supported_target_ids().join(", ")
                 )));
             };
-            if seen.insert(target.id) {
+            if seen.insert(target.id.to_string()) {
                 targets.push(target);
             }
         }
@@ -177,7 +231,7 @@ pub fn parse_matrix_targets(specs: &[String]) -> Result<Vec<MatrixTarget>> {
 
     if targets.is_empty() {
         return Err(BincompatError::InvalidArgument(format!(
-            "--targets requires at least one target (supported: {})",
+            "--targets requires at least one target (supported: {}, host)",
             supported_target_ids().join(", ")
         )));
     }
@@ -209,6 +263,48 @@ fn select_oldest_glibc_target(supported: &[String]) -> Option<String> {
         .map(|(_, id)| id.clone())
 }
 
+fn apply_matrix_target_to_policy(
+    target: &MatrixTarget,
+    host_abi: Option<&HostAbi>,
+    policy: &mut Policy,
+) {
+    if target.id.as_ref() == HOST_TARGET_ID {
+        if let Some(host) = host_abi {
+            apply_host_abi_to_policy(host, policy);
+            return;
+        }
+        match target.libc {
+            TargetLibc::Musl => {
+                policy.target_libc = Some(TargetLibc::Musl);
+                policy.require_glibc_abi = false;
+                policy.max_versions.remove("GLIBC");
+                policy.max_versions.remove("GLIBCXX");
+                policy.forbid_abi_tags.remove("GLIBC_ABI_DT_RELR");
+            }
+            TargetLibc::Glibc => {
+                if let Some(g) = target.glibc.as_deref().and_then(Version::parse) {
+                    policy.tighten_max_version("GLIBC", g);
+                }
+                if let Some(cxx) = target.glibcxx.as_deref().and_then(Version::parse) {
+                    policy.tighten_max_version("GLIBCXX", cxx);
+                }
+                if !target.supports_dt_relr {
+                    policy
+                        .forbid_abi_tags
+                        .insert("GLIBC_ABI_DT_RELR".to_string());
+                }
+                policy.require_glibc_abi = true;
+                policy.target_libc = Some(TargetLibc::Glibc);
+            }
+        }
+        return;
+    }
+
+    policy
+        .apply_distro_target(&target.id)
+        .expect("validated MatrixTarget ID must apply cleanly");
+}
+
 /// Evaluates each pre-parsed ELF64 [`BinaryAnalysis`] ONCE against every target in
 /// `targets`, combining each distro baseline with any non-target policy modifiers
 /// (`--allow-symbol`, `--ignore-weak-symbols`, hardening flags, `--config`).
@@ -218,16 +314,27 @@ pub fn evaluate_matrix(
     targets: &[MatrixTarget],
     metadata: MatrixMetadata,
 ) -> MatrixReport {
+    evaluate_matrix_with_host(inputs, base_policy, targets, None, metadata)
+}
+
+/// Evaluates each pre-parsed ELF64 [`BinaryAnalysis`] once against every target in
+/// `targets`, applying `host_abi` when a `host` target column is present.
+pub fn evaluate_matrix_with_host(
+    inputs: &[(String, BinaryAnalysis)],
+    base_policy: &Policy,
+    targets: &[MatrixTarget],
+    host_abi: Option<&HostAbi>,
+    metadata: MatrixMetadata,
+) -> MatrixReport {
     let sanitized_base = sanitize_base_policy_for_matrix(base_policy);
     let extra_policy_rules = policy_rule_labels(&sanitized_base);
 
     let target_policies: Vec<(MatrixTarget, Policy)> = targets
         .iter()
-        .copied()
+        .cloned()
         .map(|target| {
             let mut pol = sanitized_base.clone();
-            pol.apply_distro_target(target.id)
-                .expect("validated MatrixTarget ID must apply cleanly");
+            apply_matrix_target_to_policy(&target, host_abi, &mut pol);
             (target, pol)
         })
         .collect();
@@ -246,8 +353,8 @@ pub fn evaluate_matrix(
             if eval.passed {
                 supported_targets.push(target.id.to_string());
                 results.push(MatrixTargetResult {
-                    target_id: target.id,
-                    display_name: target.display_name,
+                    target_id: target.id.clone(),
+                    display_name: target.display_name.clone(),
                     libc: target.libc,
                     passed: true,
                     blocking_rules: Vec::new(),
@@ -266,8 +373,8 @@ pub fn evaluate_matrix(
                     reasons.push(summary);
                 }
                 results.push(MatrixTargetResult {
-                    target_id: target.id,
-                    display_name: target.display_name,
+                    target_id: target.id.clone(),
+                    display_name: target.display_name.clone(),
                     libc: target.libc,
                     passed: false,
                     blocking_rules,
@@ -611,15 +718,15 @@ fn render_matrix_json(report: &MatrixReport) -> String {
     out.push_str("  \"targets\": [\n");
     for (i, target) in report.targets.iter().enumerate() {
         out.push_str("    {\"id\": ");
-        push_json_str(&mut out, target.id);
+        push_json_str(&mut out, &target.id);
         out.push_str(", \"display_name\": ");
-        push_json_str(&mut out, target.display_name);
+        push_json_str(&mut out, &target.display_name);
         out.push_str(", \"libc\": ");
         push_json_str(&mut out, target.libc.as_str());
         out.push_str(", \"glibc\": ");
-        push_opt_json_str(&mut out, target.glibc);
+        push_opt_json_str(&mut out, target.glibc.as_deref());
         out.push_str(", \"glibcxx\": ");
-        push_opt_json_str(&mut out, target.glibcxx);
+        push_opt_json_str(&mut out, target.glibcxx.as_deref());
         let _ = write!(out, ", \"supports_dt_relr\": {}}}", target.supports_dt_relr);
         if i + 1 < report.targets.len() {
             out.push(',');
@@ -677,9 +784,9 @@ fn render_matrix_json(report: &MatrixReport) -> String {
         out.push_str(",\n      \"targets\": [\n");
         for (ti, cell) in entry.results.iter().enumerate() {
             out.push_str("        {\"id\": ");
-            push_json_str(&mut out, cell.target_id);
+            push_json_str(&mut out, &cell.target_id);
             out.push_str(", \"display_name\": ");
-            push_json_str(&mut out, cell.display_name);
+            push_json_str(&mut out, &cell.display_name);
             out.push_str(", \"libc\": ");
             push_json_str(&mut out, cell.libc.as_str());
             let _ = write!(out, ", \"passed\": {}, \"blocking_rules\": ", cell.passed);
@@ -877,7 +984,7 @@ fn render_matrix_csv(report: &MatrixReport) -> String {
     out.push_str("path,arch,oldest_glibc_target");
     for target in &report.targets {
         out.push(',');
-        push_csv_field(&mut out, target.id);
+        push_csv_field(&mut out, &target.id);
     }
     out.push('\n');
 
@@ -922,7 +1029,7 @@ mod tests {
             "rhel-8,focal".to_string(),
         ])
         .unwrap();
-        let ids: Vec<&str> = parsed.iter().map(|t| t.id).collect();
+        let ids: Vec<&str> = parsed.iter().map(|t| t.id.as_ref()).collect();
         assert_eq!(
             ids,
             vec!["ubuntu-22.04", "rhel-8", "alpine", "ubuntu-20.04"]
@@ -974,24 +1081,24 @@ mod tests {
             suppressed_symbols: Vec::new(),
             results: vec![
                 MatrixTargetResult {
-                    target_id: "centos-7",
-                    display_name: "CentOS / RHEL 7 (manylinux2014)",
+                    target_id: Cow::Borrowed("centos-7"),
+                    display_name: Cow::Borrowed("CentOS / RHEL 7 (manylinux2014)"),
                     libc: TargetLibc::Glibc,
                     passed: false,
                     blocking_rules: vec!["BC001".to_string(), "BC002".to_string()],
                     reasons: vec!["GLIBC_2.28".to_string()],
                 },
                 MatrixTargetResult {
-                    target_id: "rhel-8",
-                    display_name: "RHEL / Rocky 8",
+                    target_id: Cow::Borrowed("rhel-8"),
+                    display_name: Cow::Borrowed("RHEL / Rocky 8"),
                     libc: TargetLibc::Glibc,
                     passed: true,
                     blocking_rules: Vec::new(),
                     reasons: Vec::new(),
                 },
                 MatrixTargetResult {
-                    target_id: "alpine",
-                    display_name: "Alpine Linux (musl)",
+                    target_id: Cow::Borrowed("alpine"),
+                    display_name: Cow::Borrowed("Alpine Linux (musl)"),
                     libc: TargetLibc::Musl,
                     passed: false,
                     blocking_rules: vec!["BC008".to_string()],

@@ -14,10 +14,10 @@ use bincompat::{
     detect_host_from_sysroot, diff_analyses_with_options, diff_directories,
     diff_directory_and_snapshot_with_mode, diff_exported_abi_only,
     diff_snapshot_and_directory_with_mode, diff_snapshots_with_mode, discover_targets,
-    evaluate_matrix, format_export_chunk, is_json_snapshot_file, load_policy_config,
-    load_scan_snapshot_with_kind, lookup_rule, parse_matrix_targets, render_batch_diff,
-    render_batch_exports, render_check_with_options, render_completions, render_diff,
-    render_explain_list, render_explain_rule, render_exports, render_exports_summary,
+    evaluate_matrix_with_host, format_export_chunk, is_host_target_spec, is_json_snapshot_file,
+    load_policy_config, load_scan_snapshot_with_kind, lookup_rule, parse_matrix_targets_with_host,
+    render_batch_diff, render_batch_exports, render_check_with_options, render_completions,
+    render_diff, render_explain_list, render_explain_rule, render_exports, render_exports_summary,
     render_fleet_summary, render_host, render_manpage, render_matrix, render_scan_with_options,
     render_starter_config, render_targets, render_tree, resolve_dependency_tree, summarize_check,
     summarize_scan, summarize_tree_check, try_analyze_elf64_file,
@@ -26,9 +26,9 @@ use bincompat::{
     write_tree_check_with_report_options, AnalyzeOptions, BatchCheckEntry, BatchExportEntry,
     BatchReportOptions, BatchScanEntry, BinaryAnalysis, BincompatError, CandidatePath,
     CheckBaseline, DiffOptions, DiscoverOptions, ExportReportOptions, ExportsBaseline,
-    ExportsSummaryAccumulator, HtmlTheme, MatrixMetadata, MatrixRenderOptions, MatrixTarget,
-    OutputFormat, Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry, SnapshotKind,
-    TreeOptions, Version, DEFAULT_INIT_TARGET,
+    ExportsSummaryAccumulator, HostAbi, HtmlTheme, MatrixMetadata, MatrixRenderOptions,
+    MatrixTarget, OutputFormat, Policy, RelroStatus, Result, ScanSnapshot, Shell, SnapshotEntry,
+    SnapshotKind, TreeOptions, Version, DEFAULT_INIT_TARGET, HOST_TARGET_ID,
 };
 
 const BATCH_PARALLEL_THRESHOLD: usize = 16;
@@ -384,7 +384,8 @@ USAGE:
 
 OPTIONS:
   -c, --config <FILE>          Load policy modifiers (hardening, suppressions, excludes) from TOML
-  --targets <LIST>             Comma-separated distro targets to evaluate (repeatable; default: all 15)
+  --targets <LIST>             Comma-separated distro targets to evaluate (repeatable; accepts host/native; default: all 15)
+  --include-host               Append the detected Linux host (or --sysroot) ABI as a matrix column
   --allow-symbol <SPEC>        Suppress symbol(s) from version ceiling checks: SYM or SYM@TAG (repeatable)
   --ignore-weak-symbols        Suppress weak undefined symbols (STB_WEAK) from version ceiling checks
   --forbid-abi-tag <TAG>       Also forbid non-numeric ABI tag across all targets (repeatable)
@@ -406,7 +407,7 @@ OPTIONS:
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --tree                       Resolve transitive DT_NEEDED shared libraries and evaluate the full closure
   -L, --search-path <DIR>      Additional library search directory for --tree (repeatable)
-  --sysroot <DIR>              Prefix absolute ELF search paths and default dirs for --tree
+  --sysroot <DIR>              Prefix absolute ELF search paths and default dirs for --tree / host detection
   --use-env                    Also search LD_LIBRARY_PATH during --tree resolution
   --no-default-paths           Skip standard system library search directories during --tree
   --max-depth <N>              Maximum transitive recursion depth for --tree (default: 32)
@@ -555,6 +556,7 @@ enum Command {
         paths: Vec<PathBuf>,
         policy: Box<Policy>,
         targets: Vec<MatrixTarget>,
+        host_abi: Option<Box<HostAbi>>,
         format: OutputFormat,
         theme: HtmlTheme,
         out: Option<PathBuf>,
@@ -1502,6 +1504,7 @@ fn run(args: &[String]) -> Result<u8> {
             paths,
             policy,
             targets,
+            host_abi,
             format,
             theme,
             out,
@@ -1597,7 +1600,13 @@ fn run(args: &[String]) -> Result<u8> {
                 )
             };
 
-            let report = evaluate_matrix(&analyzed, &policy, &targets, metadata);
+            let report = evaluate_matrix_with_host(
+                &analyzed,
+                &policy,
+                &targets,
+                host_abi.as_deref(),
+                metadata,
+            );
             drop(analyzed);
             let rendered = render_matrix(format, &report, MatrixRenderOptions { theme })?;
             emit_output(&rendered, out.as_deref())?;
@@ -3129,6 +3138,7 @@ fn parse_matrix_args(args: &[String]) -> Result<Command> {
     let mut paths: Vec<PathBuf> = Vec::new();
     let mut config_path: Option<PathBuf> = None;
     let mut target_specs: Vec<String> = Vec::new();
+    let mut include_host = false;
     let mut cli = CliPolicyOverrides::default();
     let mut format = OutputFormat::Text;
     let mut theme = HtmlTheme::Auto;
@@ -3166,6 +3176,10 @@ fn parse_matrix_args(args: &[String]) -> Result<Command> {
             "--targets" => {
                 let raw = take_non_empty_value(args, &mut idx, "--targets", inline, "target list")?;
                 target_specs.push(raw.to_string());
+            }
+            "--include-host" => {
+                reject_inline_value(flag, inline)?;
+                include_host = true;
             }
             "--format" => {
                 let raw = take_value(args, &mut idx, "--format", inline)?;
@@ -3342,19 +3356,46 @@ fn parse_matrix_args(args: &[String]) -> Result<Command> {
         idx += 1;
     }
 
+    let targets_want_host = target_specs
+        .iter()
+        .any(|spec| spec.split(',').any(|item| is_host_target_spec(item.trim())));
+    let wants_host = include_host || targets_want_host;
+
     if !tree {
         if let Some(flag_name) = tree_flag_used {
-            return Err(BincompatError::InvalidArgument(format!(
-                "{flag_name} requires --tree on 'matrix'"
-            )));
+            if !(flag_name == "--sysroot" && wants_host) {
+                let msg = if flag_name == "--sysroot" {
+                    "--sysroot requires --tree, --include-host, or --targets host on 'matrix'"
+                        .to_string()
+                } else {
+                    format!("{flag_name} requires --tree on 'matrix'")
+                };
+                return Err(BincompatError::InvalidArgument(msg));
+            }
         }
     }
 
-    let targets = if target_specs.is_empty() {
+    let host_abi = if wants_host {
+        Some(Box::new(match tree_options.sysroot.as_deref() {
+            Some(root) => detect_host_from_sysroot(root, env::consts::ARCH)?,
+            None => detect_host()?,
+        }))
+    } else {
+        None
+    };
+
+    let mut targets = if target_specs.is_empty() {
         all_matrix_targets()
     } else {
-        parse_matrix_targets(&target_specs)?
+        parse_matrix_targets_with_host(&target_specs, host_abi.as_deref())?
     };
+    if include_host {
+        if let Some(ref host) = host_abi {
+            if !targets.iter().any(|t| t.id.as_ref() == HOST_TARGET_ID) {
+                targets.push(MatrixTarget::from_host_abi(host));
+            }
+        }
+    }
 
     let mut policy = Policy::default();
     let mut excludes: Vec<String> = Vec::new();
@@ -3435,6 +3476,7 @@ fn parse_matrix_args(args: &[String]) -> Result<Command> {
         paths,
         policy: Box::new(policy),
         targets,
+        host_abi,
         format,
         theme,
         out,

@@ -4,9 +4,11 @@ use std::process::Command;
 use std::sync::atomic::{AtomicUsize, Ordering};
 
 use bincompat::{
-    apply_host_abi_to_policy, detect_host_from_sysroot, extract_verdef_abi, parse_policy_config,
-    render_completions, render_host, render_starter_config, supported_target_ids, OutputFormat,
-    Policy, Shell, TargetLibc, Version, VersionDefinition, VER_FLG_BASE,
+    analyze_bytes, apply_host_abi_to_policy, detect_host_from_sysroot, evaluate_matrix_with_host,
+    extract_verdef_abi, parse_matrix_targets_with_host, parse_policy_config, render_completions,
+    render_host, render_matrix, render_starter_config, supported_target_ids, MatrixMetadata,
+    MatrixRenderOptions, MatrixTarget, OutputFormat, Policy, Shell, TargetLibc, Version,
+    VersionDefinition, VER_FLG_BASE,
 };
 
 const BINCOMPAT: &str = env!("CARGO_BIN_EXE_bincompat");
@@ -252,7 +254,6 @@ fn build_verdef_dso(machine: u16, soname: &str, tags: &[&str]) -> Vec<u8> {
     buf
 }
 
-#[cfg(target_os = "linux")]
 fn build_glibc_req_elf(sym_name: &str, glibc_tag: &str) -> Vec<u8> {
     let mut dynstr = StrTab::new();
     let libc_off = dynstr.push("libc.so.6");
@@ -853,4 +854,140 @@ fn host_toml_round_trips_glibc_without_relr_and_extra_families() {
     let mut direct = Policy::default();
     apply_host_abi_to_policy(&host, &mut direct);
     assert_eq!(from_toml, direct);
+}
+
+#[test]
+fn matrix_supports_host_target_and_include_host_across_sysroots_and_cli() {
+    let tmp = TempDir::new("matrix_host");
+    let glibc_root = tmp.path().join("glibc_root");
+    fs::create_dir_all(glibc_root.join("etc")).unwrap();
+    fs::create_dir_all(glibc_root.join("lib/x86_64-linux-gnu")).unwrap();
+    fs::write(
+        glibc_root.join("etc/os-release"),
+        "ID=debian\nVERSION_ID=\"11\"\nPRETTY_NAME=\"Debian GNU/Linux 11 (bullseye)\"\n",
+    )
+    .unwrap();
+    fs::write(
+        glibc_root.join("lib/x86_64-linux-gnu/libc.so.6"),
+        build_verdef_dso(62, "libc.so.6", &["GLIBC_2.2.5", "GLIBC_2.31"]),
+    )
+    .unwrap();
+
+    let musl_root = tmp.path().join("musl_root");
+    fs::create_dir_all(musl_root.join("etc")).unwrap();
+    fs::create_dir_all(musl_root.join("lib")).unwrap();
+    fs::write(
+        musl_root.join("etc/os-release"),
+        "ID=alpine\nVERSION_ID=3.21.0\nPRETTY_NAME=\"Alpine Linux v3.21\"\n",
+    )
+    .unwrap();
+    fs::write(musl_root.join("lib/ld-musl-x86_64.so.1"), b"musl").unwrap();
+
+    let bin_231 = tmp.path().join("app_231");
+    let bin_234 = tmp.path().join("app_234");
+    let bytes_231 = build_glibc_req_elf("close_range", "GLIBC_2.31");
+    let bytes_234 = build_glibc_req_elf("posix_spawn_file_actions_addchdir_np", "GLIBC_2.34");
+    fs::write(&bin_231, &bytes_231).unwrap();
+    fs::write(&bin_234, &bytes_234).unwrap();
+
+    // Library API: parse_matrix_targets_with_host + evaluate_matrix_with_host
+    let host_abi = detect_host_from_sysroot(&glibc_root, "x86_64").unwrap();
+    let targets =
+        parse_matrix_targets_with_host(&["rhel-8,native,host".to_string()], Some(&host_abi))
+            .unwrap();
+    assert_eq!(targets.len(), 2);
+    assert_eq!(targets[0].id.as_ref(), "rhel-8");
+    assert_eq!(targets[1].id.as_ref(), "host");
+    assert!(targets[1]
+        .display_name
+        .contains("Debian GNU/Linux 11 (bullseye)"));
+
+    let inputs = vec![
+        ("app_231".to_string(), analyze_bytes(&bytes_231).unwrap()),
+        ("app_234".to_string(), analyze_bytes(&bytes_234).unwrap()),
+    ];
+    let report = evaluate_matrix_with_host(
+        &inputs,
+        &Policy::default(),
+        &targets,
+        Some(&host_abi),
+        MatrixMetadata::default(),
+    );
+    // app_231 fails rhel-8 (2.28) but passes host (2.31)
+    assert!(!report.entries[0].results[0].passed);
+    assert!(report.entries[0].results[1].passed);
+    // app_234 fails both rhel-8 and host
+    assert!(!report.entries[1].results[0].passed);
+    assert!(!report.entries[1].results[1].passed);
+
+    let csv = render_matrix(OutputFormat::Csv, &report, MatrixRenderOptions::default()).unwrap();
+    assert!(csv.contains("path,arch,oldest_glibc_target,rhel-8,host\n"));
+    assert!(
+        csv.contains("app_231,x86-64,,FAIL:BC001,PASS\n"),
+        "csv: {csv}"
+    );
+    assert!(
+        csv.contains("app_234,x86-64,,FAIL:BC001,FAIL:BC001\n"),
+        "csv: {csv}"
+    );
+
+    let md = render_matrix(
+        OutputFormat::Markdown,
+        &report,
+        MatrixRenderOptions::default(),
+    )
+    .unwrap();
+    assert!(md.contains("`host`"));
+
+    // CLI: --targets rhel-8,host --sysroot <glibc_root> without --tree
+    let cli_out = Command::new(BINCOMPAT)
+        .args(["matrix", "--targets", "rhel-8,host", "--sysroot"])
+        .arg(&glibc_root)
+        .args(["--format", "json"])
+        .arg(&bin_231)
+        .output()
+        .unwrap();
+    assert!(
+        cli_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&cli_out.stderr)
+    );
+    let cli_json = String::from_utf8_lossy(&cli_out.stdout);
+    assert!(cli_json.contains("\"id\": \"host\""));
+    assert!(cli_json.contains("\"supported_targets\": [\"host\"]"));
+
+    // CLI: --include-host against musl sysroot appends 16th target column
+    let musl_out = Command::new(BINCOMPAT)
+        .args(["matrix", "--include-host", "--sysroot"])
+        .arg(&musl_root)
+        .args(["--format", "json"])
+        .arg(&bin_231)
+        .output()
+        .unwrap();
+    assert!(
+        musl_out.status.success(),
+        "stderr: {}",
+        String::from_utf8_lossy(&musl_out.stderr)
+    );
+    let musl_json = String::from_utf8_lossy(&musl_out.stdout);
+    assert!(musl_json.contains("\"target_count\": 16"));
+    assert!(musl_json.contains("\"id\": \"host\""));
+    assert!(musl_json.contains("\"libc\": \"musl\""));
+    assert!(musl_json.contains("\"blocking_rules\": [\"BC008\"]"));
+
+    // CLI: --sysroot without --tree, --include-host, or host target is rejected cleanly
+    let bad_sysroot = Command::new(BINCOMPAT)
+        .args(["matrix", "--targets", "rhel-8", "--sysroot"])
+        .arg(&glibc_root)
+        .arg(&bin_231)
+        .output()
+        .unwrap();
+    assert_eq!(bad_sysroot.status.code(), Some(2));
+
+    // Completions expose --include-host and host target for matrix
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+        let comp = render_completions(shell);
+        assert!(comp.contains("include-host"), "missing in {shell:?}");
+    }
+    let _ = MatrixTarget::alpine();
 }

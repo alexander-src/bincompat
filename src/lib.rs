@@ -60,8 +60,9 @@ pub use host::{
 pub use html::HtmlTheme;
 pub use manpage::render_manpage;
 pub use matrix::{
-    all_matrix_targets, evaluate_matrix, parse_matrix_targets, render_matrix, MatrixBinaryEntry,
-    MatrixMetadata, MatrixRenderOptions, MatrixReport, MatrixTarget, MatrixTargetResult,
+    all_matrix_targets, evaluate_matrix, evaluate_matrix_with_host, parse_matrix_targets,
+    parse_matrix_targets_with_host, render_matrix, MatrixBinaryEntry, MatrixMetadata,
+    MatrixRenderOptions, MatrixReport, MatrixTarget, MatrixTargetResult,
 };
 pub use policy::{
     CheckBaseline, CheckBaselineEntry, ExportsBaseline, ExportsBaselineEntry, Policy,

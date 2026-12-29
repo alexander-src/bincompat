@@ -64,7 +64,7 @@ const CHECK_FLAGS: &str = "\
 --max-depth --fail-on-missing -r --recursive --exclude --fail-fast --all-symbols --summary \
 --format -o --out -q --quiet -h --help";
 const MATRIX_FLAGS: &str = "\
--c --config --targets --allow-symbol --ignore-weak-symbols \
+-c --config --targets --include-host --allow-symbol --ignore-weak-symbols \
 --forbid-abi-tag --forbid-needed --allow-needed --forbid-rpath --forbid-textrel \
 --require-pie --require-relro --require-nx --require-canary --require-fortify \
 --require-cet --require-bti --require-pac --max-x86-isa --require-hardening \
@@ -91,14 +91,14 @@ pub fn render_completions(shell: Shell) -> String {
     let single_target_ids = format!("{target_ids} host native");
     let rule_ids = all_rule_ids().join(" ");
     match shell {
-        Shell::Bash => render_bash(&target_ids, &single_target_ids, &rule_ids),
-        Shell::Zsh => render_zsh(&target_ids, &single_target_ids, &rule_ids),
-        Shell::Fish => render_fish(&target_ids, &single_target_ids, &rule_ids),
-        Shell::PowerShell => render_powershell(&target_ids, &single_target_ids, &rule_ids),
+        Shell::Bash => render_bash(&single_target_ids, &rule_ids),
+        Shell::Zsh => render_zsh(&single_target_ids, &rule_ids),
+        Shell::Fish => render_fish(&single_target_ids, &rule_ids),
+        Shell::PowerShell => render_powershell(&single_target_ids, &rule_ids),
     }
 }
 
-fn render_bash(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> String {
+fn render_bash(single_target_ids: &str, rule_ids: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# bash completion for bincompat");
     let _ = writeln!(out, "_bincompat() {{");
@@ -188,7 +188,7 @@ fn render_bash(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> Str
     let _ = writeln!(out, "        --targets)");
     let _ = writeln!(
         out,
-        "            COMPREPLY=( $(compgen -W \"{target_ids}\" -- \"$cur\") )"
+        "            COMPREPLY=( $(compgen -W \"{single_target_ids}\" -- \"$cur\") )"
     );
     let _ = writeln!(out, "            return 0");
     let _ = writeln!(out, "            ;;");
@@ -374,7 +374,7 @@ fn render_bash(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> Str
     out
 }
 
-fn render_zsh(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> String {
+fn render_zsh(single_target_ids: &str, rule_ids: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "#compdef bincompat");
     let _ = writeln!(out);
@@ -655,7 +655,11 @@ fn render_zsh(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> Stri
     );
     let _ = writeln!(
         out,
-        "                        '*--targets=[Comma-separated distro targets]:targets:({target_ids})' \\"
+        "                        '*--targets=[Comma-separated distro targets]:targets:({single_target_ids})' \\"
+    );
+    let _ = writeln!(
+        out,
+        "                        '--include-host[Append detected Linux host or --sysroot ABI as a target column]' \\"
     );
     let _ = writeln!(
         out,
@@ -1020,7 +1024,7 @@ fn render_zsh(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> Stri
     out
 }
 
-fn render_fish(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> String {
+fn render_fish(single_target_ids: &str, rule_ids: &str) -> String {
     let mut out = String::new();
     let _ = writeln!(out, "# fish completion for bincompat");
     let _ = writeln!(
@@ -1290,7 +1294,11 @@ fn render_fish(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> Str
     );
     let _ = writeln!(
         out,
-        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l targets -r -a '{target_ids}' -d 'Comma-separated distro targets'"
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l targets -r -a '{single_target_ids}' -d 'Comma-separated distro targets'"
+    );
+    let _ = writeln!(
+        out,
+        "complete -c bincompat -n '__fish_seen_subcommand_from matrix' -l include-host -d 'Append detected host or --sysroot ABI column'"
     );
     let _ = writeln!(
         out,
@@ -1651,7 +1659,7 @@ fn ps_quote_words(words: &str) -> String {
         .join(", ")
 }
 
-fn render_powershell(target_ids: &str, single_target_ids: &str, rule_ids: &str) -> String {
+fn render_powershell(single_target_ids: &str, rule_ids: &str) -> String {
     let ps_subcommands = ps_quote_words(SUBCOMMANDS);
     let ps_help_topics = ps_quote_words(
         "scan check matrix diff exports tree init explain targets host completions man",
@@ -1669,7 +1677,6 @@ fn render_powershell(target_ids: &str, single_target_ids: &str, rule_ids: &str) 
     let ps_relro = ps_quote_words(RELRO_VALUES);
     let ps_isa = ps_quote_words(X86_ISA_VALUES);
     let ps_shells = ps_quote_words(SHELL_VALUES);
-    let ps_targets = ps_quote_words(target_ids);
     let ps_single_targets = ps_quote_words(single_target_ids);
     let ps_rules = ps_quote_words(rule_ids);
     let ps_scan_flags = ps_quote_words(SCAN_FLAGS);
@@ -1802,7 +1809,7 @@ fn render_powershell(target_ids: &str, single_target_ids: &str, rule_ids: &str) 
     );
     let _ = writeln!(
         out,
-        "        '--targets' {{ & $emit @({ps_targets}); return }}"
+        "        '--targets' {{ & $emit @({ps_single_targets}); return }}"
     );
     let _ = writeln!(
         out,
