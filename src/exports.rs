@@ -11,7 +11,8 @@ use crate::elf::{
 use crate::error::{BincompatError, Result};
 use crate::html::{render_batch_exports_html, render_exports_html, HtmlTheme};
 use crate::report::{
-    endian_label, md_escape, push_csv_field, push_json_str, push_json_str_body, OutputFormat,
+    endian_label, md_code, md_escape, push_csv_field, push_json_str, push_json_str_body,
+    OutputFormat,
 };
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -170,7 +171,7 @@ pub fn export_symbol_matches_glob(pattern: &str, sym: &ExportedSymbol) -> bool {
     compiled.matches_symbol(sym)
 }
 
-/// Renders single-binary `bincompat exports` output in `text`, `json`, `html`, or `csv` format.
+/// Renders single-binary `bincompat exports` output in `text`, `json`, `markdown`, `html`, or `csv` format.
 pub fn render_exports(
     format: OutputFormat,
     path_label: &str,
@@ -191,16 +192,22 @@ pub fn render_exports(
             options.filter,
             compiled.as_ref(),
         )),
+        OutputFormat::Markdown => Ok(render_exports_markdown(
+            path_label,
+            analysis,
+            options.filter,
+            compiled.as_ref(),
+        )),
         OutputFormat::Html => Ok(render_exports_html(path_label, analysis, options)),
         OutputFormat::Csv => Ok(render_exports_csv(path_label, analysis, compiled.as_ref())),
         other => Err(BincompatError::InvalidArgument(format!(
-            "exports does not support --format {} (expected text, json, html, or csv)",
+            "exports does not support --format {} (expected text, json, markdown, html, or csv)",
             format_name(other)
         ))),
     }
 }
 
-/// Renders multi-binary / directory `bincompat exports` output in `text`, `json`, `html`, or `csv` format.
+/// Renders multi-binary / directory `bincompat exports` output in `text`, `json`, `markdown`, `html`, or `csv` format.
 pub fn render_batch_exports(
     format: OutputFormat,
     entries: &[BatchExportEntry],
@@ -221,6 +228,18 @@ pub fn render_batch_exports(
                 .map_err(|e| BincompatError::InvalidArgument(e.to_string()))?;
             Ok(String::from_utf8(out).expect("rendered json exports must be valid UTF-8"))
         }
+        OutputFormat::Markdown => {
+            let mut out = Vec::new();
+            write_batch_exports_markdown(
+                &mut out,
+                entries,
+                skipped_non_elf,
+                excluded,
+                options.filter,
+            )
+            .map_err(|e| BincompatError::InvalidArgument(e.to_string()))?;
+            Ok(String::from_utf8(out).expect("rendered markdown exports must be valid UTF-8"))
+        }
         OutputFormat::Html => Ok(render_batch_exports_html(
             entries,
             skipped_non_elf,
@@ -234,14 +253,14 @@ pub fn render_batch_exports(
             Ok(String::from_utf8(out).expect("rendered csv exports must be valid UTF-8"))
         }
         other => Err(BincompatError::InvalidArgument(format!(
-            "exports does not support --format {} (expected text, json, html, or csv)",
+            "exports does not support --format {} (expected text, json, markdown, html, or csv)",
             format_name(other)
         ))),
     }
 }
 
 /// Streams multi-binary `bincompat exports` output directly to `writer` using
-/// bounded parallel formatting windows for `text`, `json`, and `csv` outputs.
+/// bounded parallel formatting windows for `text`, `json`, `markdown`, and `csv` outputs.
 pub fn write_batch_exports<W: IoWrite + ?Sized>(
     writer: &mut W,
     format: OutputFormat,
@@ -257,6 +276,9 @@ pub fn write_batch_exports<W: IoWrite + ?Sized>(
         OutputFormat::Json => {
             write_batch_exports_json(writer, entries, skipped_non_elf, excluded, options.filter)
         }
+        OutputFormat::Markdown => {
+            write_batch_exports_markdown(writer, entries, skipped_non_elf, excluded, options.filter)
+        }
         OutputFormat::Html => {
             let rendered = render_batch_exports_html(entries, skipped_non_elf, excluded, options);
             writer.write_all(rendered.as_bytes())
@@ -265,14 +287,14 @@ pub fn write_batch_exports<W: IoWrite + ?Sized>(
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "exports does not support --format {} (expected text, json, html, or csv)",
+                "exports does not support --format {} (expected text, json, markdown, html, or csv)",
                 format_name(other)
             ),
         )),
     }
 }
 
-/// Formats one binary's `text`, `json`, or `csv` batch entry into a self-contained
+/// Formats one binary's `text`, `json`, `markdown`, or `csv` batch entry into a self-contained
 /// [`FormattedExportChunk`] so batch CLI execution can drop the parsed
 /// [`BinaryAnalysis`] immediately on each worker thread.
 pub fn format_export_chunk(
@@ -317,6 +339,24 @@ pub fn format_export_chunk(
                 filtered_exports,
             })
         }
+        OutputFormat::Markdown => {
+            let mut rendered =
+                String::with_capacity(estimate_text_body_capacity(analysis, &filtered) + 128);
+            rendered.push('\n');
+            write_exports_body_markdown_indexed(
+                &mut rendered,
+                true,
+                path_label,
+                analysis,
+                filter,
+                &filtered,
+            );
+            Ok(FormattedExportChunk {
+                rendered,
+                non_base_verdefs,
+                filtered_exports,
+            })
+        }
         OutputFormat::Csv => {
             let mut rendered = String::with_capacity(filtered_exports.saturating_mul(96));
             push_exports_csv_rows_indexed(&mut rendered, path_label, analysis, &filtered);
@@ -327,14 +367,14 @@ pub fn format_export_chunk(
             })
         }
         other => Err(BincompatError::InvalidArgument(format!(
-            "format_export_chunk only supports text, json, or csv (got {})",
+            "format_export_chunk only supports text, json, markdown, or csv (got {})",
             format_name(other)
         ))),
     }
 }
 
 /// Streams pre-formatted [`FormattedExportChunk`] entries to `writer` with the
-/// matching batch `text`, `json`, or `csv` envelope.
+/// matching batch `text`, `json`, `markdown`, or `csv` envelope.
 pub fn write_formatted_export_chunks<W: IoWrite + ?Sized>(
     writer: &mut W,
     format: OutputFormat,
@@ -389,6 +429,23 @@ pub fn write_formatted_export_chunks<W: IoWrite + ?Sized>(
             }
             writer.write_all(b"  ]\n}\n")
         }
+        OutputFormat::Markdown => {
+            let mut header = String::with_capacity(256);
+            write_batch_exports_markdown_header(
+                &mut header,
+                chunks.len(),
+                total_exports,
+                total_verdefs,
+                skipped_non_elf,
+                excluded,
+                filter,
+            );
+            writer.write_all(header.as_bytes())?;
+            for chunk in chunks {
+                writer.write_all(chunk.rendered.as_bytes())?;
+            }
+            Ok(())
+        }
         OutputFormat::Csv => {
             writer.write_all(EXPORTS_CSV_HEADER.as_bytes())?;
             for chunk in chunks {
@@ -401,7 +458,7 @@ pub fn write_formatted_export_chunks<W: IoWrite + ?Sized>(
         other => Err(std::io::Error::new(
             std::io::ErrorKind::InvalidInput,
             format!(
-                "write_formatted_export_chunks only supports text, json, or csv (got {})",
+                "write_formatted_export_chunks only supports text, json, markdown, or csv (got {})",
                 format_name(other)
             ),
         )),
@@ -690,6 +747,257 @@ fn render_exports_text(
     let mut out = String::with_capacity(estimate_text_body_capacity(analysis, &syms));
     write_exports_body_text_indexed(&mut out, path_label, analysis, filter, &syms);
     out
+}
+
+fn push_exported_symbol_markdown_row(out: &mut String, sym: &ExportedSymbol) {
+    let qname = sym.qualified_name();
+    let _ = write!(out, "| {} | ", md_code(&qname));
+    match sym.sym_type {
+        SymbolType::Notype => out.push_str("NOTYPE"),
+        SymbolType::Object => out.push_str("OBJECT"),
+        SymbolType::Func => out.push_str("FUNC"),
+        SymbolType::Section => out.push_str("SECTION"),
+        SymbolType::File => out.push_str("FILE"),
+        SymbolType::Common => out.push_str("COMMON"),
+        SymbolType::Tls => out.push_str("TLS"),
+        SymbolType::Ifunc => out.push_str("IFUNC"),
+        SymbolType::Other(n) => {
+            let _ = write!(out, "{}", SymbolType::Other(n));
+        }
+    }
+    out.push_str(" | ");
+    out.push_str(match sym.binding {
+        SymbolBinding::Global => "GLOBAL",
+        SymbolBinding::Weak => "WEAK",
+        SymbolBinding::Unique => "UNIQUE",
+    });
+    out.push_str(" | ");
+    out.push_str(sym.visibility.as_str());
+    out.push_str(" | ");
+    push_u64(out, sym.size);
+    out.push_str(" |\n");
+}
+
+fn write_exports_body_markdown_indexed(
+    out: &mut String,
+    is_batch_entry: bool,
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    filter: Option<&str>,
+    syms: &FilteredSyms<'_>,
+) {
+    let non_base_verdefs = analysis.verdefs.iter().filter(|vd| !vd.is_base).count();
+    if is_batch_entry {
+        let _ = writeln!(out, "## {}\n", md_code(path_label));
+    } else {
+        out.push_str("# bincompat exports\n\n");
+        let _ = writeln!(out, "- **Binary**: {}", md_code(path_label));
+    }
+    let _ = writeln!(
+        out,
+        "- **ELF**: `{}` (`{}`, `{}`)",
+        md_escape(&analysis.elf_type),
+        md_escape(&analysis.machine),
+        endian_label(analysis.endianness)
+    );
+    match analysis.soname.as_deref() {
+        Some(soname) => {
+            let _ = writeln!(out, "- **SONAME**: {}", md_code(soname));
+        }
+        None => {
+            out.push_str("- **SONAME**: (none)\n");
+        }
+    }
+    if let Some(pat) = filter {
+        let _ = writeln!(
+            out,
+            "- **Exports**: {} matching {} ({} total exported, {} version definitions)",
+            syms.len(),
+            md_code(pat),
+            analysis.exported_symbols.len(),
+            non_base_verdefs
+        );
+    } else {
+        let _ = writeln!(
+            out,
+            "- **Exports**: {} exported symbol(s), {} version definition(s)",
+            syms.len(),
+            non_base_verdefs
+        );
+    }
+
+    if !analysis.verdefs.is_empty() {
+        out.push_str("\n### Version Definitions (`DT_VERDEF`)\n\n");
+        out.push_str("| Index | Name | Parents | Flags |\n");
+        out.push_str("| ---: | :--- | :--- | :--- |\n");
+        for vd in &analysis.verdefs {
+            let parents = if vd.parents.is_empty() {
+                "-".to_string()
+            } else {
+                vd.parents
+                    .iter()
+                    .map(|p| md_code(p))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let flags = match (vd.is_base, vd.is_weak) {
+                (true, true) => "BASE, WEAK",
+                (true, false) => "BASE",
+                (false, true) => "WEAK",
+                (false, false) => "-",
+            };
+            let _ = writeln!(
+                out,
+                "| {} | {} | {} | {} |",
+                vd.index,
+                md_code(&vd.name),
+                parents,
+                flags
+            );
+        }
+    }
+
+    out.push_str("\n### Exported Symbols\n\n");
+    if syms.is_empty() {
+        out.push_str("No exported symbols matched.\n");
+        return;
+    }
+    out.push_str("| Symbol | Type | Binding | Visibility | Size |\n");
+    out.push_str("| :--- | :--- | :--- | :--- | ---: |\n");
+    match syms {
+        FilteredSyms::All(slice) => {
+            for sym in *slice {
+                push_exported_symbol_markdown_row(out, sym);
+            }
+        }
+        FilteredSyms::Subset(vec) => {
+            for sym in vec {
+                push_exported_symbol_markdown_row(out, sym);
+            }
+        }
+    }
+}
+
+fn render_exports_markdown(
+    path_label: &str,
+    analysis: &BinaryAnalysis,
+    filter: Option<&str>,
+    compiled: Option<&CompiledGlob>,
+) -> String {
+    let syms = collect_filtered_indices(analysis, compiled);
+    let mut out = String::with_capacity(estimate_text_body_capacity(analysis, &syms) + 128);
+    write_exports_body_markdown_indexed(&mut out, false, path_label, analysis, filter, &syms);
+    out
+}
+
+fn write_batch_exports_markdown_header(
+    out: &mut String,
+    scanned: usize,
+    total_exports: usize,
+    total_verdefs: usize,
+    skipped_non_elf: usize,
+    excluded: usize,
+    filter: Option<&str>,
+) {
+    out.push_str("# bincompat exports\n\n");
+    let _ = writeln!(out, "- **Binaries scanned**: {scanned}");
+    let _ = writeln!(out, "- **Exported symbols**: {total_exports}");
+    let _ = writeln!(
+        out,
+        "- **Version definitions (`DT_VERDEF`)**: {total_verdefs}"
+    );
+    if let Some(pat) = filter {
+        let _ = writeln!(out, "- **Filter**: {}", md_code(pat));
+    }
+    if skipped_non_elf > 0 || excluded > 0 {
+        let _ = writeln!(
+            out,
+            "- **Discovery skips**: {skipped_non_elf} non-ELF skipped, {excluded} excluded"
+        );
+    }
+}
+
+fn write_batch_exports_markdown<W: IoWrite + ?Sized>(
+    writer: &mut W,
+    entries: &[BatchExportEntry],
+    skipped_non_elf: usize,
+    excluded: usize,
+    filter: Option<&str>,
+) -> std::io::Result<()> {
+    let compiled = filter.map(CompiledGlob::new);
+    let total_verdefs: usize = entries
+        .iter()
+        .map(|e| e.analysis.verdefs.iter().filter(|v| !v.is_base).count())
+        .sum();
+    let total_exports: usize = entries
+        .iter()
+        .map(|e| count_filtered_exports(&e.analysis, compiled.as_ref()))
+        .sum();
+    let mut header = String::with_capacity(256);
+    write_batch_exports_markdown_header(
+        &mut header,
+        entries.len(),
+        total_exports,
+        total_verdefs,
+        skipped_non_elf,
+        excluded,
+        filter,
+    );
+    writer.write_all(header.as_bytes())?;
+
+    let workers = format_worker_count(entries.len());
+    let compiled_ref = compiled.as_ref();
+    if workers <= 1 {
+        let mut buf = String::with_capacity(4096);
+        for entry in entries {
+            buf.clear();
+            let syms = collect_filtered_indices(&entry.analysis, compiled_ref);
+            buf.push('\n');
+            write_exports_body_markdown_indexed(
+                &mut buf,
+                true,
+                &entry.path,
+                &entry.analysis,
+                filter,
+                &syms,
+            );
+            writer.write_all(buf.as_bytes())?;
+        }
+        return Ok(());
+    }
+
+    for window in entries.chunks(PARALLEL_WINDOW_ENTRIES) {
+        let chunk_size = window.len().div_ceil(workers);
+        let parts: Vec<String> = thread::scope(|scope| {
+            let mut handles = Vec::with_capacity(workers);
+            for slice in window.chunks(chunk_size) {
+                handles.push(scope.spawn(move || {
+                    let mut local = String::with_capacity(slice.len().saturating_mul(2048));
+                    for entry in slice {
+                        let syms = collect_filtered_indices(&entry.analysis, compiled_ref);
+                        local.push('\n');
+                        write_exports_body_markdown_indexed(
+                            &mut local,
+                            true,
+                            &entry.path,
+                            &entry.analysis,
+                            filter,
+                            &syms,
+                        );
+                    }
+                    local
+                }));
+            }
+            handles
+                .into_iter()
+                .map(|h| h.join().expect("exports markdown worker panicked"))
+                .collect()
+        });
+        for part in parts {
+            writer.write_all(part.as_bytes())?;
+        }
+    }
+    Ok(())
 }
 
 fn write_batch_exports_text_header(

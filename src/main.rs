@@ -264,7 +264,7 @@ OPTIONS:
   --exclude <GLOB>             Exclude matching files/dirs during directory scans (repeatable)
   --filter <GLOB>              Only show exported symbols matching GLOB (* and ?, bare or @@VER)
   --summary                    Aggregate exported ABI inventory by version tag, type, and binding
-  --format <FMT>               Output format: text (default), json, html, csv (or markdown with --summary)
+  --format <FMT>               Output format: text (default), json, markdown, html, csv
   --theme <THEME>              HTML color theme: auto (default), dark, light
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
@@ -1417,7 +1417,10 @@ fn run(args: &[String]) -> Result<u8> {
             )?;
             if matches!(
                 format,
-                OutputFormat::Text | OutputFormat::Json | OutputFormat::Csv
+                OutputFormat::Text
+                    | OutputFormat::Json
+                    | OutputFormat::Markdown
+                    | OutputFormat::Csv
             ) {
                 let filter_ref = filter.as_deref();
                 let (chunks, skipped_non_elf) = process_candidates(&collected.files, |cand| {
@@ -1873,11 +1876,15 @@ fn parse_exports_args(args: &[String]) -> Result<Command> {
         }
     } else if !matches!(
         format,
-        OutputFormat::Text | OutputFormat::Json | OutputFormat::Html | OutputFormat::Csv
+        OutputFormat::Text
+            | OutputFormat::Json
+            | OutputFormat::Markdown
+            | OutputFormat::Html
+            | OutputFormat::Csv
     ) {
         let label = raw_format.as_deref().unwrap_or(format.as_str());
         return Err(BincompatError::InvalidArgument(format!(
-            "exports does not support --format {label} (expected text, json, html, or csv)"
+            "exports does not support --format {label} (expected text, json, markdown, html, or csv)"
         )));
     }
 

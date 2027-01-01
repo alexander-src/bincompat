@@ -4760,7 +4760,7 @@ pub(crate) fn md_escape(input: &str) -> String {
     out
 }
 
-fn md_code(input: &str) -> String {
+pub(crate) fn md_code(input: &str) -> String {
     let mut sanitized = String::with_capacity(input.len());
     let mut chars = input.chars().peekable();
     while let Some(ch) = chars.next() {
