@@ -1285,3 +1285,107 @@ fn exports_summary_cli_all_four_formats_filter_and_recursive() {
 
     let _ = fs::remove_dir_all(&dir);
 }
+
+#[test]
+fn exports_markdown_supports_single_batch_filtered_and_table_escaping() {
+    let dir = make_temp_dir("exports-markdown");
+    let lib1 = dir.join("libone|x.so.1");
+    let lib2 = dir.join("libtwo.so.2");
+
+    let dso1 = build_verdef_dso(
+        "libone|x.so.1",
+        &[(2, "SHARED_1.0")],
+        &[
+            ExportDefSpec {
+                name: "foo|bar",
+                ver_idx: 2,
+                binding: 1,
+                sym_type: 2,
+                visibility: 0,
+            },
+            ExportDefSpec {
+                name: "compat`sym",
+                ver_idx: 2 | 0x8000,
+                binding: 2,
+                sym_type: 2,
+                visibility: 0,
+            },
+        ],
+    );
+    let dso2 = build_verdef_dso(
+        "libtwo.so.2",
+        &[(2, "TWO_1.0")],
+        &[ExportDefSpec {
+            name: "two_api",
+            ver_idx: 2,
+            binding: 1,
+            sym_type: 2,
+            visibility: 0,
+        }],
+    );
+    fs::write(&lib1, &dso1).unwrap();
+    fs::write(&lib2, &dso2).unwrap();
+
+    // 1. Single binary Markdown via CLI (--format md)
+    let single = Command::new(BINCOMPAT)
+        .args(["exports", "--format=md", "--filter=foo*"])
+        .arg(&lib1)
+        .output()
+        .unwrap();
+    assert_eq!(single.status.code(), Some(0));
+    let single_md = String::from_utf8(single.stdout).unwrap();
+    assert!(single_md.contains("# bincompat exports\n"));
+    assert!(single_md.contains("### Version Definitions (`DT_VERDEF`)"));
+    assert!(single_md.contains("### Exported Symbols"));
+    assert!(single_md.contains("foo\\|bar@@SHARED_1.0"));
+    assert!(!single_md.contains("compat`sym"));
+
+    // 2. Batch recursive Markdown via CLI
+    let batch = Command::new(BINCOMPAT)
+        .args(["exports", "-r", "--format", "markdown"])
+        .arg(&dir)
+        .output()
+        .unwrap();
+    assert_eq!(batch.status.code(), Some(0));
+    let batch_md = String::from_utf8(batch.stdout).unwrap();
+    assert!(batch_md.contains("- **Binaries scanned**: 2"));
+    assert!(batch_md.contains("- **Exported symbols**: 3"));
+    assert!(batch_md.contains("``compat`sym@SHARED_1.0``"));
+    assert!(batch_md.contains("two_api@@TWO_1.0"));
+
+    // 3. Library API parity: render_exports + render_batch_exports
+    let a1 = analyze_bytes(&dso1).unwrap();
+    let api_single = render_exports(
+        OutputFormat::Markdown,
+        &lib1.display().to_string(),
+        &a1,
+        ExportReportOptions {
+            filter: Some("foo*"),
+            ..Default::default()
+        },
+    )
+    .unwrap();
+    assert_eq!(api_single, single_md);
+
+    let entries = vec![
+        BatchExportEntry {
+            path: lib1.display().to_string(),
+            analysis: a1,
+        },
+        BatchExportEntry {
+            path: lib2.display().to_string(),
+            analysis: analyze_bytes(&dso2).unwrap(),
+        },
+    ];
+    let api_batch = render_batch_exports(
+        OutputFormat::Markdown,
+        &entries,
+        0,
+        0,
+        ExportReportOptions::default(),
+    )
+    .unwrap();
+    assert!(api_batch.contains("two_api@@TWO_1.0"));
+
+    let _ = fs::remove_dir_all(&dir);
+}

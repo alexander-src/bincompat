@@ -641,7 +641,9 @@ fn detects_synthetic_musl_sysroot_and_cli_renders_all_formats() {
     parsed_musl.apply_to_policy(&mut musl_policy, true).unwrap();
     assert_eq!(musl_policy.effective_target_libc(), Some(TargetLibc::Musl));
 
-    assert!(render_host(OutputFormat::Csv, &host).is_err());
+    let csv_text = render_host(OutputFormat::Csv, &host).unwrap();
+    assert!(csv_text.contains(",linux,x86_64,musl,alpine,3.21.0,"));
+    assert!(render_host(OutputFormat::Sarif, &host).is_err());
 
     let out_file = tmp.path().join("host.json");
     let status = Command::new(BINCOMPAT)
@@ -660,7 +662,7 @@ fn detects_synthetic_musl_sysroot_and_cli_renders_all_formats() {
     assert!(written.contains("\"libc\": \"musl\""));
 
     let bad_fmt = Command::new(BINCOMPAT)
-        .args(["host", "--format", "csv"])
+        .args(["host", "--format", "sarif"])
         .output()
         .unwrap();
     assert_eq!(bad_fmt.status.code(), Some(2));
@@ -990,4 +992,53 @@ fn matrix_supports_host_target_and_include_host_across_sysroots_and_cli() {
         assert!(comp.contains("include-host"), "missing in {shell:?}");
     }
     let _ = MatrixTarget::alpine();
+}
+
+#[test]
+fn host_csv_exports_rfc4180_row_for_glibc_and_musl_sysroots() {
+    let dir = TempDir::new("host-csv");
+    let root = dir.path().join("ubuntu_sysroot");
+    fs::create_dir_all(root.join("etc")).unwrap();
+    fs::create_dir_all(root.join("lib/x86_64-linux-gnu")).unwrap();
+    fs::write(
+        root.join("etc/os-release"),
+        "ID=ubuntu\nVERSION_ID=\"22.04\"\nPRETTY_NAME=\"Ubuntu, 22.04 \\\"Jammy\\\"\"\n",
+    )
+    .unwrap();
+    let libc_bytes = build_verdef_dso(
+        62,
+        "libc.so.6",
+        &["GLIBC_2.2.5", "GLIBC_2.35", "GLIBC_ABI_DT_RELR"],
+    );
+    fs::write(root.join("lib/x86_64-linux-gnu/libc.so.6"), libc_bytes).unwrap();
+
+    let host = detect_host_from_sysroot(&root, "x86_64").unwrap();
+    let api_csv = render_host(OutputFormat::Csv, &host).unwrap();
+
+    let out = Command::new(BINCOMPAT)
+        .args(["host", "--sysroot"])
+        .arg(&root)
+        .args(["--format", "csv"])
+        .output()
+        .unwrap();
+    assert_eq!(out.status.code(), Some(0));
+    let cli_csv = String::from_utf8(out.stdout).unwrap();
+    assert_eq!(cli_csv, api_csv);
+
+    let lines: Vec<&str> = cli_csv.lines().collect();
+    assert_eq!(lines.len(), 2, "expected header + 1 data row:\n{cli_csv}");
+    assert_eq!(
+        lines[0],
+        "sysroot,os,arch,libc,distro_id,version_id,pretty_name,kernel_release,matched_target,highest_compatible_target,glibc,glibcxx,supports_dt_relr,abi_tags,compatible_targets"
+    );
+    assert!(cli_csv.contains(",linux,x86_64,glibc,ubuntu,22.04,"));
+    assert!(cli_csv.contains(",2.35,,true,GLIBC_ABI_DT_RELR,"));
+
+    for shell in [Shell::Bash, Shell::Zsh, Shell::Fish, Shell::PowerShell] {
+        let comp = render_completions(shell);
+        assert!(
+            comp.contains("toml csv") || comp.contains("'toml', 'csv'"),
+            "missing host csv in {shell:?}"
+        );
+    }
 }

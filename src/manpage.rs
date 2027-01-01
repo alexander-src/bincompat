@@ -3,7 +3,7 @@ use std::fmt::Write;
 use crate::distro::DISTRO_BASELINES;
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
-const RELEASE_DATE: &str = "2026-12-29";
+const RELEASE_DATE: &str = "2027-01-01";
 
 /// Renders a complete Unix `man(1)` roff manual page for `bincompat`.
 pub fn render_manpage() -> String {
@@ -579,7 +579,7 @@ pub fn render_manpage() -> String {
     let _ = writeln!(out, ".BI \\-\\-format \" FMT\"");
     let _ = writeln!(
         out,
-        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBhtml\\fR, or \\fBcsv\\fR (RFC 4180 per-symbol table); with \\fB\\-\\-summary\\fR, accepts \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, or \\fBcsv\\fR."
+        "Output format: \\fBtext\\fR (default), \\fBjson\\fR, \\fBmarkdown\\fR (\\fBmd\\fR), \\fBhtml\\fR, or \\fBcsv\\fR (RFC 4180 per-symbol table); with \\fB\\-\\-summary\\fR, accepts \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR, or \\fBcsv\\fR."
     );
     let _ = writeln!(out, ".TP");
     let _ = writeln!(out, ".BI \\-\\-theme \" auto|dark|light\"");
@@ -701,7 +701,7 @@ pub fn render_manpage() -> String {
         \\fIDIR\\fR) runtime ABI by reading \\fI/etc/os-release\\fR, \\fI/proc/sys/kernel/osrelease\\fR, \
         and ELF64 \\fB.gnu.version_d\\fR tables in \\fIlibc.so.6\\fR, \\fIlibstdc++.so.6\\fR, and \
         \\fIlibgcc_s.so.1\\fR (or \\fIld-musl-*.so.1\\fR) without spawning external tools. Supports \
-        \\fB\\-\\-format\\fR \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR (\\fBmd\\fR), or \\fBtoml\\fR (exporting a portable \\fIbincompat.toml\\fR policy pinned to the host ABI)."
+        \\fB\\-\\-format\\fR \\fBtext\\fR, \\fBjson\\fR, \\fBmarkdown\\fR (\\fBmd\\fR), \\fBtoml\\fR (exporting a portable \\fIbincompat.toml\\fR policy pinned to the host ABI), or strict RFC 4180 \\fBcsv\\fR."
     );
 
     let _ = writeln!(out, ".SS completions");

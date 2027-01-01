@@ -3747,7 +3747,8 @@ mod tests {
             "libfoo.so"
         ]))
         .is_err());
-        assert!(parse_args(&strs(&["exports", "--format=markdown", "libfoo.so"])).is_err());
+        assert!(parse_args(&strs(&["exports", "--format=markdown", "libfoo.so"])).is_ok());
+        assert!(parse_args(&strs(&["exports", "--format=sarif", "libfoo.so"])).is_err());
         assert_eq!(
             parse_args(&strs(&["exports", "--help"])).unwrap(),
             Command::Help(HelpTopic::Exports)
