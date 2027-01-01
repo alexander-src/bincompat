@@ -7,7 +7,7 @@ use crate::distro::{lookup_distro, TargetLibc, DISTRO_BASELINES};
 use crate::elf::{try_analyze_elf64_file_for_exports, BinaryAnalysis, VersionDefinition};
 use crate::error::{BincompatError, Result};
 use crate::policy::Policy;
-use crate::report::{md_escape, push_json_str, OutputFormat};
+use crate::report::{md_escape, push_csv_field, push_json_str, OutputFormat};
 use crate::version::{Version, VersionTag};
 
 const VERSION_STR: &str = env!("CARGO_PKG_VERSION");
@@ -617,18 +617,89 @@ pub fn apply_host_abi_to_policy(host: &HostAbi, policy: &mut Policy) {
     }
 }
 
-/// Renders `bincompat host` output in `text`, `json`, `markdown`, or `toml` format.
+const HOST_CSV_HEADER: &str = "sysroot,os,arch,libc,distro_id,version_id,pretty_name,kernel_release,matched_target,highest_compatible_target,glibc,glibcxx,supports_dt_relr,abi_tags,compatible_targets\n";
+
+/// Renders `bincompat host` output in `text`, `json`, `markdown`, `toml`, or `csv` format.
 pub fn render_host(format: OutputFormat, host: &HostAbi) -> Result<String> {
     match format {
         OutputFormat::Text => Ok(render_host_text(host)),
         OutputFormat::Json => Ok(render_host_json(host)),
         OutputFormat::Markdown => Ok(render_host_markdown(host)),
         OutputFormat::Toml => Ok(render_host_toml(host)),
+        OutputFormat::Csv => Ok(render_host_csv(host)),
         other => Err(BincompatError::InvalidArgument(format!(
-            "host does not support --format {} (expected text, json, markdown, or toml)",
+            "host does not support --format {} (expected text, json, markdown, toml, or csv)",
             other.as_str()
         ))),
     }
+}
+
+fn render_host_csv(host: &HostAbi) -> String {
+    let mut out = String::with_capacity(512);
+    out.push_str(HOST_CSV_HEADER);
+    let sysroot_s = host
+        .sysroot
+        .as_ref()
+        .map(|p| p.to_string_lossy().into_owned())
+        .unwrap_or_default();
+    let glibc_s = host
+        .glibc
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let glibcxx_s = host
+        .glibcxx
+        .as_ref()
+        .map(ToString::to_string)
+        .unwrap_or_default();
+    let abi_tags_s = host
+        .abi_tags
+        .iter()
+        .map(String::as_str)
+        .collect::<Vec<_>>()
+        .join(";");
+    let compat_s = host.compatible_targets.join(";");
+
+    push_csv_field(&mut out, &sysroot_s);
+    out.push(',');
+    push_csv_field(&mut out, &host.os);
+    out.push(',');
+    push_csv_field(&mut out, &host.arch);
+    out.push(',');
+    push_csv_field(&mut out, host.libc.as_str());
+    out.push(',');
+    push_csv_field(&mut out, host.os_release.id.as_deref().unwrap_or(""));
+    out.push(',');
+    push_csv_field(
+        &mut out,
+        host.os_release.version_id.as_deref().unwrap_or(""),
+    );
+    out.push(',');
+    push_csv_field(
+        &mut out,
+        host.os_release.pretty_name.as_deref().unwrap_or(""),
+    );
+    out.push(',');
+    push_csv_field(&mut out, host.kernel_release.as_deref().unwrap_or(""));
+    out.push(',');
+    push_csv_field(&mut out, host.matched_target.unwrap_or(""));
+    out.push(',');
+    push_csv_field(&mut out, host.highest_compatible_target.unwrap_or(""));
+    out.push(',');
+    push_csv_field(&mut out, &glibc_s);
+    out.push(',');
+    push_csv_field(&mut out, &glibcxx_s);
+    out.push(',');
+    out.push_str(if host.supports_dt_relr {
+        "true,"
+    } else {
+        "false,"
+    });
+    push_csv_field(&mut out, &abi_tags_s);
+    out.push(',');
+    push_csv_field(&mut out, &compat_s);
+    out.push('\n');
+    out
 }
 
 fn sanitize_toml_comment(raw: &str) -> String {

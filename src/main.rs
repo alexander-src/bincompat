@@ -49,7 +49,7 @@ USAGE:
   bincompat init [path] [--target <DISTRO>] [--force] [--stdout]
   bincompat explain <RULE_ID|--list> [--format text|json|markdown|csv] [--out <FILE>]
   bincompat targets [--format text|json|markdown|github|html|csv] [--out <FILE>]
-  bincompat host [--sysroot <DIR>] [--format text|json|markdown|toml] [--out <FILE>]
+  bincompat host [--sysroot <DIR>] [--format text|json|markdown|toml|csv] [--out <FILE>]
   bincompat completions <bash|zsh|fish|powershell> [--out <FILE>]
   bincompat man [--out <FILE>]
   bincompat --help | --version
@@ -310,7 +310,7 @@ USAGE:
 
 OPTIONS:
   --list                       List all 26 check, diff, and export rules with summaries
-  --format <FMT>               Output format: text (default), json, markdown (md), toml, csv
+  --format <FMT>               Output format: text (default), json, markdown (md), toml, csv, csv
   -o, --out <FILE>             Write output to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -324,7 +324,7 @@ USAGE:
   bincompat targets [options]
 
 OPTIONS:
-  --format <FMT>               Output format: text (default), json, markdown (md), toml, github, html, csv
+  --format <FMT>               Output format: text (default), json, markdown (md), toml, csv, github, html, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -339,7 +339,7 @@ USAGE:
 
 OPTIONS:
   --sysroot <DIR>              Inspect a Linux root filesystem at DIR instead of /
-  --format <FMT>               Output format: text (default), json, markdown (md), toml
+  --format <FMT>               Output format: text (default), json, markdown (md), toml, csv
   -o, --out <FILE>             Write report to FILE instead of stdout
   -h, --help                   Show this help message
 
@@ -2302,9 +2302,10 @@ fn parse_host_args(args: &[String]) -> Result<Command> {
                         | OutputFormat::Json
                         | OutputFormat::Markdown
                         | OutputFormat::Toml
+                        | OutputFormat::Csv
                 ) {
                     return Err(BincompatError::InvalidArgument(format!(
-                        "host does not support --format {raw} (expected text, json, markdown, or toml)"
+                        "host does not support --format {raw} (expected text, json, markdown, toml, or csv)"
                     )));
                 }
             }
