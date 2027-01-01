@@ -1289,7 +1289,7 @@ fn exports_summary_cli_all_four_formats_filter_and_recursive() {
 #[test]
 fn exports_markdown_supports_single_batch_filtered_and_table_escaping() {
     let dir = make_temp_dir("exports-markdown");
-    let lib1 = dir.join("libone|x.so.1");
+    let lib1 = dir.join("libone.so.1");
     let lib2 = dir.join("libtwo.so.2");
 
     let dso1 = build_verdef_dso(
@@ -1353,7 +1353,7 @@ fn exports_markdown_supports_single_batch_filtered_and_table_escaping() {
     assert!(batch_md.contains("``compat`sym@SHARED_1.0``"));
     assert!(batch_md.contains("two_api@@TWO_1.0"));
 
-    // 3. Library API parity: render_exports + render_batch_exports
+    // 3. Library API parity: render_exports + render_batch_exports (including hostile pipe in path_label)
     let a1 = analyze_bytes(&dso1).unwrap();
     let api_single = render_exports(
         OutputFormat::Markdown,
@@ -1366,6 +1366,15 @@ fn exports_markdown_supports_single_batch_filtered_and_table_escaping() {
     )
     .unwrap();
     assert_eq!(api_single, single_md);
+
+    let api_pipe_path = render_exports(
+        OutputFormat::Markdown,
+        "dist/libone|x.so.1",
+        &a1,
+        ExportReportOptions::default(),
+    )
+    .unwrap();
+    assert!(api_pipe_path.contains("dist/libone\\|x.so.1"));
 
     let entries = vec![
         BatchExportEntry {
