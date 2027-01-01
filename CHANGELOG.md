@@ -2,6 +2,13 @@
 
 All notable changes to `bincompat` are documented in this file.
 
+## [0.17.0] - 2027-01-01
+
+### Markdown export for `bincompat exports` and RFC 4180 CSV export for `bincompat host`
+- Added `OutputFormat::Markdown` (`markdown` / `md`) across single-binary, batch, and parallel streaming `bincompat exports` (`render_exports`, `render_batch_exports`, `write_batch_exports`, `format_export_chunk`, `write_formatted_export_chunks` in `src/exports.rs`, reusing `report::md_code`), emitting `DT_VERDEF` and exported-symbol Markdown tables with safe backtick and pipe escaping.
+- Added strict RFC 4180 `OutputFormat::Csv` (`render_host_csv` in `src/host.rs`) to `bincompat host`, completing CSV parity across all nine `bincompat` analysis subcommands (`scan`, `check`, `matrix`, `diff`, `tree`, `exports`, `explain`, `targets`, `host`).
+- Updated CLI usage, shell completions (`bash`, `zsh`, `fish`, `powershell`), `bincompat(1)` man page (`2027-01-01`), `README.md`, and integration tests (`tests/csv_and_exports_summary.rs`, `tests/host_detection.rs`).
+
 ## [0.16.0] - 2026-12-29
 
 ### Native Linux host ABI target column in `bincompat matrix`
